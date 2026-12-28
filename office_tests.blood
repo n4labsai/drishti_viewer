@@ -1,6 +1,6 @@
 namespace drishti
 
-fn render_office(path: str, opts: Options) -> str needs { std.sys.Fs } fails { Error, std.Malformed } {
+fn render_office(path: str, opts: Options) -> str needs { std.sys.Fs, std.sys.Host } fails { Error, std.Malformed } {
     let out = std.bytes.Bytes.new()
     render_path(path, opts, mut out)?
     out.to_str()?

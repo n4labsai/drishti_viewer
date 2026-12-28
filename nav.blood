@@ -55,7 +55,7 @@ pub fn clamp_cursor(cursor: u64, n: u64) -> u64 {
     }
 }
 
-pub fn list_dir_nav(path: str) -> Vec<NavEntry> needs { std.sys.Fs } fails { Error } {
+pub fn list_dir_nav(path: str) -> Vec<NavEntry> needs { std.sys.Fs, std.sys.Host } fails { Error } {
     let raw = try {
         std.sys.Fs.list(path)?
     } catch {
@@ -73,12 +73,19 @@ pub fn list_dir_nav(path: str) -> Vec<NavEntry> needs { std.sys.Fs } fails { Err
     entries
 }
 
-pub fn list_zip_nav(path: str) -> Vec<NavEntry> needs { std.sys.Fs } fails { Error } {
+pub fn list_zip_nav(path: str) -> Vec<NavEntry> needs { std.sys.Fs, std.sys.Host } fails { Error } {
     let data = read_all(path)?
     let archive = try {
-        zip.Archive.from_bytes(data)?
+        zip.Archive.from_bytes_with(data, zip_list_options())?
     } catch {
-        zip.Error.Truncated | zip.Error.Malformed | zip.Error.InvalidName { .. } | zip.Error.DuplicateEntry | zip.Error.Overlap | zip.Error.Unsupported { .. } | zip.Error.TooManyEntries { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. } | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing => fail .Malformed { path: path.clone(), detail: "invalid zip archive" }
+        zip.Error.TooManyEntries { count, limit } => {
+            let detail = "zip archive has "
+            detail.push_u64(count)
+            detail.push(" entries; listing limit is ")
+            detail.push_u64(limit)
+            fail .Limit { path: path.clone(), detail }
+        },
+        zip.Error.Truncated | zip.Error.Malformed | zip.Error.InvalidName { .. } | zip.Error.DuplicateEntry | zip.Error.Overlap | zip.Error.Unsupported { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. } | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing => fail .Malformed { path: path.clone(), detail: "invalid zip archive" },
     }
     let raw = zip.Archive.entries(archive)
     let entries = Vec.new()
@@ -103,7 +110,7 @@ pub fn file_status() -> str {
 
 const PAGE_SCROLL: u64 = 16
 
-pub fn browser_load(path: str, opts: Options) -> Browser needs { std.sys.Fs } fails { Error } {
+pub fn browser_load(path: str, opts: Options) -> Browser needs { std.sys.Fs, std.sys.Host } fails { Error } {
     let b = Browser {
         path: path.clone(),
         zip_entry: "",
@@ -225,7 +232,7 @@ priv fn body_line_count(body: str) -> u64 {
     n
 }
 
-pub fn browser_open(mut b: Browser) needs { std.sys.Fs } fails { Error } {
+pub fn browser_open(mut b: Browser) needs { std.sys.Fs, std.sys.Host } fails { Error } {
     if !b.listing || b.entries.is_empty() {
         return
     }
@@ -255,7 +262,7 @@ pub fn browser_open(mut b: Browser) needs { std.sys.Fs } fails { Error } {
     browser_show(mut b, entry.target, "")?
 }
 
-pub fn browser_back(mut b: Browser) needs { std.sys.Fs } fails { Error } {
+pub fn browser_back(mut b: Browser) needs { std.sys.Fs, std.sys.Host } fails { Error } {
     if let_pop(mut b)? {
         return
     }
@@ -273,7 +280,7 @@ pub fn browser_back(mut b: Browser) needs { std.sys.Fs } fails { Error } {
     }
 }
 
-priv fn let_pop(mut b: Browser) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn let_pop(mut b: Browser) -> bool needs { std.sys.Fs, std.sys.Host } fails { Error } {
     let prev = b.history.try_pop()
     if prev is .Some(place) {
         if !place.part.is_empty() {
@@ -300,7 +307,7 @@ priv fn push_history(mut b: Browser) {
     })
 }
 
-priv fn browser_show(mut b: Browser, path: str, zip_entry: str) needs { std.sys.Fs } fails { Error } {
+priv fn browser_show(mut b: Browser, path: str, zip_entry: str) needs { std.sys.Fs, std.sys.Host } fails { Error } {
     b.path = path.clone()
     b.zip_entry = zip_entry.clone()
     b.part = ""
@@ -424,10 +431,11 @@ priv fn clone_opts(o: Options) -> Options {
         notes: o.notes,
         chapter: o.chapter,
         depth: o.depth,
+        stream: o.stream,
     }
 }
 
-priv fn browser_show_part(mut b: Browser, path: str, part: str) needs { std.sys.Fs } fails { Error } {
+priv fn browser_show_part(mut b: Browser, path: str, part: str) needs { std.sys.Fs, std.sys.Host } fails { Error } {
     b.path = path.clone()
     b.zip_entry = ""
     b.part = part.clone()
@@ -470,7 +478,7 @@ priv fn part_number(part: str, prefix: str) -> str {
     part.clone()
 }
 
-pub fn list_pdf_nav(path: str) -> Vec<NavEntry> needs { std.sys.Fs } fails { Error } {
+pub fn list_pdf_nav(path: str) -> Vec<NavEntry> needs { std.sys.Fs, std.sys.Host } fails { Error } {
     let data = read_all(path)?
     let labels = pdf_page_labels(path, data)?
     let entries = Vec.new()
@@ -482,7 +490,7 @@ pub fn list_pdf_nav(path: str) -> Vec<NavEntry> needs { std.sys.Fs } fails { Err
     entries
 }
 
-pub fn list_pptx_nav(path: str) -> Vec<NavEntry> needs { std.sys.Fs } fails { Error } {
+pub fn list_pptx_nav(path: str) -> Vec<NavEntry> needs { std.sys.Fs, std.sys.Host } fails { Error } {
     let data = read_all(path)?
     let labels = pptx_slide_labels(path, data)?
     let entries = Vec.new()
@@ -494,7 +502,7 @@ pub fn list_pptx_nav(path: str) -> Vec<NavEntry> needs { std.sys.Fs } fails { Er
     entries
 }
 
-pub fn list_odp_nav(path: str) -> Vec<NavEntry> needs { std.sys.Fs } fails { Error } {
+pub fn list_odp_nav(path: str) -> Vec<NavEntry> needs { std.sys.Fs, std.sys.Host } fails { Error } {
     let data = read_all(path)?
     let labels = odp_slide_labels(path, data)?
     let entries = Vec.new()
@@ -506,7 +514,7 @@ pub fn list_odp_nav(path: str) -> Vec<NavEntry> needs { std.sys.Fs } fails { Err
     entries
 }
 
-pub fn list_epub_nav(path: str) -> Vec<NavEntry> needs { std.sys.Fs } fails { Error } {
+pub fn list_epub_nav(path: str) -> Vec<NavEntry> needs { std.sys.Fs, std.sys.Host } fails { Error } {
     let data = read_all(path)?
     let labels = epub_chapter_labels(path, data)?
     let entries = Vec.new()

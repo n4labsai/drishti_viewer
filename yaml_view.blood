@@ -23,12 +23,14 @@ struct Yp {
     i: u64
     line: u64
     depth: u64
+    budget: u64
+    nodes: u64
 }
 
 pub fn render_yaml_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
     let src = decode_config_text(path, data, "yaml")?
     let parsed = try {
-        parse_yaml(src)?
+        parse_yaml_budget(src, line_budget(opts))?
     } catch {
         ParseFail { line, detail } => {
             render_config_fallback(path, data, .Yaml, opts, line, detail, mut out)
@@ -64,8 +66,12 @@ pub fn render_yaml_bytes(path: str, data: [u8], opts: Options, mut out: std.byte
     }
 }
 
-pub fn parse_yaml(src: str) -> YamlDoc fails { ParseFail } {
-    let p = Yp { src: src.clone(), i: skip_bom_at(src), line: 1, depth: 0 }
+priv fn parse_yaml(src: str) -> YamlDoc fails { ParseFail } {
+    parse_yaml_budget(src, 0)?
+}
+
+pub fn parse_yaml_budget(src: str, budget: u64) -> YamlDoc fails { ParseFail } {
+    let p = Yp { src: src.clone(), i: skip_bom_at(src), line: 1, depth: 0, budget, nodes: 0 }
     yp_skip_blank(mut p)
     let docs = Vec.new()
     while !yp_eof(p) {
@@ -574,6 +580,9 @@ priv fn yp_parse_seq(mut p: Yp, indent: u64) -> YamlNode fails { ParseFail } {
             continue
         }
         items.push(yp_parse_value(mut p, indent)?)
+        if yp_budget_hit(mut p) {
+            break
+        }
     }
     .Seq(items)
 }
@@ -660,8 +669,16 @@ priv fn yp_parse_map(mut p: Yp, indent: u64) -> YamlNode fails { ParseFail } {
             yp_parse_value(mut p, indent)?
         }
         pairs.push(YamlEntry { key, val })
+        if yp_budget_hit(mut p) {
+            break
+        }
     }
     .Map(pairs)
+}
+
+priv fn yp_budget_hit(mut p: Yp) -> bool {
+    p.nodes += 1
+    p.budget > 0 && p.nodes >= p.budget
 }
 
 priv fn yp_parse_key(mut p: Yp) -> str fails { ParseFail } {
@@ -1012,12 +1029,27 @@ priv fn yp_skip_flow_ws(mut p: Yp) {
     }
 }
 
+priv fn yp_enter(mut p: Yp) fails { ParseFail } {
+    if p.depth > 64 {
+        fail ParseFail { line: p.line, detail: "nesting exceeds 64 levels" }
+    }
+    p.depth += 1
+}
+
+priv fn yp_leave(mut p: Yp) {
+    if p.depth > 0 {
+        p.depth -= 1
+    }
+}
+
 priv fn yp_parse_flow_seq(mut p: Yp) -> YamlNode fails { ParseFail } {
+    yp_enter(mut p)?
     yp_bump(mut p)
     let items = Vec.new()
     yp_skip_flow_ws(mut p)
     if yp_peek(p) == ']' {
         yp_bump(mut p)
+        yp_leave(mut p)
         return .Seq(items)
     }
     loop {
@@ -1028,30 +1060,36 @@ priv fn yp_parse_flow_seq(mut p: Yp) -> YamlNode fails { ParseFail } {
             yp_skip_flow_ws(mut p)
             if yp_peek(p) == ']' {
                 yp_bump(mut p)
+                yp_leave(mut p)
                 return .Seq(items)
             }
             continue
         }
         if yp_peek(p) == ']' {
             yp_bump(mut p)
+            yp_leave(mut p)
             return .Seq(items)
         }
+        yp_leave(mut p)
         fail ParseFail { line: p.line, detail: "expected ',' or ']' in flow sequence" }
     }
 }
 
 priv fn yp_parse_flow_map(mut p: Yp) -> YamlNode fails { ParseFail } {
+    yp_enter(mut p)?
     yp_bump(mut p)
     let pairs = Vec.new()
     yp_skip_flow_ws(mut p)
     if yp_peek(p) == '}' {
         yp_bump(mut p)
+        yp_leave(mut p)
         return .Map(pairs)
     }
     loop {
         let key = yp_parse_flow_key(mut p)?
         yp_skip_flow_ws(mut p)
         if yp_peek(p) != ':' {
+            yp_leave(mut p)
             fail ParseFail { line: p.line, detail: "expected ':' in flow mapping" }
         }
         yp_bump(mut p)
@@ -1068,14 +1106,17 @@ priv fn yp_parse_flow_map(mut p: Yp) -> YamlNode fails { ParseFail } {
             yp_skip_flow_ws(mut p)
             if yp_peek(p) == '}' {
                 yp_bump(mut p)
+                yp_leave(mut p)
                 return .Map(pairs)
             }
             continue
         }
         if yp_peek(p) == '}' {
             yp_bump(mut p)
+            yp_leave(mut p)
             return .Map(pairs)
         }
+        yp_leave(mut p)
         fail ParseFail { line: p.line, detail: "expected ',' or '}' in flow mapping" }
     }
 }

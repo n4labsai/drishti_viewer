@@ -1,7 +1,7 @@
 namespace drishti
 
 /// Render any supported path into `out`. Audio and video are detected and reported.
-pub fn render_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+pub fn render_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Host } fails { Error } {
     let kind = detect_path(path)?
     if kind is .Directory {
         render_dir(path, opts, mut out)?
@@ -9,6 +9,10 @@ pub fn render_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { s
     }
     if kind is .Text {
         render_text_path(path, opts, mut out)?
+        return
+    }
+    if kind is .Xml {
+        render_xml_path(path, opts, mut out)?
         return
     }
     let data = read_all(path)?

@@ -28,12 +28,15 @@ struct Tp {
     src: str
     i: u64
     line: u64
+    depth: u64
+    budget: u64
+    nodes: u64
 }
 
 pub fn render_toml_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
     let src = decode_config_text(path, data, "toml")?
     let parsed = try {
-        parse_toml(src)?
+        parse_toml_budget(src, line_budget(opts))?
     } catch {
         ParseFail { line, detail } => {
             render_config_fallback(path, data, .Toml, opts, line, detail, mut out)
@@ -87,8 +90,12 @@ pub fn render_toml_bytes(path: str, data: [u8], opts: Options, mut out: std.byte
     }
 }
 
-pub fn parse_toml(src: str) -> TomlDoc fails { ParseFail } {
-    let p = Tp { src: src.clone(), i: skip_bom_at(src), line: 1 }
+priv fn parse_toml(src: str) -> TomlDoc fails { ParseFail } {
+    parse_toml_budget(src, 0)?
+}
+
+pub fn parse_toml_budget(src: str, budget: u64) -> TomlDoc fails { ParseFail } {
+    let p = Tp { src: src.clone(), i: skip_bom_at(src), line: 1, depth: 0, budget, nodes: 0 }
     let tables = Vec.new()
     tables.push(TomlTable { name: "", array: false, entries: [] })
     let current: u64 = 0
@@ -105,6 +112,10 @@ pub fn parse_toml(src: str) -> TomlDoc fails { ParseFail } {
         }
         let entry = tp_parse_entry(mut p)?
         tables[current].entries.push(entry)
+        p.nodes += 1
+        if p.budget > 0 && p.nodes >= p.budget {
+            break
+        }
     }
     TomlDoc { tables }
 }
@@ -449,13 +460,28 @@ priv fn tp_parse_bool(mut p: Tp) -> TomlVal fails { ParseFail } {
     fail ParseFail { line: p.line, detail: "expected boolean" }
 }
 
+priv fn tp_enter(mut p: Tp) fails { ParseFail } {
+    if p.depth >= 128 {
+        fail ParseFail { line: p.line, detail: "nesting exceeds 128 levels" }
+    }
+    p.depth += 1
+}
+
+priv fn tp_leave(mut p: Tp) {
+    if p.depth > 0 {
+        p.depth -= 1
+    }
+}
+
 priv fn tp_parse_array(mut p: Tp) -> TomlVal fails { ParseFail } {
+    tp_enter(mut p)?
     tp_bump(mut p)
     let items = Vec.new()
     loop {
         tp_skip_array_ws(mut p)
         if tp_peek(p) == ']' {
             tp_bump(mut p)
+            tp_leave(mut p)
             return .Array(items)
         }
         items.push(tp_parse_value(mut p)?)
@@ -466,18 +492,22 @@ priv fn tp_parse_array(mut p: Tp) -> TomlVal fails { ParseFail } {
         }
         if tp_peek(p) == ']' {
             tp_bump(mut p)
+            tp_leave(mut p)
             return .Array(items)
         }
+        tp_leave(mut p)
         fail ParseFail { line: p.line, detail: "expected ',' or ']' in array" }
     }
 }
 
 priv fn tp_parse_inline_table(mut p: Tp) -> TomlVal fails { ParseFail } {
+    tp_enter(mut p)?
     tp_bump(mut p)
     let entries = Vec.new()
     tp_skip_inline(mut p)
     if tp_peek(p) == '}' {
         tp_bump(mut p)
+        tp_leave(mut p)
         return .Table(entries)
     }
     loop {
@@ -485,6 +515,7 @@ priv fn tp_parse_inline_table(mut p: Tp) -> TomlVal fails { ParseFail } {
         let key = tp_parse_dotted_key(mut p)?
         tp_skip_inline(mut p)
         if tp_peek(p) != '=' {
+            tp_leave(mut p)
             fail ParseFail { line: p.line, detail: "expected '=' in inline table" }
         }
         tp_bump(mut p)
@@ -496,14 +527,17 @@ priv fn tp_parse_inline_table(mut p: Tp) -> TomlVal fails { ParseFail } {
             tp_skip_inline(mut p)
             if tp_peek(p) == '}' {
                 tp_bump(mut p)
+                tp_leave(mut p)
                 return .Table(entries)
             }
             continue
         }
         if tp_peek(p) == '}' {
             tp_bump(mut p)
+            tp_leave(mut p)
             return .Table(entries)
         }
+        tp_leave(mut p)
         fail ParseFail { line: p.line, detail: "expected ',' or '}' in inline table" }
     }
 }
@@ -598,6 +632,16 @@ priv fn tp_parse_string_body(mut p: Tp, q: u8, multi: bool) -> str fails { Parse
                 '\\' => out.push("\\"),
                 'b' => out.push(""),
                 'f' => out.push(""),
+                'u' => {
+                    tp_bump(mut p)
+                    out.push(tp_unicode_escape(mut p, 4)?)
+                    continue
+                },
+                'U' => {
+                    tp_bump(mut p)
+                    out.push(tp_unicode_escape(mut p, 8)?)
+                    continue
+                },
                 _ => out.push(slice_owned(p.src, p.i, utf8_advance(p.src, p.i))),
             }
             tp_bump(mut p)
@@ -686,4 +730,57 @@ priv fn tp_advance_n(mut p: Tp, n: u64) {
     for _ in 0..n {
         tp_bump(mut p)
     }
+}
+
+priv fn tp_unicode_escape(mut p: Tp, n: u64) -> str fails { ParseFail } {
+    let cp: u64 = 0
+    for _ in 0..n {
+        if tp_eof(p) {
+            fail ParseFail { line: p.line, detail: "truncated unicode escape" }
+        }
+        let d = hex_digit(tp_peek(p))
+        if d > 15 {
+            fail ParseFail { line: p.line, detail: "invalid unicode escape" }
+        }
+        cp = cp * 16 + d
+        tp_bump(mut p)
+    }
+    utf8_from_cp(cp)
+}
+
+priv fn hex_digit(b: u8) -> u64 {
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_u64()
+    }
+    if b >= 'a' && b <= 'f' {
+        return (b - 'a').to_u64() + 10
+    }
+    if b >= 'A' && b <= 'F' {
+        return (b - 'A').to_u64() + 10
+    }
+    16
+}
+
+priv fn utf8_from_cp(cp: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else {
+        if cp < 0x800 {
+            out.push_byte((0xc0 + (cp / 64)).to_u8())
+            out.push_byte((0x80 + (cp % 64)).to_u8())
+        } else {
+            if cp < 0x10000 {
+                out.push_byte((0xe0 + (cp / 4096)).to_u8())
+                out.push_byte((0x80 + ((cp / 64) % 64)).to_u8())
+                out.push_byte((0x80 + (cp % 64)).to_u8())
+            } else {
+                out.push_byte((0xf0 + (cp / 262144)).to_u8())
+                out.push_byte((0x80 + ((cp / 4096) % 64)).to_u8())
+                out.push_byte((0x80 + ((cp / 64) % 64)).to_u8())
+                out.push_byte((0x80 + (cp % 64)).to_u8())
+            }
+        }
+    }
+    out.to_str() ?? ""
 }

@@ -3,10 +3,11 @@ namespace drishti
 pub struct Table {
     pub headers: Vec<str>
     pub rows: Vec<Vec<str>>
+    pub more: bool
 }
 
 pub fn Table.new() -> Table {
-    Table { headers: [], rows: [] }
+    Table { headers: [], rows: [], more: false }
 }
 
 pub fn render_table(t: Table, max_rows: u64, mut out: std.bytes.Bytes) {
@@ -22,13 +23,17 @@ pub fn render_table(t: Table, max_rows: u64, mut out: std.bytes.Bytes) {
     for i in 0..limit {
         write_row(t.rows[i], widths, cols, mut out)
     }
-    if limit < t.rows.len() {
-        out.push_str("... ")
-        let rest = t.rows.len() - limit
-        let s = ""
-        s.push_u64(rest)
-        out.push_str(s)
-        out.push_str(" more rows (pass --all)\n")
+    if t.more {
+        out.push_str("... more rows (pass --all)\n")
+    } else {
+        if limit < t.rows.len() {
+            out.push_str("... ")
+            let rest = t.rows.len() - limit
+            let s = ""
+            s.push_u64(rest)
+            out.push_str(s)
+            out.push_str(" more rows (pass --all)\n")
+        }
     }
 }
 
@@ -45,9 +50,9 @@ priv fn column_count(t: Table) -> u64 {
 priv fn column_widths(t: Table, cols: u64) -> Vec<u64> {
     let widths = Vec.with_capacity(cols)
     for c in 0..cols {
-        let w = display_width(cell_at(t.headers, c))
+        let w = display_width(sanitize_cell(cell_at(t.headers, c)))
         for row in t.rows {
-            let lw = display_width(cell_at(row, c))
+            let lw = display_width(sanitize_cell(cell_at(row, c)))
             if lw > w {
                 w = lw
             }
@@ -75,12 +80,32 @@ priv fn clip(s: str, width: u64) -> str {
     clip_display(s, width)
 }
 
+priv fn sanitize_cell(s: str) -> str {
+    if !s.contains("\n") && !s.contains("\r") && !s.contains("\t") {
+        return s.clone()
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\n' || b == '\r' || b == '\t' {
+            out.push(" ")
+            i += 1
+            continue
+        }
+        let next = utf8_advance(s, i)
+        out.push(s[i..next])
+        i = next
+    }
+    out
+}
+
 priv fn write_row(row: Vec<str>, widths: Vec<u64>, cols: u64, mut out: std.bytes.Bytes) {
     for c in 0..cols {
         if c > 0 {
             out.push_str("  ")
         }
-        let cell = clip(cell_at(row, c), widths[c])
+        let cell = clip(sanitize_cell(cell_at(row, c)), widths[c])
         pad_right(mut out, cell, widths[c])
     }
     out.push_byte('\n')

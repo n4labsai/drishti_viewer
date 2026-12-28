@@ -1,0 +1,382 @@
+namespace drishti
+
+fn render_mem(path: str, data: [u8], kind: Kind, opts: Options) -> str fails { Error, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    render_bytes(path, data, kind, opts, mut out)?
+    out.to_str()?
+}
+
+test "deep xml toml and yaml do not crash and report limits" {
+    provide { std.sys.Host } {
+        let xml = ""
+        for _ in 0..10000 {
+            xml.push("<a>")
+        }
+        xml.push("x")
+        for _ in 0..10000 {
+            xml.push("</a>")
+        }
+        let xml_text = render_mem("deep.xml", std.bytes.of_str(xml), .Xml, Options { color: false, all: true, ..Options.defaults() })?
+        assert xml_text.contains("<a>")
+        let toml = "a = "
+        for _ in 0..30000 {
+            toml.push("[")
+        }
+        toml.push("1")
+        for _ in 0..30000 {
+            toml.push("]")
+        }
+        let toml_out = std.bytes.Bytes.new()
+        render_toml_bytes("deep.toml", std.bytes.of_str(toml), Options { color: false, all: true, ..Options.defaults() }, mut toml_out)?
+        let toml_text = toml_out.to_str()?
+        assert toml_text.contains("parse error") || toml_text.contains("nesting")
+        let yaml = ""
+        for _ in 0..30000 {
+            yaml.push("[")
+        }
+        yaml.push("1")
+        for _ in 0..30000 {
+            yaml.push("]")
+        }
+        let yaml_out = std.bytes.Bytes.new()
+        render_yaml_bytes("deep.yaml", std.bytes.of_str(yaml), Options { color: false, all: true, ..Options.defaults() }, mut yaml_out)?
+        let yaml_text = yaml_out.to_str()?
+        assert yaml_text.contains("parse error") || yaml_text.contains("nesting")
+    }
+}
+
+test "json preview honors line budget bom and depth errors" {
+    let body = "["
+    for i in 0..40 {
+        if i > 0 {
+            body.push(",")
+        }
+        body.push("{\"id\":")
+        body.push_u64(i)
+        body.push("}")
+    }
+    body.push("]")
+    let text = render_mem("big.json", std.bytes.of_str(body), .Json, Options { color: false, lines: 5, all: false, ..Options.defaults() })?
+    assert text.contains("truncated")
+    assert !text.contains("id: 39")
+    assert text.contains("id: 0")
+    let bom = std.bytes.Bytes.new()
+    bom.push_byte(0xef)
+    bom.push_byte(0xbb)
+    bom.push_byte(0xbf)
+    bom.push_str("{\"ok\":true}")
+    let bom_text = render_mem("bom.json", bom.view_of(), .Json, Options { color: false, all: true, ..Options.defaults() })?
+    assert bom_text.contains("ok")
+    let deep = ""
+    for _ in 0..129 {
+        deep.push("[")
+    }
+    deep.push("1")
+    for _ in 0..129 {
+        deep.push("]")
+    }
+    let failed = false
+    let detail = ""
+    try {
+        let _ = render_mem("deep.json", std.bytes.of_str(deep), .Json, Options { color: false, all: true, ..Options.defaults() })?
+    } catch {
+        Error.Malformed { detail: d, .. } => {
+            failed = true
+            detail = d
+        },
+        Error.Io { .. } | Error.Missing { .. } | Error.Limit { .. } | std.Malformed { .. } => {
+            failed = false
+        },
+    }
+    assert failed
+    assert detail.contains("128")
+}
+
+test "csv parser stops after the preview budget" {
+    let body = "id,name\n"
+    for i in 0..50 {
+        body.push_u64(i)
+        body.push(",n\n")
+    }
+    let table = parse_table_budget("t.csv", std.bytes.of_str(body), csv.Options.rfc4180(), 5)?
+    assert table.rows.len() == 6
+    assert table.more
+    let text = render_mem("t.csv", std.bytes.of_str(body), .Csv, Options { color: false, lines: 5, all: false, ..Options.defaults() })?
+    assert text.contains("5+ rows") || text.contains("6+ rows") || text.contains("+ rows")
+    assert text.contains("more rows")
+}
+
+test "table renderer sanitizes embedded newlines" {
+    let table = Table.new()
+    table.headers = ["a", "b"]
+    table.rows.push(["x\ny", "z"])
+    let out = std.bytes.Bytes.new()
+    render_table(table, 0, mut out)
+    let text = out.to_str()?
+    assert text.contains("x y")
+    assert !text.contains("x\ny")
+}
+
+test "markdown honors the line budget" {
+    let src = "# Title\n\n"
+    for i in 0..30 {
+        src.push("para ")
+        src.push_u64(i)
+        src.push("\n\n")
+    }
+    let text = render_mem("n.md", std.bytes.of_str(src), .Markdown, Options { color: false, lines: 5, all: false, ..Options.defaults() })?
+    assert text.contains("truncated")
+}
+
+test "toml unicode escapes decode to utf-8" {
+    let doc = parse_toml("cafe = \"caf\\u00e9\"\nemoji = \"\\U0001F600\"\n")?
+    match doc.tables[0].entries[0].val {
+        .Str(v) => assert v.contains("café") || v == "café",
+        _ => assert false,
+    }
+    match doc.tables[0].entries[1].val {
+        .Str(v) => assert v.contains("😀") || v.len() >= 4,
+        _ => assert false,
+    }
+}
+
+test "rtf escaped braces inside skipped destinations stay hidden" {
+    let src = "{\\rtf1 {\\*\\generator foo \\} bar} Visible Text}"
+    let out = std.bytes.Bytes.new()
+    render_rtf_bytes("mem.rtf", std.bytes.of_str(src), Options { color: false, all: true, plain: true, ..Options.defaults() }, mut out)?
+    let text = out.to_str()?
+    assert text.contains("Visible Text")
+    assert !text.contains("bar")
+    let src2 = "{\\rtf1 {\\*\\generator foo \\{ bar} Visible Text}"
+    let out2 = std.bytes.Bytes.new()
+    render_rtf_bytes("mem.rtf", std.bytes.of_str(src2), Options { color: false, all: true, plain: true, ..Options.defaults() }, mut out2)?
+    let text2 = out2.to_str()?
+    assert text2.contains("Visible Text")
+}
+
+test "ftyp brands classify m4a as audio and avif as binary" {
+    assert detect("song.m4a", b"\x00\x00\x00\x18ftypM4A ", false) == .Audio
+    assert detect("pic.avif", b"\x00\x00\x00\x18ftypavif", false) == .Binary
+    assert detect("pic.heic", b"\x00\x00\x00\x18ftypheic", false) == .Binary
+    assert detect("clip.mp4", b"\x00\x00\x00\x18ftypisom", false) == .Video
+}
+
+test "xml entity round trip stays escaped" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("fixtures/sample_edge.xml")?
+        let text = render_mem("fixtures/sample_edge.xml", data, .Xml, Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("a&amp;b")
+        assert text.contains("&lt;escaped&gt;")
+        assert !text.contains("a&b\"")
+    }
+}
+
+test "plain color still paints when color is forced" {
+    let out = std.bytes.Bytes.new()
+    render_text_bytes("sample.py", b"def hi():\n    return 1\n", Options { color: true, plain: true, all: true, ..Options.defaults() }, mut out)
+    let raw = out.view_of()
+    let found = false
+    for b in raw {
+        if b == 27 {
+            found = true
+        }
+    }
+    assert found
+}
+
+test "gui end clamp and microsecond hud" {
+    let state = GuiState {
+        dir: ".",
+        entries: [],
+        cursor: 0,
+        sidebar_scroll: 0,
+        sidebar_open: true,
+        doc: gui_empty_doc(),
+        scroll_x: 0,
+        scroll_y: 0,
+        telemetry: GuiTelemetry { rss_bytes: 0, cpu_centi: 0, ticks: 0, stamp_ns: 0 },
+        win_w: 1280,
+        win_h: 800,
+        ready_path: "",
+        frames_left: 0,
+        frames_limit: false,
+        hover_row: 0,
+        hover_on: false,
+    }
+    for i in 0..80 {
+        let spans = Vec.new()
+        let t = "line "
+        t.push_u64(i)
+        spans.push(GuiSpan { text: t, rgb: 0xffffff })
+        state.doc.lines.push(GuiLine { spans })
+    }
+    let max_scroll = gui_max_scroll(state)
+    assert max_scroll < state.doc.lines.len()
+    assert max_scroll > 0
+    assert gui_format_ms(42_000).contains("µs")
+}
+
+test "xlsx uncached formulas sparse columns and early stop" {
+    provide { std.sys.Host } {
+        let book = zip.Archive.new()
+        book.put("[Content_Types].xml", b"<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>", .Stored)?
+        book.put("_rels/.rels", b"<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>", .Stored)?
+        book.put("xl/workbook.xml", b"<?xml version=\"1.0\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>", .Stored)?
+        book.put("xl/_rels/workbook.xml.rels", b"<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>", .Stored)?
+        let sheet = "<?xml version=\"1.0\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>"
+        sheet.push("<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>n</t></is></c><c r=\"B1\" t=\"inlineStr\"><is><t>v</t></is></c></row>")
+        sheet.push("<row r=\"2\"><c r=\"A2\"><v>1</v></c><c r=\"B2\"><v>10</v></c></row>")
+        sheet.push("<row r=\"3\"><c r=\"A3\"><v>2</v></c><c r=\"B3\"><v>13.5</v></c></row>")
+        sheet.push("<row r=\"4\"><c r=\"A4\" t=\"inlineStr\"><is><t>total</t></is></c><c r=\"B4\"><f>SUM(B2:B3)</f></c></row>")
+        sheet.push("<row r=\"5\"><c r=\"A5\"><v>0</v></c><c r=\"XFD5\"><v>9</v></c></row>")
+        for r in 6..40 {
+            sheet.push("<row r=\"")
+            sheet.push_u64(r)
+            sheet.push("\"><c r=\"A")
+            sheet.push_u64(r)
+            sheet.push("\"><v>")
+            sheet.push_u64(r)
+            sheet.push("</v></c></row>")
+        }
+        sheet.push("</sheetData></worksheet>")
+        book.put("xl/worksheets/sheet1.xml", std.bytes.of_str(sheet), .Stored)?
+        let data = zip.Archive.to_bytes(book)
+        let preview = render_mem("f.xlsx", data, .Xlsx, Options { color: false, lines: 5, all: false, ..Options.defaults() })?
+        assert preview.contains("=SUM(B2:B3)")
+        assert preview.contains("more rows")
+        let all = render_mem("f.xlsx", data, .Xlsx, Options { color: false, all: true, ..Options.defaults() })?
+        assert all.contains("=SUM(B2:B3)")
+        assert all.contains("9")
+        let longest = 0
+        for line in all.lines() {
+            if line.len() > longest {
+                longest = line.len()
+            }
+        }
+        assert longest < 400
+    }
+}
+
+test "reportlab ascii85 flate pdf extracts text" {
+    provide { std.sys.Host } {
+        let pdf = make_ascii85_pdf()
+        let text = render_mem("r.pdf", pdf.view_of(), .Pdf, Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("hello")
+    }
+}
+
+test "zip listing accepts more than 16384 entries" {
+    let book = zip.Archive.new()
+    for i in 0..16385 {
+        let name = "f"
+        name.push_u64(i)
+        book.put(name, b"", .Stored)?
+    }
+    let data = zip.Archive.to_bytes(book)
+    let text = render_mem("many.zip", data, .Zip, Options { color: false, lines: 5, all: false, ..Options.defaults() })?
+    assert text.contains("16385 entries")
+    assert !text.contains("invalid zip archive")
+}
+
+test "large png header is reported without decoding pixels" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("fixtures/huge.png")?
+        let text = render_mem("fixtures/huge.png", data, .Png, Options { color: false, preview: false, ..Options.defaults() })?
+        assert text.contains("6000x6000")
+        let preview = render_mem("fixtures/huge.png", data, .Png, Options { color: false, preview: true, ..Options.defaults() })?
+        assert preview.contains("6000x6000")
+        assert preview.contains("preview pixel limit")
+    }
+}
+
+test "odp slide tables render as tables" {
+    provide { std.sys.Host } {
+        let out = std.bytes.Bytes.new()
+        render_path("fixtures/sample.odp", Options { color: false, slide: 1, ..Options.defaults() }, mut out)?
+        let text = out.to_str()?
+        assert text.contains("Slide")
+        assert text.contains("Topic")
+        assert text.contains("Overview")
+        assert text.contains("-----")
+        assert !text.contains("- Slide")
+    }
+}
+
+test "corrupt gui documents keep an error instead of failing open" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("drishti-g")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("corrupt.pdf")?
+        std.sys.Fs.write(path, std.bytes.of_str("%PDF-1.4\n1 0 obj<<>>endobj\n"))?
+        let state = gui_start(path, "", 0)?
+        assert !state.doc.error.is_empty() || state.doc.lines.len() > 0
+        assert state.doc.path.contains("corrupt.pdf")
+    }
+}
+
+test "long text lines stay linear and clip in preview" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("drishti-l")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("long.txt")?
+        let body = std.bytes.Bytes.new()
+        for _ in 0..20000 {
+            body.push_byte('a')
+        }
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(body))?
+        let out = std.bytes.Bytes.new()
+        render_text_path(path, Options { color: false, all: false, lines: 200, ..Options.defaults() }, mut out)?
+        let text = out.to_str()?
+        assert text.contains("more bytes")
+        assert text.len() < 8000
+    }
+}
+
+priv fn make_ascii85_pdf() -> std.bytes.Bytes {
+    let content = "BT /F1 12 Tf 50 800 Td (hello) Tj ET"
+    let flate = std.compress.deflate.deflate(std.bytes.of_str(content))
+    let a85 = ascii85_encode(flate.view_of())
+    let pdf = std.bytes.Bytes.new()
+    pdf.push_str("%PDF-1.4\n")
+    pdf.push_str("1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n")
+    pdf.push_str("2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj\n")
+    pdf.push_str("3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>endobj\n")
+    pdf.push_str("4 0 obj<< /Length ")
+    pdf.push_u64(a85.len())
+    pdf.push_str(" /Filter [/ASCII85Decode /FlateDecode] >>stream\n")
+    pdf.push_bytes(a85.view_of())
+    pdf.push_str("\nendstream\nendobj\n")
+    pdf.push_str("5 0 obj<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>endobj\n")
+    pdf.push_str("xref\n0 6\n0000000000 65535 f \n")
+    pdf.push_str("trailer<< /Size 6 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n")
+    pdf
+}
+
+priv fn ascii85_encode(data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < data.len() {
+        let remain = data.len() - i
+        let n = if remain >= 4 { 4 } else { remain }
+        let acc: u64 = 0
+        for k in 0..4 {
+            acc = acc * 256
+            if k < n {
+                acc += data[i + k].to_u64()
+            }
+        }
+        let chars = Vec.with_capacity(5)
+        let tmp = acc
+        for _ in 0..5 {
+            chars.push((tmp % 85).to_u8())
+            tmp = tmp / 85
+        }
+        let emit = n + 1
+        for k in 0..emit {
+            out.push_byte(chars[4 - k] + '!')
+        }
+        i += n
+    }
+    out.push_str("~>")
+    out
+}

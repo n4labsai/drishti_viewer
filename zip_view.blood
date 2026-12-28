@@ -1,11 +1,7 @@
 namespace drishti
 
 pub fn render_zip_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
-    let archive = try {
-        zip.Archive.from_bytes(data)?
-    } catch {
-        zip.Error.Truncated | zip.Error.Malformed | zip.Error.InvalidName { .. } | zip.Error.DuplicateEntry | zip.Error.Overlap | zip.Error.Unsupported { .. } | zip.Error.TooManyEntries { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. } | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing => fail .Malformed { path: path.clone(), detail: "invalid zip archive" }
-    }
+    let archive = open_zip_listing(path, data)?
     if !opts.entry.is_empty() {
         let inner = try {
             zip.Archive.bytes(archive, opts.entry, zip.Options.default())?
@@ -29,6 +25,7 @@ pub fn render_zip_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes
             notes: opts.notes,
             chapter: opts.chapter,
             depth: opts.depth,
+            stream: opts.stream,
         }
         render_bytes(inner_name, inner, kind, nested, mut out)?
         return
@@ -52,5 +49,26 @@ pub fn render_zip_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes
     render_table(table, line_budget(opts), mut out)
     if !opts.plain {
         out.push_str("inspect an entry with --entry PATH\n")
+    }
+}
+
+pub const ZIP_LIST_MAX_ENTRIES: u64 = 200_000
+
+pub fn zip_list_options() -> zip.Options {
+    zip.Options { max_entries: ZIP_LIST_MAX_ENTRIES }
+}
+
+pub fn open_zip_listing(path: str, data: [u8]) -> zip.Archive fails { Error } {
+    try {
+        zip.Archive.from_bytes_with(data, zip_list_options())?
+    } catch {
+        zip.Error.TooManyEntries { count, limit } => {
+            let detail = "zip archive has "
+            detail.push_u64(count)
+            detail.push(" entries; listing limit is ")
+            detail.push_u64(limit)
+            fail .Limit { path: path.clone(), detail }
+        },
+        zip.Error.Truncated | zip.Error.Malformed | zip.Error.InvalidName { .. } | zip.Error.DuplicateEntry | zip.Error.Overlap | zip.Error.Unsupported { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. } | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing => fail .Malformed { path: path.clone(), detail: "invalid zip archive" },
     }
 }
