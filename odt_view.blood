@@ -1,0 +1,326 @@
+namespace drishti
+
+pub fn render_odt_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let archive = open_ooxml(path, data, "odt")?
+    if zip.Archive.find(archive, "content.xml") is .None {
+        fail .Malformed { path: path.clone(), detail: "odt is missing content.xml" }
+    }
+    let meta = ooxml_text_opt(path, archive, "meta.xml")
+    let title = odf_meta_title(meta)
+    let author = odf_meta_author(meta)
+    let body = ooxml_text(path, archive, "content.xml")?
+    let styles = ooxml_text_opt(path, archive, "styles.xml")
+    let list_styles = load_odt_list_styles(styles, body)
+    let rendered = render_odt_xml(path, body, list_styles)?
+    if !opts.plain {
+        header_line(mut out, path, .Odt, "", opts.color)
+        emit_odf_meta(mut out, title, author)
+    }
+    emit_capped(rendered, opts, mut out)
+}
+
+pub fn odf_meta_title(meta: str) -> str {
+    ooxml_core_prop(meta, "title")
+}
+
+pub fn odf_meta_author(meta: str) -> str {
+    let creator = ooxml_core_prop(meta, "creator")
+    if !creator.is_empty() {
+        return creator
+    }
+    ooxml_core_prop(meta, "initial-creator")
+}
+
+pub fn emit_odf_meta(mut out: std.bytes.Bytes, title: str, author: str) {
+    if !title.is_empty() {
+        out.push_str("title: ")
+        out.push_str(title)
+        out.push_byte('\n')
+    }
+    if !author.is_empty() {
+        out.push_str("author: ")
+        out.push_str(author)
+        out.push_byte('\n')
+    }
+    if !title.is_empty() || !author.is_empty() {
+        out.push_byte('\n')
+    }
+}
+
+priv fn render_odt_xml(path: str, markup: str, list_styles: Map<str, Vec<bool>>) -> Vec<str> fails { Error } {
+    let lines = Vec.new()
+    let para = ""
+    let in_para = false
+    let heading: u64 = 0
+    let list_depth: u64 = 0
+    let list_names: Vec<str> = []
+    let list_counts: Vec<u64> = []
+    let in_tbl = false
+    let table = Table.new()
+    let row: Vec<str> = []
+    let cell = ""
+    let in_tc = false
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(markup))
+    scanner.finish()
+    try {
+        loop {
+            let step = scanner.next()?
+            match step {
+                .Token(tok) => {
+                    let buf = scanner.buffer()
+                    match tok.kind {
+                        .StartTag | .EmptyTag => {
+                            if ooxml_local_is(tok, buf, "h") {
+                                in_para = true
+                                para = ""
+                                heading = odf_outline_level(tok, buf)
+                            }
+                            if ooxml_local_is(tok, buf, "p") {
+                                in_para = true
+                                para = ""
+                                heading = 0
+                            }
+                            if ooxml_local_is(tok, buf, "list") {
+                                list_depth += 1
+                                list_names.push(xml_attr_local(tok, buf, "style-name") ?? "")
+                                list_counts.push(0)
+                            }
+                            if ooxml_local_is(tok, buf, "table") {
+                                in_tbl = true
+                                table = Table.new()
+                            }
+                            if ooxml_local_is(tok, buf, "table-row") {
+                                row = []
+                            }
+                            if ooxml_local_is(tok, buf, "table-cell") {
+                                in_tc = true
+                                cell = ""
+                            }
+                            if ooxml_local_is(tok, buf, "s") {
+                                let n = std.num.parse_u64(xml_attr_local(tok, buf, "c") ?? "1") ?? 1
+                                let spaces = odt_spaces(n)
+                                odt_append(mut para, mut cell, in_para, in_tc, spaces)
+                            }
+                            if ooxml_local_is(tok, buf, "tab") {
+                                odt_append(mut para, mut cell, in_para, in_tc, "\t")
+                            }
+                            if ooxml_local_is(tok, buf, "line-break") {
+                                odt_append(mut para, mut cell, in_para, in_tc, " ")
+                            }
+                            if tok.kind is .EmptyTag {
+                                if ooxml_local_is(tok, buf, "table-cell") {
+                                    row.push(cell.clone())
+                                    in_tc = false
+                                }
+                                if ooxml_local_is(tok, buf, "p") || ooxml_local_is(tok, buf, "h") {
+                                    in_para = false
+                                }
+                            }
+                        },
+                        .EndTag => {
+                            if ooxml_local_is(tok, buf, "table-cell") {
+                                row.push(cell.clone())
+                                in_tc = false
+                            }
+                            if ooxml_local_is(tok, buf, "table-row") {
+                                if table.headers.is_empty() {
+                                    table.headers = row.clone()
+                                } else {
+                                    table.rows.push(row.clone())
+                                }
+                            }
+                            if ooxml_local_is(tok, buf, "table") {
+                                odt_emit_table(table, mut lines)
+                                in_tbl = false
+                            }
+                            if (ooxml_local_is(tok, buf, "p") || ooxml_local_is(tok, buf, "h")) && in_tc {
+                                if !cell.is_empty() && !para.trim().is_empty() {
+                                    cell.push(" ")
+                                }
+                                cell.push(para.trim())
+                                in_para = false
+                            }
+                            if (ooxml_local_is(tok, buf, "p") || ooxml_local_is(tok, buf, "h")) && !in_tbl {
+                                let line = format_odt_para(para, heading, list_depth, list_styles, list_names, mut list_counts)
+                                if !line.is_empty() {
+                                    lines.push(line)
+                                }
+                                in_para = false
+                                heading = 0
+                            }
+                            if ooxml_local_is(tok, buf, "list") && list_depth > 0 {
+                                list_depth -= 1
+                                let _ = list_names.pop() ?? ""
+                                let _ = list_counts.pop() ?? 0
+                            }
+                        },
+                        .Text | .Cdata => {
+                            if in_para {
+                                para.push(xml.decode(tok.content(buf)))
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                .NeedMore => break,
+                .Eof => break,
+            }
+        }
+    } catch {
+        xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => fail .Malformed { path: path.clone(), detail: "odt content xml failed" }
+    }
+    lines
+}
+
+priv fn odt_append(mut para: str, mut cell: str, in_para: bool, in_tc: bool, text: str) {
+    if in_para {
+        para.push(text)
+        return
+    }
+    if in_tc {
+        cell.push(text)
+    }
+}
+
+priv fn odf_outline_level(tok: xml.Token, buf: [u8]) -> u64 {
+    let raw = xml_attr_local(tok, buf, "outline-level") ?? "1"
+    let n = std.num.parse_u64(raw) ?? 1
+    if n == 0 {
+        1
+    } else {
+        n
+    }
+}
+
+priv fn format_odt_para(para: str, heading: u64, list_depth: u64, list_styles: Map<str, Vec<bool>>, list_names: Vec<str>, mut list_counts: Vec<u64>) -> str {
+    let text = para.trim()
+    if text.is_empty() {
+        return ""
+    }
+    if heading > 0 {
+        let s = ""
+        let n = if heading > 6 { 6 } else { heading }
+        for _ in 0..n {
+            s.push("#")
+        }
+        s.push(" ")
+        s.push(text)
+        return s
+    }
+    if list_depth > 0 {
+        let style = if list_names.is_empty() { "" } else { list_names[list_names.len() - 1].clone() }
+        if odt_list_numbered(list_styles, style, list_depth) {
+            let n = (if list_counts.is_empty() { 0 } else { list_counts[list_counts.len() - 1] }) + 1
+            if !list_counts.is_empty() {
+                let _ = list_counts.pop() ?? 0
+                list_counts.push(n)
+            }
+            let s = ""
+            s.push_u64(n)
+            s.push(". ")
+            s.push(text)
+            return s
+        }
+        let s = "- "
+        s.push(text)
+        return s
+    }
+    text.clone()
+}
+
+priv fn odt_list_numbered(list_styles: Map<str, Vec<bool>>, style: str, level: u64) -> bool {
+    if style.is_empty() || level == 0 {
+        return false
+    }
+    let levels = list_styles.get_cloned(style) ?? []
+    if levels.is_empty() {
+        return false
+    }
+    let idx = if level > levels.len() { levels.len() } else { level }
+    levels[idx - 1]
+}
+
+priv fn load_odt_list_styles(styles_xml: str, content_xml: str) -> Map<str, Vec<bool>> {
+    let styles = Map.new()
+    absorb_odt_list_styles(styles_xml, mut styles)
+    absorb_odt_list_styles(content_xml, mut styles)
+    styles
+}
+
+priv fn absorb_odt_list_styles(markup: str, mut styles: Map<str, Vec<bool>>) {
+    if markup.is_empty() {
+        return
+    }
+    let current = ""
+    try {
+        let scanner = xml.Scanner.new()
+        scanner.push(std.bytes.of_str(markup))
+        scanner.finish()
+        loop {
+            let step = scanner.next()?
+            match step {
+                .Token(tok) => {
+                    let buf = scanner.buffer()
+                    if tok.kind is .StartTag || tok.kind is .EmptyTag {
+                        if ooxml_local_is(tok, buf, "list-style") {
+                            current = xml_attr_local(tok, buf, "name") ?? ""
+                            if !current.is_empty() && styles.lookup(current) is .None {
+                                styles.insert(current.clone(), [])
+                            }
+                        }
+                        if !current.is_empty() && (ooxml_local_is(tok, buf, "list-level-style-number") || ooxml_local_is(tok, buf, "list-level-style-bullet")) {
+                            let level = std.num.parse_u64(xml_attr_local(tok, buf, "level") ?? "1") ?? 1
+                            let numbered = ooxml_local_is(tok, buf, "list-level-style-number")
+                            let prev = styles.get_cloned(current) ?? []
+                            styles.insert(current.clone(), odt_set_list_level(prev, level, numbered))
+                        }
+                    }
+                    if tok.kind is .EndTag && ooxml_local_is(tok, buf, "list-style") {
+                        current = ""
+                    }
+                },
+                .NeedMore => break,
+                .Eof => break,
+            }
+        }
+    } catch {
+        xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => {
+            return
+        }
+    }
+}
+
+priv fn odt_set_list_level(levels: Vec<bool>, level: u64, numbered: bool) -> Vec<bool> {
+    let out = Vec.new()
+    let want = if level == 0 { 1 } else { level }
+    let n = if levels.len() > want { levels.len() } else { want }
+    for i in 0..n {
+        if i + 1 == want {
+            out.push(numbered)
+        } else if i < levels.len() {
+            out.push(levels[i])
+        } else {
+            out.push(false)
+        }
+    }
+    out
+}
+
+priv fn odt_spaces(n: u64) -> str {
+    let s = ""
+    let cap = if n > 64 { 64 } else { n }
+    for _ in 0..cap {
+        s.push(" ")
+    }
+    s
+}
+
+priv fn odt_emit_table(table: Table, mut lines: Vec<str>) {
+    let tmp = std.bytes.Bytes.new()
+    render_table(table, 0, mut tmp)
+    let block = tmp.to_str() ?? lossy(tmp.view_of())
+    for line in block.lines() {
+        lines.push(line.clone())
+    }
+}

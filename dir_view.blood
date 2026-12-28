@@ -1,0 +1,35 @@
+namespace drishti
+
+pub fn render_dir(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let entries = try {
+        std.sys.Fs.list(path)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail .Io { path: p, detail: "list failed" }
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    if !opts.plain {
+        let extra = ""
+        extra.push_u64(entries.len())
+        extra.push(" entries")
+        header_line(mut out, path, .Directory, extra, opts.color)
+    }
+    let table = Table.new()
+    table.headers = ["name", "kind", "size"]
+    for e in entries {
+        let child = std.path.join(path, e.name)
+        let kind = match e.kind {
+            .Dir => "dir",
+            .File => "file",
+            .Symlink => "symlink",
+            .Other => "other",
+        }
+        let size = if e.kind is .File {
+            let st = std.sys.Fs.stat(child) ?? std.sys.Stat { kind: .File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 }
+            human_size(st.len)
+        } else {
+            ""
+        }
+        table.rows.push([e.name.clone(), kind, size])
+    }
+    render_table(table, line_budget(opts), mut out)
+}

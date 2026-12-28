@@ -1,0 +1,26 @@
+namespace drishti
+
+@derive(Show)
+pub enum Error {
+    Io { path: str, detail: str }
+    Malformed { path: str, detail: str }
+    Missing { path: str }
+    Limit { path: str, detail: str }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Io { path, detail } => "drishti: $path: $detail",
+        .Malformed { path, detail } => "drishti: $path: $detail",
+        .Missing { path } => "drishti: $path: not found",
+        .Limit { path, detail } => "drishti: $path: $detail",
+    }
+}
+
+pub fn io_fail(path: str, detail: str) -> Error {
+    .Io { path: path.clone(), detail: detail.clone() }
+}
+
+pub fn bad(path: str, detail: str) -> Error {
+    .Malformed { path: path.clone(), detail: detail.clone() }
+}

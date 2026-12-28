@@ -1,0 +1,150 @@
+namespace drishti
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Quit
+    Up
+    Down
+    Open
+    Back
+}
+
+pub fn interactive_run(path: str, opts: Options) needs { std.sys.Host, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } fails { Error } {
+    let state = browser_load(path, opts)?
+    let config = tui.RunConfig { title: "drishti" }
+    let rt = tui.Runtime.new(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new(16)
+    defer std.sync.Channel.release(inbox)
+    let _ = tui.run(
+        mut rt,
+        mut state,
+        config,
+        wake,
+        inbox,
+        { mut s, mut v => draw_browser(mut s, mut v) },
+        { mut s, move msg =>
+            match move msg {
+                .Quit => .Quit,
+                .Up => {
+                    browser_up(mut s)
+                    .Redraw
+                },
+                .Down => {
+                    browser_down(mut s)
+                    .Redraw
+                },
+                .Open => {
+                    try {
+                        browser_open(mut s)?
+                    } catch {
+                        e => {
+                            s.status = e.message()
+                        }
+                    }
+                    .Redraw
+                },
+                .Back => {
+                    try {
+                        browser_back(mut s)?
+                    } catch {
+                        e => {
+                            s.status = e.message()
+                        }
+                    }
+                    .Redraw
+                },
+            }
+        },
+        { mut s, ev, _ => {
+            if tui.matches_chord(tui.chord('q', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+                .Quit
+            } else {
+                if tui.matches_chord(tui.chord('k', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) {
+                    browser_up(mut s)
+                    .Redraw
+                } else {
+                    if tui.matches_chord(tui.chord('j', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) {
+                        browser_down(mut s)
+                        .Redraw
+                    } else {
+                        if tui.matches_chord(tui.chord(' ', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_PAGE_DOWN, 0), ev) {
+                            browser_page_down(mut s)
+                            .Redraw
+                        } else {
+                            if tui.matches_chord(tui.chord('b', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_PAGE_UP, 0), ev) {
+                                browser_page_up(mut s)
+                                .Redraw
+                            } else {
+                                if tui.matches_chord(tui.chord('g', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_HOME, 0), ev) {
+                                    browser_top(mut s)
+                                    .Redraw
+                                } else {
+                                    if tui.matches_chord(tui.chord('G', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_END, 0), ev) {
+                                        browser_bottom(mut s)
+                                        .Redraw
+                                    } else {
+                        if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+                            try {
+                                browser_open(mut s)?
+                            } catch {
+                                e => {
+                                    s.status = e.message()
+                                }
+                            }
+                            .Redraw
+                        } else {
+                            if tui.matches_chord(tui.chord('h', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_BACKSPACE, 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_LEFT, 0), ev) {
+                                try {
+                                    browser_back(mut s)?
+                                } catch {
+                                    e => {
+                                        s.status = e.message()
+                                    }
+                                }
+                                .Redraw
+                            } else {
+                                .None
+                            }
+                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } },
+    )
+}
+
+fn draw_browser(mut s: Browser, mut v: tui.View<Msg>) {
+    v.col(tui.Box { height: .Fill, width: .Fill, padding: tui.Insets.all(1) }) { mut v =>
+        v.text_untrusted(s.path)
+        v.scroll("body", tui.Scroll { offset_y: s.scroll.to_u32(), height: .Fill, width: .Fill }) { mut v =>
+            if s.listing {
+                if s.entries.is_empty() {
+                    v.text_untrusted("(empty)")
+                }
+                for i in 0..s.entries.len() {
+                    let label = listing_label(s.entries[i])
+                    if i == s.cursor {
+                        let marked = ""
+                        marked.push("> ")
+                        marked.push(label)
+                        v.text_untrusted(marked, tui.TextOptions { reverse: true, bold: true })
+                    } else {
+                        let marked = ""
+                        marked.push("  ")
+                        marked.push(label)
+                        v.text_untrusted(marked)
+                    }
+                }
+            } else {
+                v.text_untrusted(s.body)
+            }
+        }
+        v.text(s.status)
+    }
+}

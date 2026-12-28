@@ -1,0 +1,180 @@
+namespace drishti
+
+pub fn open_ooxml(path: str, data: [u8], label: str) -> zip.Archive fails { Error } {
+    try {
+        zip.Archive.from_bytes(data)?
+    } catch {
+        zip.Error.Truncated | zip.Error.Malformed | zip.Error.InvalidName { .. } | zip.Error.DuplicateEntry | zip.Error.Overlap | zip.Error.Unsupported { .. } | zip.Error.TooManyEntries { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. } | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing => fail .Malformed { path: path.clone(), detail: "$label is not a valid zip package" }
+    }
+}
+
+pub fn ooxml_bytes(path: str, archive: zip.Archive, name: str) -> Vec<u8> fails { Error } {
+    try {
+        zip.Archive.bytes(archive, name, zip.Options.default())?
+    } catch {
+        zip.Error.Truncated | zip.Error.Malformed | zip.Error.InvalidName { .. } | zip.Error.DuplicateEntry | zip.Error.Overlap | zip.Error.Unsupported { .. } | zip.Error.TooManyEntries { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. } | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing => fail .Missing { path: name.clone() }
+    }
+}
+
+pub fn ooxml_text(path: str, archive: zip.Archive, name: str) -> str fails { Error } {
+    let bytes = ooxml_bytes(path, archive, name)?
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => fail .Malformed { path: path.clone(), detail: "$name is not UTF-8" }
+    }
+}
+
+pub fn ooxml_text_opt(path: str, archive: zip.Archive, name: str) -> str {
+    if zip.Archive.find(archive, name) is .None {
+        return ""
+    }
+    ooxml_text(path, archive, name) ?? ""
+}
+
+pub fn ooxml_local_is(tok: xml.Token, buf: [u8], name: str) -> bool {
+    lossy(tok.local(buf)) == name
+}
+
+pub fn ooxml_attr(tok: xml.Token, buf: [u8], name: str) -> Option<str> {
+    let a = tok.attr(buf, name)
+    if a is .Some(attr) {
+        return .Some(attr.value(buf))
+    }
+    xml_attr_local(tok, buf, name)
+}
+
+pub fn xml_attr_local(tok: xml.Token, buf: [u8], name: str) -> Option<str> {
+    let attrs = tok.attrs(buf)
+    loop {
+        let next = attrs.next(buf)
+        if next is .Some(attr) {
+            if lossy(attr.local(buf)) == name {
+                return .Some(attr.value(buf))
+            }
+        } else {
+            break
+        }
+    }
+    .None
+}
+
+pub fn ooxml_core_prop(xml_text: str, tag: str) -> str {
+    if xml_text.is_empty() {
+        return ""
+    }
+    let value = ""
+    let take = false
+    try {
+        let scanner = xml.Scanner.new()
+        scanner.push(std.bytes.of_str(xml_text))
+        scanner.finish()
+        loop {
+            let step = scanner.next()?
+            match step {
+                .Token(tok) => {
+                    let buf = scanner.buffer()
+                    match tok.kind {
+                        .StartTag => {
+                            if ooxml_local_is(tok, buf, tag) {
+                                take = true
+                                value = ""
+                            }
+                        },
+                        .EndTag => {
+                            if ooxml_local_is(tok, buf, tag) {
+                                take = false
+                            }
+                        },
+                        .Text | .Cdata => {
+                            if take {
+                                value.push(xml.decode(tok.content(buf)))
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                .NeedMore => break,
+                .Eof => break,
+            }
+        }
+    } catch {
+        xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => {
+            return ""
+        }
+    }
+    value.trim()
+}
+
+pub fn word_count(text: str) -> u64 {
+    let n: u64 = 0
+    let in_word = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let space = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        if space {
+            in_word = false
+        } else {
+            if !in_word {
+                n += 1
+                in_word = true
+            }
+        }
+    }
+    n
+}
+
+pub fn resolve_rel_target(base_dir: str, target: str) -> str {
+    if target.starts_with("/") {
+        let owned = ""
+        owned.push(target[1..])
+        return owned
+    }
+    if target.starts_with("../") {
+        let parent = std.path.parent(base_dir) ?? ""
+        let rest = ""
+        rest.push(target[3..])
+        if parent.is_empty() {
+            return rest
+        }
+        return std.path.join(parent, rest)
+    }
+    if base_dir.is_empty() {
+        return target.clone()
+    }
+    std.path.join(base_dir, target)
+}
+
+pub fn parse_rels_map(rels_xml: str) -> Map<str, str> {
+    let rels = Map.new()
+    if rels_xml.is_empty() {
+        return rels
+    }
+    try {
+        let scanner = xml.Scanner.new()
+        scanner.push(std.bytes.of_str(rels_xml))
+        scanner.finish()
+        loop {
+            let step = scanner.next()?
+            match step {
+                .Token(tok) => {
+                    let buf = scanner.buffer()
+                    if (tok.kind is .StartTag || tok.kind is .EmptyTag) && ooxml_local_is(tok, buf, "Relationship") {
+                        let id = ooxml_attr(tok, buf, "Id") ?? ""
+                        let target = ooxml_attr(tok, buf, "Target") ?? ""
+                        if !id.is_empty() {
+                            rels.insert(id, target)
+                        }
+                    }
+                },
+                .NeedMore => break,
+                .Eof => break,
+            }
+        }
+    } catch {
+        xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => {
+            rels = Map.new()
+        }
+    }
+    rels
+}

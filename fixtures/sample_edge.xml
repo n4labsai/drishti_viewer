@@ -1,0 +1,12 @@
+<?xml version="1.0"?>
+<!-- edge-case XML -->
+<root xmlns:d="https://drishti.local">
+  <item d:id="a&amp;b">text &lt;escaped&gt;</item>
+  <raw><![CDATA[keep <tags> & raw]]></raw>
+  <empty/>
+  <deep>
+    <level>
+      <leaf>hidden-by-depth</leaf>
+    </level>
+  </deep>
+</root>

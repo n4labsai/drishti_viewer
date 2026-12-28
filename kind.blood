@@ -1,0 +1,85 @@
+namespace drishti
+
+/// Detected file family. Implemented kinds have viewers; audio and video stay
+/// in the enum so later adapters can plug in without rewriting detection.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Text
+    Markdown
+    Csv
+    Tsv
+    Json
+    Xlsx
+    Docx
+    Png
+    Jpeg
+    Gif
+    Webp
+    Directory
+    Zip
+    Binary
+    Pdf
+    Pptx
+    Audio
+    Video
+    Rtf
+    Odt
+    Ods
+    Odp
+    Epub
+    Yaml
+    Toml
+    Xml
+}
+
+pub fn Kind.label(k: Kind) -> str {
+    match k {
+        .Text => "text",
+        .Markdown => "markdown",
+        .Csv => "csv",
+        .Tsv => "tsv",
+        .Json => "json",
+        .Xlsx => "xlsx",
+        .Docx => "docx",
+        .Png => "png",
+        .Jpeg => "jpeg",
+        .Gif => "gif",
+        .Webp => "webp",
+        .Directory => "directory",
+        .Zip => "zip",
+        .Binary => "binary",
+        .Pdf => "pdf",
+        .Pptx => "pptx",
+        .Audio => "audio",
+        .Video => "video",
+        .Rtf => "rtf",
+        .Odt => "odt",
+        .Ods => "ods",
+        .Odp => "odp",
+        .Epub => "epub",
+        .Yaml => "yaml",
+        .Toml => "toml",
+        .Xml => "xml",
+    }
+}
+
+pub fn Kind.is_v1(k: Kind) -> bool {
+    match k {
+        .Audio | .Video => false,
+        _ => true,
+    }
+}
+
+pub fn Kind.is_image(k: Kind) -> bool {
+    match k {
+        .Png | .Jpeg | .Gif | .Webp => true,
+        _ => false,
+    }
+}
+
+pub fn Kind.is_textish(k: Kind) -> bool {
+    match k {
+        .Text | .Markdown | .Csv | .Tsv | .Json | .Yaml | .Toml | .Xml => true,
+        _ => false,
+    }
+}

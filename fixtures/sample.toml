@@ -1,0 +1,10 @@
+title = "Drishti"
+readonly = true
+wave = 4
+
+[limits]
+ram = "low"
+startup = "fast"
+
+[owner]
+name = "N4 Labs"

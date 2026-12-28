@@ -1,0 +1,120 @@
+namespace drishti
+
+pub fn render_image_bytes(path: str, data: [u8], kind: Kind, opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let caps = image.Caps.default()
+    let header = try {
+        image.inspect(data, caps)?
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail .Malformed { path: path.clone(), detail: "image decode failed" }
+    }
+    let extra = ""
+    extra.push_u64(header.w.to_u64())
+    extra.push_byte('x')
+    extra.push_u64(header.h.to_u64())
+    extra.push("  ")
+    extra.push_u64(header.channels.to_u64())
+    extra.push(" ch")
+    if header.has_alpha {
+        extra.push("  alpha")
+    }
+    extra.push("  ")
+    extra.push(human_size(data.len()))
+    if !opts.plain {
+        header_line(mut out, path, kind, extra, opts.color)
+    } else {
+        out.push_str(extra)
+        out.push_byte('\n')
+    }
+    if !opts.preview {
+        return
+    }
+    let img = try {
+        image.decode(data, caps)?
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail .Malformed { path: path.clone(), detail: "image pixels failed" }
+    }
+    render_preview(img, opts, mut out)
+}
+
+pub fn render_preview(img: image.Image, opts: Options, mut out: std.bytes.Bytes) {
+    let max_w = if opts.width < 8 { 8 } else { opts.width }
+    let cols = std.num.min(img.w.to_u64(), max_w)
+    let scale_num = img.w.to_u64()
+    let rows_src = img.h.to_u64()
+    let rows = if scale_num == 0 { 0 } else { (rows_src * cols + scale_num - 1) / scale_num }
+    let preview_rows = std.num.min(rows, 40)
+    let y = 0
+    while y < preview_rows {
+        let x = 0
+        while x < cols {
+            let top = sample_rgb(img, x, y * 2, cols, preview_rows * 2)
+            let bot = sample_rgb(img, x, y * 2 + 1, cols, preview_rows * 2)
+            if opts.color {
+                emit_half(top, bot, mut out)
+            } else {
+                out.push_byte(shade(top))
+            }
+            x += 1
+        }
+        if !opts.color {
+            out.push_byte('\n')
+        } else {
+            out.push_byte(27)
+            out.push_str("[0m\n")
+        }
+        y += 1
+    }
+}
+
+priv fn sample_rgb(img: image.Image, x: u64, y: u64, cols: u64, rows: u64) -> (u8, u8, u8) {
+    if cols == 0 || rows == 0 || img.w == 0 || img.h == 0 {
+        return (0, 0, 0)
+    }
+    let sx = x * img.w.to_u64() / cols
+    let sy = y * img.h.to_u64() / rows
+    let px = std.num.min(sx, img.w.to_u64() - 1)
+    let py = std.num.min(sy, img.h.to_u64() - 1)
+    let i = (py * img.w.to_u64() + px) * 4
+    if i + 2 >= img.pixels.len() {
+        return (0, 0, 0)
+    }
+    (img.pixels[i], img.pixels[i + 1], img.pixels[i + 2])
+}
+
+priv fn emit_half(top: (u8, u8, u8), bot: (u8, u8, u8), mut out: std.bytes.Bytes) {
+    out.push_byte(27)
+    out.push_str("[38;2;")
+    push_rgb(top, mut out)
+    out.push_str(";48;2;")
+    push_rgb(bot, mut out)
+    out.push_byte('m')
+    out.push_str("▀")
+}
+
+priv fn push_rgb(c: (u8, u8, u8), mut out: std.bytes.Bytes) {
+    let s = ""
+    s.push_u64(c.0.to_u64())
+    out.push_str(s)
+    out.push_byte(';')
+    s = ""
+    s.push_u64(c.1.to_u64())
+    out.push_str(s)
+    out.push_byte(';')
+    s = ""
+    s.push_u64(c.2.to_u64())
+    out.push_str(s)
+}
+
+priv fn shade(c: (u8, u8, u8)) -> u8 {
+    let v = (c.0.to_u64() + c.1.to_u64() + c.2.to_u64()) / 3
+    if v > 200 {
+        return ' '
+    }
+    if v > 140 {
+        return '.'
+    }
+    if v > 80 {
+        return '+'
+    }
+    '#'
+}

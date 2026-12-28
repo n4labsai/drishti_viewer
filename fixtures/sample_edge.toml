@@ -1,0 +1,29 @@
+# edge-case TOML
+title = "Drishti Wave 4"
+pi = 3.14
+hex = 0x2A
+when = 1979-05-27T07:32:00Z
+literal = 'C:\Users\drishti'
+multi = """
+line one
+line two
+"""
+
+[package]
+name = "drishti"
+meta.lang = "blood"
+
+[package.limits]
+ram = "low"
+
+[[plugin]]
+name = "yaml"
+enabled = true
+
+[[plugin]]
+name = "xml"
+enabled = false
+
+[owner]
+info = { city = "Pune", zip = 411001 }
+tags = ["viewer", "readonly"]

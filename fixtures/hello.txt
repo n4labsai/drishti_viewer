@@ -1,0 +1,3 @@
+Drishti sample text
+line two
+line three with unicode: दृष्टि

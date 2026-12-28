@@ -1,0 +1,353 @@
+namespace drishti
+
+fn render_wave3(path: str, opts: Options) -> str needs { std.sys.Fs } fails { Error, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    render_path(path, opts, mut out)?
+    out.to_str()?
+}
+
+test "detects wave 3 fixtures from disk" {
+    provide { std.sys.Host } {
+        assert detect_path("fixtures/sample.rtf")? == .Rtf
+        assert detect_path("fixtures/sample.odt")? == .Odt
+        assert detect_path("fixtures/sample.ods")? == .Ods
+        assert detect_path("fixtures/sample.odp")? == .Odp
+        assert detect_path("fixtures/sample.epub")? == .Epub
+    }
+}
+
+test "rtf viewer extracts text metadata unicode and tables" {
+    provide { std.sys.Host } {
+        let text = render_wave3("fixtures/sample.rtf", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("title: Drishti Sample ODT")
+        assert text.contains("author: Drishti Fixtures")
+        assert !text.contains("Drishti FixturesDrishti Fixtures")
+        assert text.contains("Drishti Wave 3 Document")
+        assert text.contains("café")
+        assert text.contains("दृष्टि")
+        assert text.contains("First bullet about read-only viewing")
+        assert text.contains("Format")
+        assert text.contains("Wave 3")
+        assert text.contains("Closing paragraph after the table.")
+        assert !text.contains("Times New Roman")
+        assert !text.contains("Liberation Serif")
+    }
+}
+
+test "rtf decoder honors hex unicode ansicpg and skips destinations" {
+    let src = "{\\rtf1\\ansi\\ansicpg1252{\\fonttbl{\\f0 Arial;}}{\\colortbl;\\red0\\green0\\blue0;}{\\stylesheet{\\s0 Normal;}}{\\info{\\title Cafe}{\\author Ada}{\\operator Hidden}}{\\*\\generator skip-me}{\\pict abc}\\pard caf\\'e9 and \\u233?\\par{\\trowd\\cellx1000\\cellx2000 A\\cell B\\cell\\row}}"
+    let out = std.bytes.Bytes.new()
+    render_rtf_bytes("mem.rtf", std.bytes.of_str(src), Options { color: false, all: true, plain: true, ..Options.defaults() }, mut out)?
+    let text = out.to_str()?
+    assert text.contains("café")
+    assert text.contains("A | B")
+    assert !text.contains("Arial")
+    assert !text.contains("skip-me")
+    assert !text.contains("Hidden")
+    assert !text.contains("abc")
+}
+
+test "rtf info metadata is shown unless plain" {
+    let src = "{\\rtf1\\ansi{\\info{\\title Cafe}{\\author Ada}}\\pard Hello\\par}"
+    let out = std.bytes.Bytes.new()
+    render_rtf_bytes("mem.rtf", std.bytes.of_str(src), Options { color: false, all: true, ..Options.defaults() }, mut out)?
+    let text = out.to_str()?
+    assert text.contains("title: Cafe")
+    assert text.contains("author: Ada")
+    assert text.contains("Hello")
+}
+
+test "malformed rtf is reported" {
+    let out = std.bytes.Bytes.new()
+    let failed = false
+    try {
+        render_rtf_bytes("bad.rtf", b"not rtf", Options.defaults(), mut out)?
+    } catch {
+        Error.Malformed { .. } => {
+            failed = true
+        },
+        Error.Io { .. } | Error.Missing { .. } | Error.Limit { .. } => {
+            failed = false
+        },
+    }
+    assert failed
+}
+
+test "odt viewer renders headings lists tables metadata and unicode" {
+    provide { std.sys.Host } {
+        let text = render_wave3("fixtures/sample.odt", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("Drishti Sample ODT")
+        assert text.contains("Drishti Fixtures")
+        assert text.contains("# Drishti Wave 3 Document")
+        assert text.contains("café")
+        assert text.contains("दृष्टि")
+        assert text.contains("- First bullet about read-only viewing")
+        assert text.contains("1. Open the file read-only")
+        assert text.contains("2. Jump with")
+        assert text.contains("Format")
+        assert text.contains("Wave 3")
+        assert text.contains("Closing paragraph after the table.")
+    }
+}
+
+test "ods lists sheets selects Stats and keeps unicode" {
+    provide { std.sys.Host } {
+        let text = render_wave3("fixtures/sample.ods", Options { color: false, ..Options.defaults() })?
+        assert text.contains("people")
+        assert text.contains("Stats")
+        assert text.contains("Ada Lovelace")
+        assert text.contains("café")
+        assert text.contains("दृष्टि")
+        let stats = render_wave3("fixtures/sample.ods", Options { color: false, sheet: "Stats", ..Options.defaults() })?
+        assert stats.contains("[Stats]")
+        assert stats.contains("metric")
+        assert stats.contains("Wave 3")
+        assert !stats.contains("Ada Lovelace")
+    }
+}
+
+test "ods row cap can truncate" {
+    provide { std.sys.Host } {
+        let text = render_wave3("fixtures/sample.ods", Options { color: false, lines: 1, all: false, ..Options.defaults() })?
+        assert text.contains("Ada Lovelace")
+        assert text.contains("more rows")
+        assert !text.contains("Grace Hopper")
+    }
+}
+
+test "odp lists slides and honors --slide and --notes" {
+    provide { std.sys.Host } {
+        let listing = render_wave3("fixtures/sample.odp", Options { color: false, ..Options.defaults() })?
+        assert listing.contains("Drishti Sample Deck")
+        assert listing.contains("Drishti Wave 2 Slides")
+        assert listing.contains("First slide bullet")
+        assert listing.contains("more slides")
+        assert !listing.contains("Jump here with --slide 2")
+        let slide2 = render_wave3("fixtures/sample.odp", Options { color: false, slide: 2, ..Options.defaults() })?
+        assert slide2.contains("Second Slide Title")
+        assert slide2.contains("Jump here with --slide 2")
+        let notes = render_wave3("fixtures/sample.odp", Options { color: false, notes: true, all: true, ..Options.defaults() })?
+        assert notes.contains("Speaker notes for the opening slide")
+    }
+}
+
+test "epub shows metadata chapters and honors --chapter and --all" {
+    provide { std.sys.Host } {
+        let text = render_wave3("fixtures/sample.epub", Options { color: false, ..Options.defaults() })?
+        assert text.contains("Drishti Sample EPUB")
+        assert text.contains("Drishti Fixtures")
+        assert text.contains("language: en")
+        assert text.contains("publisher: Drishti Fixtures")
+        assert text.contains("chapters:")
+        assert text.contains("Title Page")
+        assert text.contains("--- chapter 1 ---")
+        assert text.contains("more chapters")
+        assert !text.contains("First bullet about read-only viewing")
+        let ch2 = render_wave3("fixtures/sample.epub", Options { color: false, chapter: 2, ..Options.defaults() })?
+        assert ch2.contains("--- chapter 2 ---")
+        assert ch2.contains("café")
+        assert ch2.contains("दृष्टि")
+        assert ch2.contains("- First bullet about read-only viewing")
+        assert !ch2.contains("--- chapter 1 ---")
+        let all = render_wave3("fixtures/sample.epub", Options { color: false, all: true, ..Options.defaults() })?
+        assert all.contains("--- chapter 1 ---")
+        assert all.contains("--- chapter 2 ---")
+        assert all.contains("Closing paragraph after the table.")
+    }
+}
+
+test "malformed odt ods odp and epub are reported" {
+    let out = std.bytes.Bytes.new()
+    let bad_odt = false
+    try {
+        render_odt_bytes("bad.odt", b"PK\x03\x04not-a-zip", Options.defaults(), mut out)?
+    } catch {
+        Error.Malformed { .. } => {
+            bad_odt = true
+        },
+        Error.Io { .. } | Error.Missing { .. } | Error.Limit { .. } => {
+            bad_odt = false
+        },
+    }
+    assert bad_odt
+    let bad_ods = false
+    try {
+        render_ods_bytes("bad.ods", b"PK\x03\x04not-a-zip", Options.defaults(), mut out)?
+    } catch {
+        Error.Malformed { .. } => {
+            bad_ods = true
+        },
+        Error.Io { .. } | Error.Missing { .. } | Error.Limit { .. } => {
+            bad_ods = false
+        },
+    }
+    assert bad_ods
+    let bad_odp = false
+    try {
+        render_odp_bytes("bad.odp", b"PK\x03\x04not-a-zip", Options.defaults(), mut out)?
+    } catch {
+        Error.Malformed { .. } => {
+            bad_odp = true
+        },
+        Error.Io { .. } | Error.Missing { .. } | Error.Limit { .. } => {
+            bad_odp = false
+        },
+    }
+    assert bad_odp
+    let bad_epub = false
+    try {
+        render_epub_bytes("bad.epub", b"PK\x03\x04not-a-zip", Options.defaults(), mut out)?
+    } catch {
+        Error.Malformed { .. } => {
+            bad_epub = true
+        },
+        Error.Io { .. } | Error.Missing { .. } | Error.Limit { .. } => {
+            bad_epub = false
+        },
+    }
+    assert bad_epub
+}
+
+test "interactive odp and epub listings expose slides and chapters" {
+    provide { std.sys.Host } {
+        let opts = Options { color: false, ..Options.defaults() }
+        let deck = browser_load("fixtures/sample.odp", opts)?
+        assert deck.listing
+        assert deck.entries.len() == 2
+        browser_down(mut deck)
+        browser_open(mut deck)?
+        assert deck.body.contains("Second Slide Title")
+        let book = browser_load("fixtures/sample.epub", opts)?
+        assert book.listing
+        assert book.entries.len() == 2
+        browser_down(mut book)
+        browser_open(mut book)?
+        assert book.body.contains("First bullet about read-only viewing")
+    }
+}
+
+test "epub nested list keeps parent item text" {
+    provide { std.sys.Host } {
+        let real = render_wave3("fixtures/real.epub", Options { color: false, all: true, ..Options.defaults() })?
+        assert real.contains("- Second bullet: दृष्टि")
+        assert real.contains("- Nested bullet: 日本語")
+        let book = render_wave3("fixtures/book.epub", Options { color: false, all: true, chapter: 3, ..Options.defaults() })?
+        assert book.contains("- item b1")
+        assert book.contains("- nested b1.1")
+    }
+}
+
+test "rtf surrogate pairs decode supplementary emoji" {
+    provide { std.sys.Host } {
+        let text = render_wave3("fixtures/pandoc_real.rtf", Options { color: false, all: true, plain: true, ..Options.defaults() })?
+        assert text.contains("emoji 😀")
+        assert !text.contains("emoji ��")
+    }
+    let src = "{\\rtf1\\ansi\\uc1 emoji \\u-10179?\\u-8704?\\par lone \\u-10179!?\\par}"
+    let out = std.bytes.Bytes.new()
+    render_rtf_bytes("pair.rtf", std.bytes.of_str(src), Options { color: false, all: true, plain: true, ..Options.defaults() }, mut out)?
+    let text = out.to_str()?
+    assert text.contains("emoji 😀")
+    assert text.contains("lone ")
+}
+
+test "truncated rtf is rejected" {
+    provide { std.sys.Host } {
+        let failed = false
+        try {
+            let _ = render_wave3("fixtures/truncated.rtf", Options { color: false, all: true, ..Options.defaults() })?
+        } catch {
+            Error.Malformed { .. } => {
+                failed = true
+            },
+            Error.Io { .. } | Error.Missing { .. } | Error.Limit { .. } | std.Malformed { .. } => {
+                failed = false
+            },
+        }
+        assert failed
+        let short = false
+        try {
+            let _ = render_wave3("fixtures/truncated_100.rtf", Options { color: false, all: true, ..Options.defaults() })?
+        } catch {
+            Error.Malformed { .. } => {
+                short = true
+            },
+            Error.Io { .. } | Error.Missing { .. } | Error.Limit { .. } | std.Malformed { .. } => {
+                short = false
+            },
+        }
+        assert short
+        let ok = render_wave3("fixtures/sample.rtf", Options { color: false, all: true, ..Options.defaults() })?
+        assert ok.contains("Closing paragraph after the table.")
+    }
+}
+
+test "ods keeps interior empty cells and trims trailing padding" {
+    provide { std.sys.Host } {
+        let text = render_wave3("fixtures/hand.ods", Options { color: false, all: true, plain: true, ..Options.defaults() })?
+        let gap = ""
+        for line in text.lines() {
+            if line.contains("gap") && line.contains("after-gap") {
+                gap = line.clone()
+            }
+        }
+        assert !gap.is_empty()
+        let after = gap.find("after-gap") ?? 0
+        let start = gap.find("gap") ?? 0
+        assert after > start + 8
+        assert text.contains("repeat-row")
+    }
+}
+
+test "odp notes omit slide-number placeholders" {
+    provide { std.sys.Host } {
+        let notes = render_wave3("fixtures/made.odp", Options { color: false, notes: true, all: true, ..Options.defaults() })?
+        assert notes.contains("Notes for slide 1: résumé")
+        assert !notes.contains("<number>")
+    }
+}
+
+test "odt numbered lists use decimal markers" {
+    provide { std.sys.Host } {
+        let text = render_wave3("fixtures/pandoc_real.odt", Options { color: false, all: true, plain: true, ..Options.defaults() })?
+        assert text.contains("- Second bullet: दृष्टि")
+        assert text.contains("- Nested bullet: 日本語")
+        assert text.contains("1. Numbered one")
+        assert text.contains("2. Numbered two")
+        assert !text.contains("- Numbered one")
+    }
+}
+
+test "epub chapter titles avoid raw spine paths" {
+    provide { std.sys.Host } {
+        let text = render_wave3("fixtures/book.epub", Options { color: false, ..Options.defaults() })?
+        assert text.contains("chapters:")
+        assert !text.contains("EPUB/nav.xhtml")
+        assert text.contains("Chapter 1: दृष्टि café")
+        assert text.contains("Contents") || text.contains("Multi Chapter Book")
+    }
+}
+
+test "odt table pads east asian wide characters by display width" {
+    provide { std.sys.Host } {
+        let text = render_wave3("fixtures/pandoc_real.odt", Options { color: false, all: true, plain: true, ..Options.defaults() })?
+        let header = ""
+        let wide = ""
+        let ascii = ""
+        for line in text.lines() {
+            if line.contains("Name") && line.contains("City") {
+                header = line.clone()
+            }
+            if line.contains("Ada Lovelace") {
+                ascii = line.clone()
+            }
+            if line.contains("山田太郎") {
+                wide = line.clone()
+            }
+        }
+        assert !header.is_empty()
+        assert !wide.is_empty()
+        assert display_width(header) == display_width(ascii)
+        assert display_width(header) == display_width(wide)
+    }
+}

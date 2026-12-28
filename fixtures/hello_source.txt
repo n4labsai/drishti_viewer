@@ -1,0 +1,9 @@
+namespace hello
+
+pub fn greet(name: str) -> str {
+    "hello, $name"
+}
+
+test "greets" {
+    assert greet("drishti") == "hello, drishti"
+}

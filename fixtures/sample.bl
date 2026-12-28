@@ -1,0 +1,6 @@
+namespace hello
+
+pub fn greet(name: str) -> str {
+    // sample Blood source
+    "hello, $name"
+}

@@ -1,0 +1,65 @@
+namespace drishti
+
+fn paint_fixture(path: str, src: str, color: bool) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let opts = Options { color, plain: false, ..Options.defaults() }
+    render_text_bytes(path, std.bytes.of_str(src), opts, mut out)
+    out.to_str()?
+}
+
+test "bl files highlight Blood keywords when color is on" {
+    let text = paint_fixture("sample.bl", "pub fn greet() {\n    // hi\n    let n = 42\n    let s = \"ok\"\n}\n", true)?
+    assert text.contains("\x1b[1;34m")
+    assert strip_ansi(text).contains("pub fn greet")
+    assert strip_ansi(text).contains("42")
+}
+
+test "python keywords strings comments and numbers are colored" {
+    let text = paint_fixture("sample.py", "def greet():\n    # note\n    return \"hi\" + str(7)\n", true)?
+    assert text.contains("\x1b[1;34mdef")
+    assert text.contains("\x1b[32m\"hi\"")
+    assert text.contains("\x1b[90m# note")
+    assert text.contains("\x1b[33m7")
+}
+
+test "javascript keywords are colored after the js lexer alias fix" {
+    let text = paint_fixture("sample.js", "const x = 1 // c\nfunction f() { return \"z\" }\n", true)?
+    assert text.contains("\x1b[1;34mconst")
+    assert text.contains("\x1b[1;34mfunction")
+    assert text.contains("\x1b[32m\"z\"")
+}
+
+test "go html and css get lightweight highlighting" {
+    let go = paint_fixture("main.go", "package main\nfunc greet() {\n    // hi\n    n := 3\n    s := \"ok\"\n}\n", true)?
+    assert go.contains("\x1b[1;34mpackage")
+    assert go.contains("\x1b[1;34mfunc")
+    assert go.contains("\x1b[90m// hi")
+    assert go.contains("\x1b[33m3")
+    assert go.contains("\x1b[32m\"ok\"")
+    let html = paint_fixture("index.html", "<html><!-- c --><body class=\"x\">12</body></html>\n", true)?
+    assert html.contains("\x1b[1;34mhtml")
+    assert html.contains("\x1b[90m<!-- c -->")
+    assert html.contains("\x1b[32m\"x\"")
+    assert html.contains("\x1b[33m12")
+    let css = paint_fixture("app.css", "@media screen {\n  /* c */\n  color: #fff;\n  width: 12px;\n  content: \"z\";\n}\n", true)?
+    assert css.contains("\x1b[1;34m@media")
+    assert css.contains("\x1b[90m/* c */")
+    assert css.contains("\x1b[33m#fff")
+    assert css.contains("\x1b[32m\"z\"")
+}
+
+test "block comments keep lexer state across lines" {
+    let css = paint_fixture("app.css", "/* start\nstill */\ncolor: red;\n", true)?
+    assert css.contains("\x1b[90m/* start")
+    assert css.contains("\x1b[90mstill */")
+    assert css.contains("\x1b[35mcolor")
+}
+
+test "highlighting falls back to plain text when color is off" {
+    let text = paint_fixture("sample.py", "def greet():\n    return 1\n", false)?
+    assert !text.contains("\x1b")
+    assert text.contains("def greet")
+    let bl = paint_fixture("sample.bl", "pub fn greet() {}\n", false)?
+    assert !bl.contains("\x1b")
+    assert bl.contains("pub fn greet")
+}

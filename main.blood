@@ -1,0 +1,112 @@
+namespace drishti
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(positional: true, help: "File or directory to view")
+    path: str = ".",
+    @cli.Command(short: "n", long: "lines", help: "Maximum rows or lines to show")
+    lines: u64 = 200,
+    @cli.Command(long: "all", help: "Show the whole file")
+    all: bool = false,
+    @cli.Command(long: "width", help: "Wrap or preview width")
+    width: u64 = 80,
+    @cli.Command(long: "no-color", help: "Disable ANSI color")
+    no_color: bool = false,
+    @cli.Command(long: "color", help: "Force ANSI color even when stdout is not a TTY")
+    force_color: bool = false,
+    @cli.Command(long: "plain", help: "Omit headers and decoration")
+    plain: bool = false,
+    @cli.Command(long: "sheet", help: "Excel or OpenDocument sheet name")
+    sheet: str = "",
+    @cli.Command(long: "entry", help: "Inspect a path inside a zip archive")
+    entry: str = "",
+    @cli.Command(long: "detect", help: "Print the detected format and exit")
+    detect: bool = false,
+    @cli.Command(long: "interactive", help: "Open the terminal browser")
+    interactive: bool = false,
+    @cli.Command(long: "no-preview", help: "Skip image pixel preview")
+    no_preview: bool = false,
+    @cli.Command(long: "page", help: "PDF page number to show")
+    page: u64 = 0,
+    @cli.Command(long: "pages", help: "PDF page range such as 1-5")
+    pages: str = "",
+    @cli.Command(long: "slide", help: "PowerPoint or Impress slide number to show")
+    slide: u64 = 0,
+    @cli.Command(long: "notes", help: "Include PowerPoint or Impress speaker notes")
+    notes: bool = false,
+    @cli.Command(long: "chapter", help: "EPUB chapter number to show")
+    chapter: u64 = 0,
+    @cli.Command(long: "depth", help: "Collapse XML deeper than N levels")
+    depth: u64 = 0,
+    @cli.Command(long: "gui", help: "Open the native desktop viewer")
+    gui: bool = false,
+    @cli.Command(long: "gui-ready", help: "Write a ready stamp after the first GUI frame")
+    gui_ready: str = "",
+    @cli.Command(long: "gui-frames", help: "Close the GUI after this many frames (0 keeps it open)")
+    gui_frames: u64 = 0,
+}
+
+pub fn options_from(a: Args, color: bool) -> Options {
+    let base = Options.defaults()
+    Options {
+        lines: a.lines,
+        all: a.all,
+        width: a.width,
+        color: (a.force_color || color) && !a.no_color,
+        sheet: a.sheet.clone(),
+        entry: a.entry.clone(),
+        plain: a.plain,
+        preview: !a.no_preview && base.preview,
+        page: a.page,
+        pages: a.pages.clone(),
+        slide: a.slide,
+        notes: a.notes,
+        chapter: a.chapter,
+        depth: a.depth,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, GuiHost } {
+        try {
+            run()?
+            0
+        } catch {
+            Error.Io { .. } | Error.Malformed { .. } | Error.Missing { .. } | Error.Limit { .. } => 1,
+            std.sys.IoError { .. } => 1,
+            usage => cli.report(usage),
+        }
+    }
+}
+
+fn run() needs { std.sys.Host, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, GuiHost } fails { Error, std.sys.IoError, cli.Usage } {
+    let args = cli.try_parse_env_as<Args>("drishti", "0.1.0")?
+    let fd: i32 = 1
+    let tty = std.sys.Stdio.is_tty(fd)
+    let opts = options_from(args, tty)
+    if args.gui {
+        gui_run(args.path, args.gui_ready, args.gui_frames)?
+        return
+    }
+    if args.detect {
+        let kind = detect_path(args.path)?
+        std.sys.Stdio.write_out(kind.label())?
+        std.sys.Stdio.write_out("\n")?
+        return
+    }
+    if args.interactive && tty {
+        interactive_run(args.path, opts)?
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    try {
+        render_path(args.path, opts, mut out)?
+    } catch {
+        e => {
+            std.sys.Stdio.write_err_bytes(std.bytes.of_str(e.message()))?
+            std.sys.Stdio.write_err_bytes(b"\n")?
+            fail e
+        }
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}

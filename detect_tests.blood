@@ -1,0 +1,67 @@
+namespace drishti
+
+test "png magic wins over extension" {
+    let kind = detect("photo.bin", b"\x89PNG\r\n\x1a\nrest", false)
+    assert kind == .Png
+}
+
+test "jpeg gif webp magic" {
+    assert detect("a", b"\xff\xd8\xff\xe0", false) == .Jpeg
+    assert detect("a", b"GIF89a....", false) == .Gif
+    assert detect("a", b"RIFF\x00\x00\x00\x00WEBP", false) == .Webp
+}
+
+test "zip magic uses extension for office files" {
+    assert detect("book.xlsx", b"PK\x03\x04", false) == .Xlsx
+    assert detect("deck.pptx", b"PK\x03\x04", false) == .Pptx
+    assert detect("notes.docx", b"PK\x03\x04", false) == .Docx
+    assert detect("notes.odt", b"PK\x03\x04", false) == .Odt
+    assert detect("book.ods", b"PK\x03\x04", false) == .Ods
+    assert detect("deck.odp", b"PK\x03\x04", false) == .Odp
+    assert detect("book.epub", b"PK\x03\x04", false) == .Epub
+    assert detect("archive.zip", b"PK\x03\x04", false) == .Zip
+}
+
+test "rtf magic and odf epub mimetype prefixes" {
+    assert detect("note.bin", b"{\\rtf1\\ansi hello}", false) == .Rtf
+    assert detect("note.rtf", b"plain", false) == .Rtf
+    let odt = b"PK\x03\x04........mimetypeapplication/vnd.oasis.opendocument.text"
+    let ods = b"PK\x03\x04........mimetypeapplication/vnd.oasis.opendocument.spreadsheet"
+    let odp = b"PK\x03\x04........mimetypeapplication/vnd.oasis.opendocument.presentation"
+    let epub = b"PK\x03\x04........mimetypeapplication/epub+zip"
+    assert detect("blob.bin", odt, false) == .Odt
+    assert detect("blob.bin", ods, false) == .Ods
+    assert detect("blob.bin", odp, false) == .Odp
+    assert detect("blob.bin", epub, false) == .Epub
+}
+
+test "pdf and media magic" {
+    assert detect("doc", b"%PDF-1.7", false) == .Pdf
+    assert detect("song", b"ID3....", false) == .Audio
+    assert detect("clip", b"\x00\x00\x00\x18ftypisom", false) == .Video
+}
+
+test "extension fallback for text families" {
+    assert detect("notes.md", b"# hi", false) == .Markdown
+    assert detect("table.csv", b"a,b\n", false) == .Csv
+    assert detect("table.tsv", b"a\tb\n", false) == .Tsv
+    assert detect("data.json", b"{}", false) == .Json
+    assert detect("main.blood", b"namespace x\n", false) == .Text
+    assert detect("main.bl", b"namespace x\n", false) == .Text
+    assert lang_for_path("main.bl") == "blood"
+    assert lang_for_path("app.js") == "js"
+    assert lang_for_path("app.ts") == "ts"
+}
+
+test "directory flag beats bytes" {
+    assert detect("fixtures", b"", true) == .Directory
+}
+
+test "binary sniff when no magic or extension" {
+    let kind = detect("blob", b"\x00\x01\x02\x03", false)
+    assert kind == .Binary
+}
+
+test "plain bytes without extension are text" {
+    assert detect("README", b"hello world\n", false) == .Text
+}

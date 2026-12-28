@@ -1,0 +1,80 @@
+namespace drishti
+
+test "csv parser reads header and rows" {
+    let data = std.bytes.of_str("name,age\nAda,36\nAlan,41\n")
+    let table = parse_table("t.csv", data, csv.Options.rfc4180())?
+    assert table.headers.len() == 2
+    assert table.headers[0] == "name"
+    assert table.rows.len() == 2
+    assert table.rows[0][0] == "Ada"
+    assert table.rows[1][1] == "41"
+}
+
+test "tsv parser uses tab delimiter" {
+    let data = std.bytes.of_str("name\trole\nAda\tmath\n")
+    let table = parse_table("t.tsv", data, csv.Options.tsv())?
+    assert table.headers[1] == "role"
+    assert table.rows[0][1] == "math"
+}
+
+test "json pretty printer formats objects" {
+    let pretty = std.json.format_pretty("{\"a\":1,\"b\":[true,null]}")?
+    assert pretty.contains("\"a\"")
+    assert pretty.contains("true")
+}
+
+test "json tree renderer walks nested values" {
+    let out = std.bytes.Bytes.new()
+    render_json_tree("t.json", std.bytes.of_str("{\"name\":\"Drishti\",\"n\":2}"), mut out)?
+    let text = out.to_str()?
+    assert text.contains("name:")
+    assert text.contains("Drishti")
+    assert text.contains("n: 2")
+}
+
+test "markdown ansi renderer keeps heading text" {
+    let rendered = md.to_ansi("# Title\n\nHello **world**\n", 80)
+    assert rendered.contains("Title")
+    assert rendered.contains("world")
+}
+
+test "xlsx workbook lists sheets and cells" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("fixtures/sample.xlsx")?
+        let book = open_workbook("fixtures/sample.xlsx", data)?
+        assert book.sheets.len() == 2
+        assert book.sheets[0].name == "People"
+        assert book.sheets[1].name == "Stats"
+        let out = std.bytes.Bytes.new()
+        let opts = Options.defaults()
+        render_xlsx_bytes("fixtures/sample.xlsx", data, opts, mut out)?
+        let text = out.to_str()?
+        assert text.contains("Ada Lovelace")
+        assert text.contains("Alan Turing")
+        assert text.contains("People")
+    }
+}
+
+test "zip archive lists inner files" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("fixtures/sample.zip")?
+        let archive = zip.Archive.from_bytes(data)?
+        let entries = zip.Archive.entries(archive)
+        assert entries.len() == 3
+        let out = std.bytes.Bytes.new()
+        render_zip_bytes("fixtures/sample.zip", data, Options.defaults(), mut out)?
+        let text = out.to_str()?
+        assert text.contains("hello.txt")
+        assert text.contains("nested/note.md")
+    }
+}
+
+test "image inspect reads png dimensions" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("fixtures/sample.png")?
+        let header = image.inspect(data, image.Caps.default())?
+        assert header.w == 64
+        assert header.h == 48
+        assert header.format == .Png
+    }
+}

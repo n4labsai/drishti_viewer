@@ -1,0 +1,260 @@
+namespace drishti
+
+pub fn starts_with_bytes(data: [u8], magic: [u8]) -> bool {
+    if data.len() < magic.len() {
+        return false
+    }
+    for i in 0..magic.len() {
+        if data[i] != magic[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn bytes_eq_at(data: [u8], at: u64, magic: [u8]) -> bool {
+    if at > data.len() || data.len() - at < magic.len() {
+        return false
+    }
+    for i in 0..magic.len() {
+        if data[at + i] != magic[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn lossy(data: [u8]) -> str {
+    std.text.from_utf8_lossy(data)
+}
+
+pub fn push_u64_pad(mut out: std.bytes.Bytes, n: u64, width: u64) {
+    let s = ""
+    s.push_u64(n)
+    if s.len() < width {
+        for _ in 0..(width - s.len()) {
+            out.push_byte(' ')
+        }
+    }
+    out.push_str(s)
+}
+
+pub fn pad_right(mut out: std.bytes.Bytes, s: str, width: u64) {
+    out.push_str(s)
+    let used = display_width(s)
+    if used < width {
+        for _ in 0..(width - used) {
+            out.push_byte(' ')
+        }
+    }
+}
+
+pub fn display_width(s: str) -> u64 {
+    let w: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let step = utf8_scalar(s, i)
+        w += char_display_width(step.0)
+        i = step.1
+    }
+    w
+}
+
+pub fn clip_display(s: str, width: u64) -> str {
+    if display_width(s) <= width {
+        return s.clone()
+    }
+    if width <= 1 {
+        return "."
+    }
+    let out = ""
+    let used: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let step = utf8_scalar(s, i)
+        let cw = char_display_width(step.0)
+        if used + cw > width - 1 {
+            break
+        }
+        out.push(s[i..step.1])
+        used += cw
+        i = step.1
+    }
+    out.push(".")
+    out
+}
+
+priv fn utf8_scalar(s: str, i: u64) -> (u64, u64) {
+    let b = s.byte(i)
+    if b < 128 {
+        return (b.to_u64(), i + 1)
+    }
+    if b >= 192 && b < 224 && i + 1 < s.len() {
+        let cp = (b - 192).to_u64() * 64 + (s.byte(i + 1) & 63).to_u64()
+        return (cp, i + 2)
+    }
+    if b >= 224 && b < 240 && i + 2 < s.len() {
+        let cp = (b - 224).to_u64() * 4096 + (s.byte(i + 1) & 63).to_u64() * 64 + (s.byte(i + 2) & 63).to_u64()
+        return (cp, i + 3)
+    }
+    if b >= 240 && i + 3 < s.len() {
+        let cp = (b - 240).to_u64() * 262144 + (s.byte(i + 1) & 63).to_u64() * 4096 + (s.byte(i + 2) & 63).to_u64() * 64 + (s.byte(i + 3) & 63).to_u64()
+        return (cp, i + 4)
+    }
+    (0xfffd, i + 1)
+}
+
+priv fn char_display_width(cp: u64) -> u64 {
+    if cp == 0 || cp < 32 || (cp >= 127 && cp < 160) {
+        return 0
+    }
+    if cp >= 0x300 && cp <= 0x36f {
+        return 0
+    }
+    if is_wide_char(cp) {
+        return 2
+    }
+    1
+}
+
+priv fn is_wide_char(cp: u64) -> bool {
+    if cp >= 0x1100 && cp <= 0x115f {
+        return true
+    }
+    if cp == 0x2329 || cp == 0x232a {
+        return true
+    }
+    if cp >= 0x2e80 && cp <= 0xa4cf && cp != 0x303f {
+        return true
+    }
+    if cp >= 0xac00 && cp <= 0xd7a3 {
+        return true
+    }
+    if cp >= 0xf900 && cp <= 0xfaff {
+        return true
+    }
+    if cp >= 0xfe10 && cp <= 0xfe19 {
+        return true
+    }
+    if cp >= 0xfe30 && cp <= 0xfe6f {
+        return true
+    }
+    if cp >= 0xff00 && cp <= 0xff60 {
+        return true
+    }
+    if cp >= 0xffe0 && cp <= 0xffe6 {
+        return true
+    }
+    if cp >= 0x1f300 && cp <= 0x1f64f {
+        return true
+    }
+    if cp >= 0x1f900 && cp <= 0x1f9ff {
+        return true
+    }
+    if cp >= 0x20000 && cp <= 0x3fffd {
+        return true
+    }
+    false
+}
+
+pub fn repeat_byte(mut out: std.bytes.Bytes, b: u8, n: u64) {
+    for _ in 0..n {
+        out.push_byte(b)
+    }
+}
+
+pub fn file_name(path: str) -> str {
+    std.path.file_name(path) ?? path.clone()
+}
+
+pub fn extension_lower(path: str) -> str {
+    let ext = std.path.extension(path) ?? ""
+    std.text.ascii_lower_str(ext)
+}
+
+pub fn looks_binary(prefix: [u8]) -> bool {
+    if prefix.is_empty() {
+        return false
+    }
+    let n = std.num.min(prefix.len(), 512)
+    let odd: u64 = 0
+    for i in 0..n {
+        let b = prefix[i]
+        if b == 0 {
+            return true
+        }
+        if b < 9 || (b > 13 && b < 32) {
+            odd += 1
+        }
+    }
+    odd * 10 > n
+}
+
+pub fn human_size(n: u64) -> str {
+    if n < 1024 {
+        let s = ""
+        s.push_u64(n)
+        s.push(" B")
+        return s
+    }
+    if n < 1024 * 1024 {
+        let s = ""
+        s.push_u64(n / 1024)
+        s.push(" KiB")
+        return s
+    }
+    let s = ""
+    s.push_u64(n / (1024 * 1024))
+    s.push(" MiB")
+    s
+}
+
+pub fn ansi(mut out: std.bytes.Bytes, code: str, text: str, color: bool) {
+    if color {
+        out.push_byte(27)
+        out.push_byte('[')
+        out.push_str(code)
+        out.push_byte('m')
+        out.push_str(text)
+        out.push_byte(27)
+        out.push_str("[0m")
+    } else {
+        out.push_str(text)
+    }
+}
+
+pub fn strip_ansi(src: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == 27 && i + 1 < src.len() && src.byte(i + 1) == '[' {
+            i += 2
+            while i < src.len() {
+                let c = src.byte(i)
+                i += 1
+                if c >= 64 && c <= 126 {
+                    break
+                }
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? lossy(out.view_of())
+}
+
+pub fn header_line(mut out: std.bytes.Bytes, path: str, kind: Kind, extra: str, color: bool) {
+    ansi(mut out, "1;36", "drishti", color)
+    out.push_str("  ")
+    ansi(mut out, "1", file_name(path), color)
+    out.push_str("  [")
+    out.push_str(kind.label())
+    out.push_byte(']')
+    if !extra.is_empty() {
+        out.push_str("  ")
+        out.push_str(extra)
+    }
+    out.push_byte('\n')
+}

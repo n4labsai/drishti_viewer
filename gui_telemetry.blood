@@ -1,0 +1,127 @@
+namespace drishti
+
+@derive(Copy)
+pub struct GuiTelemetry {
+    pub rss_bytes: u64
+    pub cpu_centi: u64
+    pub ticks: u64
+    pub stamp_ns: u64
+}
+
+pub fn gui_parse_statm_rss(text: str, page_size: u64) -> u64 {
+    let parts = split_ws(text)
+    if parts.len() < 2 {
+        return 0
+    }
+    let pages = std.num.parse_u64(parts[1]) ?? 0
+    pages * page_size
+}
+
+pub fn gui_parse_stat_ticks(text: str) -> u64 {
+    let rparen = last_rparen(text)
+    if rparen >= text.len() {
+        return 0
+    }
+    let rest = text[(rparen + 1)..].trim()
+    let parts = split_ws(rest)
+    // After ") ": state is field 0, utime is field 11, stime is field 12.
+    if parts.len() < 13 {
+        return 0
+    }
+    let utime = std.num.parse_u64(parts[11]) ?? 0
+    let stime = std.num.parse_u64(parts[12]) ?? 0
+    utime + stime
+}
+
+pub fn gui_cpu_centi(prev_ticks: u64, ticks: u64, prev_ns: u64, now_ns: u64, clk_tck: u64) -> u64 {
+    if now_ns <= prev_ns || clk_tck == 0 || ticks < prev_ticks {
+        return 0
+    }
+    let dticks = ticks - prev_ticks
+    let dns = now_ns - prev_ns
+    dticks * 100 * 100 * 1_000_000_000 / (clk_tck * dns)
+}
+
+pub fn gui_format_rss(bytes: u64) -> str {
+    if bytes < 1024 * 1024 {
+        let s = ""
+        s.push_u64(bytes / 1024)
+        s.push(" KiB")
+        return s
+    }
+    let whole = bytes / (1024 * 1024)
+    let frac = (bytes % (1024 * 1024)) * 10 / (1024 * 1024)
+    let s = ""
+    s.push_u64(whole)
+    s.push_byte('.')
+    s.push_u64(frac)
+    s.push(" MiB")
+    s
+}
+
+pub fn gui_format_cpu(centi: u64) -> str {
+    let whole = centi / 100
+    let frac = (centi % 100) / 10
+    let s = ""
+    s.push_u64(whole)
+    s.push_byte('.')
+    s.push_u64(frac)
+    s.push("%")
+    s
+}
+
+pub fn gui_read_telemetry(prev: GuiTelemetry) -> GuiTelemetry needs { std.sys.Fs } {
+    let page = 4096
+    let rss = try {
+        gui_parse_statm_rss(std.sys.Fs.read_text("/proc/self/statm")?, page)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed => prev.rss_bytes
+    }
+    let ticks = try {
+        gui_parse_stat_ticks(std.sys.Fs.read_text("/proc/self/stat")?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed => prev.ticks
+    }
+    let now = std.perf.now_ns()
+    let cpu = if prev.stamp_ns == 0 {
+        0
+    } else {
+        gui_cpu_centi(prev.ticks, ticks, prev.stamp_ns, now, 100)
+    }
+    GuiTelemetry { rss_bytes: rss, cpu_centi: cpu, ticks, stamp_ns: now }
+}
+
+priv fn split_ws(text: str) -> Vec<str> {
+    let out = Vec.new()
+    let cur = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
+            if !cur.is_empty() {
+                out.push(cur)
+                cur = ""
+            }
+        } else {
+            if b < 128 {
+                cur.push_byte(b)
+            }
+        }
+        i += 1
+    }
+    if !cur.is_empty() {
+        out.push(cur)
+    }
+    out
+}
+
+priv fn last_rparen(text: str) -> u64 {
+    let i = text.len()
+    while i > 0 {
+        i -= 1
+        if text.byte(i) == ')' {
+            return i
+        }
+    }
+    text.len()
+}

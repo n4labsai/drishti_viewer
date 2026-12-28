@@ -1,0 +1,97 @@
+namespace drishti
+
+pub struct Table {
+    pub headers: Vec<str>
+    pub rows: Vec<Vec<str>>
+}
+
+pub fn Table.new() -> Table {
+    Table { headers: [], rows: [] }
+}
+
+pub fn render_table(t: Table, max_rows: u64, mut out: std.bytes.Bytes) {
+    let cols = column_count(t)
+    if cols == 0 {
+        out.push_str("(empty table)\n")
+        return
+    }
+    let widths = column_widths(t, cols)
+    write_row(t.headers, widths, cols, mut out)
+    write_rule(widths, mut out)
+    let limit = if max_rows == 0 { t.rows.len() } else { std.num.min(max_rows, t.rows.len()) }
+    for i in 0..limit {
+        write_row(t.rows[i], widths, cols, mut out)
+    }
+    if limit < t.rows.len() {
+        out.push_str("... ")
+        let rest = t.rows.len() - limit
+        let s = ""
+        s.push_u64(rest)
+        out.push_str(s)
+        out.push_str(" more rows (pass --all)\n")
+    }
+}
+
+priv fn column_count(t: Table) -> u64 {
+    let n = t.headers.len()
+    for row in t.rows {
+        if row.len() > n {
+            n = row.len()
+        }
+    }
+    n
+}
+
+priv fn column_widths(t: Table, cols: u64) -> Vec<u64> {
+    let widths = Vec.with_capacity(cols)
+    for c in 0..cols {
+        let w = display_width(cell_at(t.headers, c))
+        for row in t.rows {
+            let lw = display_width(cell_at(row, c))
+            if lw > w {
+                w = lw
+            }
+        }
+        if w > 40 {
+            w = 40
+        }
+        if w < 1 {
+            w = 1
+        }
+        widths.push(w)
+    }
+    widths
+}
+
+priv fn cell_at(row: Vec<str>, c: u64) -> str {
+    if c < row.len() {
+        row[c].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn clip(s: str, width: u64) -> str {
+    clip_display(s, width)
+}
+
+priv fn write_row(row: Vec<str>, widths: Vec<u64>, cols: u64, mut out: std.bytes.Bytes) {
+    for c in 0..cols {
+        if c > 0 {
+            out.push_str("  ")
+        }
+        let cell = clip(cell_at(row, c), widths[c])
+        pad_right(mut out, cell, widths[c])
+    }
+    out.push_byte('\n')
+}
+
+priv fn write_rule(widths: Vec<u64>, mut out: std.bytes.Bytes) {
+    for c in 0..widths.len() {
+        if c > 0 {
+            out.push_str("  ")
+        }
+        repeat_byte(mut out, '-', widths[c])
+    }
+    out.push_byte('\n')
+}

@@ -1,0 +1,309 @@
+namespace drishti
+
+pub struct SlideInfo {
+    pub number: u64
+    pub title: str
+    pub path: str
+    pub notes_path: str
+}
+
+pub fn pptx_slides(path: str, data: [u8]) -> Vec<SlideInfo> fails { Error } {
+    let archive = open_ooxml(path, data, "pptx")?
+    load_slides(path, archive)?
+}
+
+pub fn pptx_slide_labels(path: str, data: [u8]) -> Vec<str> fails { Error } {
+    let slides = pptx_slides(path, data)?
+    let labels = Vec.new()
+    for s in slides {
+        labels.push(pptx_nav_label(s.number, s.title))
+    }
+    labels
+}
+
+pub fn pptx_nav_label(number: u64, title: str) -> str {
+    let prefix = "Slide "
+    prefix.push_u64(number)
+    if title.starts_with(prefix) {
+        return title.clone()
+    }
+    let label = prefix
+    if !title.is_empty() {
+        label.push(": ")
+        label.push(title)
+    }
+    label
+}
+
+pub fn render_pptx_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let archive = open_ooxml(path, data, "pptx")?
+    let slides = load_slides(path, archive)?
+    let core = ooxml_text_opt(path, archive, "docProps/core.xml")
+    let title = ooxml_core_prop(core, "title")
+    let author = ooxml_core_prop(core, "creator")
+    if !opts.plain {
+        let extra = ""
+        extra.push_u64(slides.len())
+        extra.push(" slides")
+        header_line(mut out, path, .Pptx, extra, opts.color)
+        if !title.is_empty() {
+            out.push_str("title: ")
+            out.push_str(title)
+            out.push_byte('\n')
+        }
+        if !author.is_empty() {
+            out.push_str("author: ")
+            out.push_str(author)
+            out.push_byte('\n')
+        }
+        out.push_str("slides:\n")
+        for s in slides {
+            out.push_str("  ")
+            let n = ""
+            n.push_u64(s.number)
+            out.push_str(n)
+            out.push_str(". ")
+            if s.title.is_empty() {
+                out.push_str("(untitled)")
+            } else {
+                out.push_str(s.title)
+            }
+            out.push_byte('\n')
+        }
+    }
+    if slides.is_empty() {
+        out.push_str("no slides found\n")
+        return
+    }
+    let range = slide_range(opts, slides.len(), path)?
+    let lines = Vec.new()
+    for s in slides {
+        if s.number < range.0 || s.number > range.1 {
+            continue
+        }
+        lines.push("")
+        let head = "--- slide "
+        head.push_u64(s.number)
+        head.push(" ---")
+        lines.push(head)
+        let xml = ooxml_text(path, archive, s.path)?
+        let body = slide_lines(path, xml)?
+        for line in body {
+            lines.push(line.clone())
+        }
+        if opts.notes && !s.notes_path.is_empty() {
+            let notes_xml = ooxml_text_opt(path, archive, s.notes_path)
+            if !notes_xml.is_empty() {
+                lines.push("notes:")
+                let notes = slide_lines(path, notes_xml)?
+                for line in notes {
+                    let row = "  "
+                    row.push(line)
+                    lines.push(row)
+                }
+            }
+        }
+    }
+    emit_capped(lines, opts, mut out)
+    if !opts.all && opts.slide == 0 && range.1 < slides.len() {
+        out.push_str("... more slides (pass --all or --slide N)\n")
+    }
+}
+
+priv fn slide_range(opts: Options, n: u64, path: str) -> (u64, u64) fails { Error } {
+    if opts.slide > 0 {
+        if opts.slide > n {
+            fail .Malformed { path: path.clone(), detail: "slide out of range" }
+        }
+        return (opts.slide, opts.slide)
+    }
+    if opts.all {
+        return (1, n)
+    }
+    (1, 1)
+}
+
+priv fn load_slides(path: str, archive: zip.Archive) -> Vec<SlideInfo> fails { Error } {
+    let pres = ooxml_text(path, archive, "ppt/presentation.xml")?
+    let rels = parse_rels_map(ooxml_text_opt(path, archive, "ppt/_rels/presentation.xml.rels"))
+    let ids = slide_rids(path, pres)?
+    let slides = Vec.new()
+    let n = 1
+    for rid in ids {
+        let target = rels.lookup(rid) ?? ""
+        if target.is_empty() {
+            continue
+        }
+        let slide_path = resolve_rel_target("ppt", target)
+        let xml = ooxml_text_opt(path, archive, slide_path)
+        let title = first_slide_text(xml)
+        let notes_path = notes_for_slide(path, archive, slide_path)
+        slides.push(SlideInfo { number: n, title, path: slide_path, notes_path })
+        n += 1
+    }
+    if slides.is_empty() {
+        fail .Malformed { path: path.clone(), detail: "pptx has no slides" }
+    }
+    slides
+}
+
+priv fn slide_rids(path: str, markup: str) -> Vec<str> fails { Error } {
+    let ids = Vec.new()
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(markup))
+    scanner.finish()
+    try {
+        loop {
+            let step = scanner.next()?
+            match step {
+                .Token(tok) => {
+                    let buf = scanner.buffer()
+                    if (tok.kind is .StartTag || tok.kind is .EmptyTag) && ooxml_local_is(tok, buf, "sldId") {
+                        let rel = tok.attr_qualified(buf, "r:id")
+                        if rel is .Some(a) {
+                            let use = a.value(buf)
+                            if !use.is_empty() {
+                                ids.push(use)
+                            }
+                        }
+                    }
+                },
+                .NeedMore => break,
+                .Eof => break,
+            }
+        }
+    } catch {
+        xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => fail .Malformed { path: path.clone(), detail: "presentation xml failed" }
+    }
+    ids
+}
+
+priv fn notes_for_slide(path: str, archive: zip.Archive, slide_path: str) -> str {
+    let name = std.path.file_name(slide_path) ?? slide_path.clone()
+    let rels_path = std.path.join("ppt/slides/_rels", "")
+    // ppt/slides/_rels/slide1.xml.rels
+    let rel_file = "ppt/slides/_rels/"
+    rel_file.push(name)
+    rel_file.push(".rels")
+    let rels = parse_rels_map(ooxml_text_opt(path, archive, rel_file))
+    let keys = rels.keys_view()
+    for k in keys {
+        let target = rels.get_cloned(k) ?? ""
+        if target.contains("notesSlide") {
+            return resolve_rel_target("ppt/slides", target)
+        }
+    }
+    let _ = rels_path
+    ""
+}
+
+priv fn first_slide_text(markup: str) -> str {
+    if markup.is_empty() {
+        return ""
+    }
+    let lines = slide_lines("slide", markup) ?? []
+    if lines.is_empty() {
+        ""
+    } else {
+        lines[0].clone()
+    }
+}
+
+priv fn slide_lines(path: str, markup: str) -> Vec<str> fails { Error } {
+    let lines = Vec.new()
+    let para = ""
+    let in_t = false
+    let in_tbl = false
+    let table = Table.new()
+    let row: Vec<str> = []
+    let cell = ""
+    let in_tc = false
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(markup))
+    scanner.finish()
+    try {
+        loop {
+            let step = scanner.next()?
+            match step {
+                .Token(tok) => {
+                    let buf = scanner.buffer()
+                    match tok.kind {
+                        .StartTag | .EmptyTag => {
+                            if ooxml_local_is(tok, buf, "p") {
+                                para = ""
+                            }
+                            if ooxml_local_is(tok, buf, "t") {
+                                in_t = true
+                            }
+                            if ooxml_local_is(tok, buf, "tbl") {
+                                in_tbl = true
+                                table = Table.new()
+                            }
+                            if ooxml_local_is(tok, buf, "tr") {
+                                row = []
+                            }
+                            if ooxml_local_is(tok, buf, "tc") {
+                                in_tc = true
+                                cell = ""
+                            }
+                        },
+                        .EndTag => {
+                            if ooxml_local_is(tok, buf, "t") {
+                                in_t = false
+                            }
+                            if ooxml_local_is(tok, buf, "tc") {
+                                row.push(cell.clone())
+                                in_tc = false
+                            }
+                            if ooxml_local_is(tok, buf, "tr") {
+                                if table.headers.is_empty() {
+                                    table.headers = row.clone()
+                                } else {
+                                    table.rows.push(row.clone())
+                                }
+                            }
+                            if ooxml_local_is(tok, buf, "tbl") {
+                                let tmp = std.bytes.Bytes.new()
+                                render_table(table, 0, mut tmp)
+                                let block = tmp.to_str() ?? lossy(tmp.view_of())
+                                for line in block.lines() {
+                                    lines.push(line.clone())
+                                }
+                                in_tbl = false
+                            }
+                            if ooxml_local_is(tok, buf, "p") && !in_tbl {
+                                let text = para.trim()
+                                if !text.is_empty() {
+                                    if lines.is_empty() {
+                                        lines.push(text.clone())
+                                    } else {
+                                        let bullet = "- "
+                                        bullet.push(text)
+                                        lines.push(bullet)
+                                    }
+                                }
+                            }
+                            if ooxml_local_is(tok, buf, "p") && in_tc {
+                                if !cell.is_empty() && !para.is_empty() {
+                                    cell.push(" ")
+                                }
+                                cell.push(para)
+                            }
+                        },
+                        .Text | .Cdata => {
+                            if in_t {
+                                para.push(xml.decode(tok.content(buf)))
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                .NeedMore => break,
+                .Eof => break,
+            }
+        }
+    } catch {
+        xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => fail .Malformed { path: path.clone(), detail: "slide xml failed" }
+    }
+    lines
+}

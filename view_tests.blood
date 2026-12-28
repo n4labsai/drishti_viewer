@@ -1,0 +1,136 @@
+namespace drishti
+
+fn render_fixture(path: str) -> str needs { std.sys.Fs } fails { Error, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let opts = Options { color: false, preview: true, ..Options.defaults() }
+    render_path(path, opts, mut out)?
+    out.to_str()?
+}
+
+test "detects fixture files from disk" {
+    provide { std.sys.Host } {
+        assert detect_path("fixtures/hello.txt")? == .Text
+        assert detect_path("fixtures/readme.md")? == .Markdown
+        assert detect_path("fixtures/people.csv")? == .Csv
+        assert detect_path("fixtures/people.tsv")? == .Tsv
+        assert detect_path("fixtures/sample.json")? == .Json
+        assert detect_path("fixtures/sample.xlsx")? == .Xlsx
+        assert detect_path("fixtures/sample.png")? == .Png
+        assert detect_path("fixtures/sample.jpg")? == .Jpeg
+        assert detect_path("fixtures/sample.gif")? == .Gif
+        assert detect_path("fixtures/sample.webp")? == .Webp
+        assert detect_path("fixtures/sample.zip")? == .Zip
+        assert detect_path("fixtures")? == .Directory
+        assert detect_path("fixtures/notes")? == .Directory
+    }
+}
+
+test "text viewer prints line numbers" {
+    provide { std.sys.Host } {
+        let text = render_fixture("fixtures/hello.txt")?
+        assert text.contains("Drishti sample text")
+        assert text.contains("1")
+        assert text.contains("line two")
+    }
+}
+
+test "markdown viewer renders heading" {
+    provide { std.sys.Host } {
+        let text = render_fixture("fixtures/readme.md")?
+        assert text.contains("Drishti")
+        assert text.contains("read-only")
+    }
+}
+
+test "csv viewer aligns a table" {
+    provide { std.sys.Host } {
+        let text = render_fixture("fixtures/people.csv")?
+        assert text.contains("Ada Lovelace")
+        assert text.contains("Grace Hopper")
+        assert text.contains("name")
+    }
+}
+
+test "json viewer shows structured keys" {
+    provide { std.sys.Host } {
+        let text = render_fixture("fixtures/sample.json")?
+        assert text.contains("Drishti")
+        assert text.contains("readonly")
+        assert text.contains("formats")
+    }
+}
+
+test "image viewer reports dimensions" {
+    provide { std.sys.Host } {
+        let text = render_fixture("fixtures/sample.png")?
+        assert text.contains("64x48")
+        let jpeg = render_fixture("fixtures/sample.jpg")?
+        assert jpeg.contains("80x60")
+        let gif = render_fixture("fixtures/sample.gif")?
+        assert gif.contains("40x40")
+        let webp = render_fixture("fixtures/sample.webp")?
+        assert webp.contains("48x32")
+    }
+}
+
+test "directory viewer lists children" {
+    provide { std.sys.Host } {
+        let text = render_fixture("fixtures")?
+        assert text.contains("hello.txt")
+        assert text.contains("sample.xlsx")
+        assert text.contains("notes")
+    }
+}
+
+test "zip entry inspection renders inner text" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("fixtures/sample.zip")?
+        let opts = Options { entry: "hello.txt", color: false, plain: true, ..Options.defaults() }
+        let out = std.bytes.Bytes.new()
+        render_zip_bytes("fixtures/sample.zip", data, opts, mut out)?
+        let text = out.to_str()?
+        assert text.contains("inside zip")
+    }
+}
+
+test "xlsx second sheet can be selected" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("fixtures/sample.xlsx")?
+        let opts = Options { sheet: "Stats", color: false, ..Options.defaults() }
+        let out = std.bytes.Bytes.new()
+        render_xlsx_bytes("fixtures/sample.xlsx", data, opts, mut out)?
+        let text = out.to_str()?
+        assert text.contains("Stats")
+        assert text.contains("rows")
+    }
+}
+
+test "streaming text respects line budget" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("drishti")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("big.txt")?
+        let body = std.bytes.Bytes.new()
+        for i in 0..50 {
+            body.push_str("row ")
+            body.push_u64(i)
+            body.push_byte('\n')
+        }
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(body))?
+        let opts = Options { lines: 5, all: false, color: false, ..Options.defaults() }
+        let out = std.bytes.Bytes.new()
+        render_text_path(path, opts, mut out)?
+        let text = out.to_str()?
+        assert text.contains("row 0")
+        assert text.contains("truncated")
+        assert !text.contains("row 40")
+    }
+}
+
+test "planned audio and video formats are detected and reported" {
+    let out = std.bytes.Bytes.new()
+    render_bytes("song.mp3", b"ID3", .Audio, Options.defaults(), mut out)?
+    let text = out.to_str()?
+    assert text.contains("audio")
+    assert text.contains("planned")
+}
