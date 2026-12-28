@@ -1,0 +1,92 @@
+# Drishti format roadmap
+
+Drishti is a read-only viewer. Each wave adds formats without turning the tool into an editor.
+
+## Implemented
+
+### v1
+
+| Format | Status |
+| --- | --- |
+| Plain text and source | implemented |
+| Markdown (`.md`) | implemented |
+| CSV / TSV | implemented |
+| JSON | implemented |
+| Excel (`.xlsx`) | implemented |
+| PNG, JPEG, GIF, WebP | implemented |
+| Directory listing | implemented |
+| Zip archive | implemented |
+
+### Wave 2
+
+| Format | Status |
+| --- | --- |
+| PDF (`.pdf`) | implemented: metadata, page text, `--page`, `--pages`, `--all` |
+| Word (`.docx`) | implemented: headings, paragraphs, lists, tables, metadata |
+| PowerPoint (`.pptx`) | implemented: slide list, `--slide`, `--notes`, `--all` |
+
+Wave 2 viewers are written in Blood. PDF handles uncompressed and FlateDecode streams plus `Tj` / `TJ` text operators. Exotic filters fail softly with metadata and a note. DOCX and PPTX reuse the zip + XML path from `.xlsx`.
+
+### Wave 3
+
+| Format | Status |
+| --- | --- |
+| RTF (`.rtf`) | implemented: control-word parse, paragraphs, tables, `\'hh` / `\uN`, `\ansicpg`, title/author |
+| OpenDocument text (`.odt`) | implemented: headings, paragraphs, lists, tables, `meta.xml` |
+| OpenDocument sheet (`.ods`) | implemented: sheet list, `--sheet`, row cap, `--all` |
+| OpenDocument presentation (`.odp`) | implemented: slide list, `--slide`, `--notes`, `--all` |
+| EPUB (`.epub`) | implemented: metadata, chapter list, `--chapter`, `--all` |
+
+Wave 3 viewers are written in Blood. RTF is a pure control-word parser. ODT, ODS, ODP, and EPUB reuse the zip + XML path from `.xlsx`. Detection uses the `{\rtf` header and the ODF/EPUB `mimetype` zip entry, with extension fallback.
+
+### Wave 4
+
+| Format | Status |
+| --- | --- |
+| YAML (`.yaml`, `.yml`) | implemented: block/flow collections, quoted and block scalars, comments, multiple documents, structured tree, soft parse-error fallback |
+| TOML (`.toml`) | implemented: tables, arrays of tables, dotted keys, inline tables, arrays, strings, numbers, bools, datetimes, table-grouped view, soft parse-error fallback |
+| XML (`.xml`, `.xsd`, `.xsl`, `.plist`, `.csproj`) | implemented: pretty-printed element tree, attributes, text, CDATA, comments, entities, `--depth N`, soft parse-error fallback |
+
+Wave 4 viewers are written in Blood. YAML and TOML use dedicated parsers. XML reuses the first-party `xml` scanner. Detection uses extension plus cheap `<?xml` and YAML `---` sniffing when the extension is unknown.
+
+## Upcoming waves
+
+### Data / config
+
+- INI
+- SQLite
+- Parquet
+
+### Audio
+
+- MP3
+- WAV
+- FLAC
+- OGG
+- M4A
+
+### Video
+
+- MP4
+- MKV
+- WebM
+- MOV
+
+### Archives
+
+- tar
+- gz
+- zst
+- 7z
+
+### Media / misc
+
+- SVG
+- BMP
+- TIFF
+- fonts
+- ELF
+- hex dump
+- eml
+
+Audio and video files are already detected. Dedicated viewers land in the waves above.

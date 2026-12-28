@@ -1,0 +1,157 @@
+namespace drishti
+
+pub struct Options {
+    pub lines: u64
+    pub all: bool
+    pub width: u64
+    pub color: bool
+    pub sheet: str
+    pub entry: str
+    pub plain: bool
+    pub preview: bool
+    pub page: u64
+    pub pages: str
+    pub slide: u64
+    pub notes: bool
+    pub chapter: u64
+    pub depth: u64
+}
+
+pub fn Options.defaults() -> Options {
+    Options {
+        lines: 200,
+        all: false,
+        width: 80,
+        color: true,
+        sheet: "",
+        entry: "",
+        plain: false,
+        preview: true,
+        page: 0,
+        pages: "",
+        slide: 0,
+        notes: false,
+        chapter: 0,
+        depth: 0,
+    }
+}
+
+pub fn line_budget(opts: Options) -> u64 {
+    if opts.all {
+        0
+    } else {
+        opts.lines
+    }
+}
+
+/// Stream a text file in chunks so huge files never sit fully in RAM.
+pub fn render_text_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let st = stat_path(path)?
+    let extra = human_size(st.len)
+    if !opts.plain {
+        header_line(mut out, path, .Text, extra, opts.color)
+    }
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail .Io { path: p, detail: "open failed" }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let paint = Paint.start(path, opts.color && !opts.plain)
+    let carry = std.bytes.Bytes.new()
+    let offset = 0
+    let line_no = 1
+    let emitted = 0
+    let budget = line_budget(opts)
+    let truncated = false
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n = try {
+            std.sys.Fs.read_at(fd, offset, CHUNK_BYTES, mut chunk)?
+        } catch {
+            std.sys.IoError { path: p, .. } => fail .Io { path: p, detail: "read failed" }
+        }
+        if n == 0 {
+            break
+        }
+        offset += n
+        carry.push_bytes(chunk.view_of())
+        let data = carry.view_of()
+        let at = 0
+        while at < data.len() {
+            let nl = std.bytes.find_byte(data, at, data.len(), '\n')
+            if nl == data.len() {
+                break
+            }
+            if budget > 0 && emitted >= budget {
+                truncated = true
+                break
+            }
+            emit_text_line(data[at..nl], line_no, mut paint, opts, mut out)
+            line_no += 1
+            emitted += 1
+            at = nl + 1
+        }
+        if truncated {
+            break
+        }
+        if at > 0 {
+            carry.consume(at)
+        }
+        if n < CHUNK_BYTES {
+            break
+        }
+    }
+    if !truncated && !carry.is_empty() {
+        if budget == 0 || emitted < budget {
+            emit_text_line(carry.view_of(), line_no, mut paint, opts, mut out)
+            emitted += 1
+        } else {
+            truncated = true
+        }
+    }
+    if truncated {
+        out.push_str("... truncated at ")
+        let s = ""
+        s.push_u64(emitted)
+        out.push_str(s)
+        out.push_str(" lines (pass --all)\n")
+    }
+}
+
+pub fn render_text_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) {
+    if !opts.plain {
+        header_line(mut out, path, .Text, human_size(data.len()), opts.color)
+    }
+    let paint = Paint.start(path, opts.color && !opts.plain)
+    let at = 0
+    let line_no = 1
+    let emitted = 0
+    let budget = line_budget(opts)
+    while at < data.len() {
+        let start = at
+        let end = std.bytes.next_line(data, mut at)
+        if budget > 0 && emitted >= budget {
+            out.push_str("... truncated (pass --all)\n")
+            return
+        }
+        emit_text_line(data[start..end], line_no, mut paint, opts, mut out)
+        line_no += 1
+        emitted += 1
+    }
+}
+
+priv fn emit_text_line(raw: [u8], line_no: u64, mut paint: Paint, opts: Options, mut out: std.bytes.Bytes) {
+    let line_bytes = if raw.len() > 0 && raw[raw.len() - 1] == '\r' {
+        raw[0..(raw.len() - 1)]
+    } else {
+        raw
+    }
+    if !opts.plain {
+        push_u64_pad(mut out, line_no, 6)
+        out.push_str("  ")
+    }
+    let text = lossy(line_bytes)
+    paint_line(mut paint, text, opts.color, mut out)
+    out.push_byte('\n')
+}

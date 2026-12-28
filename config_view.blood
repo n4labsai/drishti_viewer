@@ -1,0 +1,511 @@
+namespace drishti
+
+pub struct ParseFail {
+    pub line: u64
+    pub detail: str
+}
+
+pub fn decode_config_text(path: str, data: [u8], label: str) -> str fails { Error } {
+    try {
+        std.text.from_utf8_slice(data)?
+    } catch {
+        std.Malformed { .. } => fail .Malformed { path: path.clone(), detail: "$label is not valid UTF-8" }
+    }
+}
+
+pub fn skip_bom_at(src: str) -> u64 {
+    if src.len() >= 3 && src.byte(0) == 0xef && src.byte(1) == 0xbb && src.byte(2) == 0xbf {
+        3
+    } else {
+        0
+    }
+}
+
+pub fn line_of_offset(src: str, at: u64) -> u64 {
+    let line: u64 = 1
+    let n = std.num.min(at, src.len())
+    for i in 0..n {
+        if src.byte(i) == '\n' {
+            line += 1
+        }
+    }
+    line
+}
+
+pub fn write_indent_n(n: u64, mut out: std.bytes.Bytes) {
+    for _ in 0..n {
+        out.push_str("  ")
+    }
+}
+
+pub fn push_u64_str(n: u64) -> str {
+    let s = ""
+    s.push_u64(n)
+    s
+}
+
+pub fn utf8_advance(src: str, i: u64) -> u64 {
+    if i >= src.len() {
+        return i
+    }
+    let b = src.byte(i)
+    if b < 128 {
+        return i + 1
+    }
+    if b < 224 {
+        return std.num.min(i + 2, src.len())
+    }
+    if b < 240 {
+        return std.num.min(i + 3, src.len())
+    }
+    std.num.min(i + 4, src.len())
+}
+
+pub fn slice_owned(src: str, a: u64, b: u64) -> str {
+    if a >= b || a >= src.len() {
+        return ""
+    }
+    let end = std.num.min(b, src.len())
+    src[a..end].clone()
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+pub fn render_config_fallback(path: str, data: [u8], kind: Kind, opts: Options, line: u64, detail: str, mut out: std.bytes.Bytes) {
+    if !opts.plain {
+        header_line(mut out, path, kind, human_size(data.len()), opts.color)
+    }
+    ansi(mut out, "1;31", "parse error", opts.color && !opts.plain)
+    out.push_str(" at line ")
+    out.push_str(push_u64_str(line))
+    out.push_str(": ")
+    out.push_str(detail)
+    out.push_byte('\n')
+    let src = lossy(data)
+    let budget = line_budget(opts)
+    let emitted: u64 = 0
+    let line_no: u64 = 1
+    let at: u64 = 0
+    let bytes = std.bytes.of_str(src)
+    while at < bytes.len() {
+        let start = at
+        let end = std.bytes.next_line(bytes, mut at)
+        if budget > 0 && emitted >= budget {
+            out.push_str("... truncated (pass --all)\n")
+            return
+        }
+        if !opts.plain {
+            push_u64_pad(mut out, line_no, 6)
+            out.push_str("  ")
+        }
+        let raw = bytes[start..end]
+        let line_bytes = if raw.len() > 0 && raw[raw.len() - 1] == '\r' {
+            raw[0..(raw.len() - 1)]
+        } else {
+            raw
+        }
+        let text = lossy(line_bytes)
+        paint_config_line(kind, text, opts.color && !opts.plain, mut out)
+        out.push_byte('\n')
+        line_no += 1
+        emitted += 1
+    }
+}
+
+pub fn paint_config_line(kind: Kind, line: str, color: bool, mut out: std.bytes.Bytes) {
+    if !color {
+        out.push_str(line)
+        return
+    }
+    match kind {
+        .Xml => paint_xml_line(line, color, mut out),
+        .Toml => paint_toml_line(line, color, mut out),
+        _ => paint_yaml_line(line, color, mut out),
+    }
+}
+
+priv fn paint_yaml_line(line: str, color: bool, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    let n = line.len()
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        out.push_byte(line.byte(i))
+        i += 1
+    }
+    if i < n && line.byte(i) == '#' {
+        ansi(mut out, "90", slice_owned(line, i, n), color)
+        return
+    }
+    if i + 2 < n && line.byte(i) == '-' && line.byte(i + 1) == '-' && line.byte(i + 2) == '-' {
+        ansi(mut out, "1;34", slice_owned(line, i, n), color)
+        return
+    }
+    if i < n && line.byte(i) == '-' && (i + 1 == n || line.byte(i + 1) == ' ') {
+        ansi(mut out, "37", "-", color)
+        i += 1
+        if i < n && line.byte(i) == ' ' {
+            out.push_byte(' ')
+            i += 1
+        }
+    }
+    let key_end = yaml_key_end(line, i)
+    if key_end > i {
+        ansi(mut out, "35", slice_owned(line, i, key_end), color)
+        i = key_end
+        if i < n && line.byte(i) == ':' {
+            ansi(mut out, "37", ":", color)
+            i += 1
+        }
+    }
+    paint_yaml_rest(line, i, color, mut out)
+}
+
+priv fn yaml_key_end(line: str, start: u64) -> u64 {
+    if start >= line.len() {
+        return start
+    }
+    let i = start
+    if line.byte(i) == '"' || line.byte(i) == '\'' {
+        return start
+    }
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == ':' {
+            if i + 1 == line.len() || line.byte(i + 1) == ' ' || line.byte(i + 1) == '\t' {
+                return i
+            }
+        }
+        if b == '#' {
+            return start
+        }
+        i = utf8_advance(line, i)
+    }
+    start
+}
+
+priv fn paint_yaml_rest(line: str, start: u64, color: bool, mut out: std.bytes.Bytes) {
+    let i = start
+    let n = line.len()
+    while i < n {
+        let b = line.byte(i)
+        if b == ' ' || b == '\t' {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == '#' && (i == 0 || line.byte(i - 1) == ' ' || line.byte(i - 1) == '\t') {
+            ansi(mut out, "90", slice_owned(line, i, n), color)
+            return
+        }
+        if b == '"' || b == '\'' {
+            let end = scan_quoted_end(line, i)
+            ansi(mut out, "32", slice_owned(line, i, end), color)
+            i = end
+            continue
+        }
+        if b == '[' || b == ']' || b == '{' || b == '}' || b == ',' || b == '|' || b == '>' {
+            ansi(mut out, "37", slice_owned(line, i, i + 1), color)
+            i += 1
+            continue
+        }
+        let end = scan_plain_end(line, i)
+        let word = slice_owned(line, i, end)
+        if yaml_const(word) {
+            ansi(mut out, "33", word, color)
+        } else {
+            if looks_number(word) {
+                ansi(mut out, "33", word, color)
+            } else {
+                out.push_str(word)
+            }
+        }
+        i = end
+    }
+}
+
+priv fn paint_toml_line(line: str, color: bool, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    let n = line.len()
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        out.push_byte(line.byte(i))
+        i += 1
+    }
+    if i < n && line.byte(i) == '#' {
+        ansi(mut out, "90", slice_owned(line, i, n), color)
+        return
+    }
+    if i < n && line.byte(i) == '[' {
+        ansi(mut out, "1;34", slice_owned(line, i, n), color)
+        return
+    }
+    let eq = find_unquoted(line, i, '=')
+    if eq < n {
+        ansi(mut out, "35", slice_owned(line, i, eq).trim(), color)
+        let pad = slice_owned(line, i, eq)
+        let trimmed = pad.trim()
+        if pad.len() > trimmed.len() {
+            out.push_str(slice_owned(pad, trimmed.len(), pad.len()))
+        }
+        ansi(mut out, "37", "=", color)
+        paint_toml_value(line, eq + 1, color, mut out)
+        return
+    }
+    out.push_str(slice_owned(line, i, n))
+}
+
+priv fn paint_toml_value(line: str, start: u64, color: bool, mut out: std.bytes.Bytes) {
+    let i = start
+    let n = line.len()
+    while i < n {
+        let b = line.byte(i)
+        if b == ' ' || b == '\t' {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == '#' {
+            ansi(mut out, "90", slice_owned(line, i, n), color)
+            return
+        }
+        if b == '"' || b == '\'' {
+            let end = scan_toml_string_end(line, i)
+            ansi(mut out, "32", slice_owned(line, i, end), color)
+            i = end
+            continue
+        }
+        if b == '[' || b == ']' || b == '{' || b == '}' || b == ',' {
+            ansi(mut out, "37", slice_owned(line, i, i + 1), color)
+            i += 1
+            continue
+        }
+        let end = scan_plain_end(line, i)
+        let word = slice_owned(line, i, end)
+        if word == "true" || word == "false" || looks_number(word) {
+            ansi(mut out, "33", word, color)
+        } else {
+            out.push_str(word)
+        }
+        i = end
+    }
+}
+
+priv fn paint_xml_line(line: str, color: bool, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    let n = line.len()
+    let in_tag = false
+    while i < n {
+        if !in_tag {
+            if i + 3 < n && line.byte(i) == '<' && line.byte(i + 1) == '!' && line.byte(i + 2) == '-' && line.byte(i + 3) == '-' {
+                let end = find_from(line, i, "-->")
+                let stop = if end < n { end + 3 } else { n }
+                ansi(mut out, "90", slice_owned(line, i, stop), color)
+                i = stop
+                continue
+            }
+            if line.byte(i) == '<' {
+                in_tag = true
+                ansi(mut out, "37", "<", color)
+                i += 1
+                if i < n && (line.byte(i) == '/' || line.byte(i) == '!' || line.byte(i) == '?') {
+                    ansi(mut out, "37", slice_owned(line, i, i + 1), color)
+                    i += 1
+                }
+                let name_end = scan_xml_name(line, i)
+                if name_end > i {
+                    ansi(mut out, "1;34", slice_owned(line, i, name_end), color)
+                    i = name_end
+                }
+                continue
+            }
+            let start = i
+            while i < n && line.byte(i) != '<' {
+                i = utf8_advance(line, i)
+            }
+            out.push_str(slice_owned(line, start, i))
+            continue
+        }
+        let b = line.byte(i)
+        if b == ' ' || b == '\t' {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == '"' || b == '\'' {
+            let end = scan_quoted_end(line, i)
+            ansi(mut out, "32", slice_owned(line, i, end), color)
+            i = end
+            continue
+        }
+        if b == '>' || b == '/' || b == '?' || b == '=' {
+            ansi(mut out, "37", slice_owned(line, i, i + 1), color)
+            if b == '>' {
+                in_tag = false
+            }
+            i += 1
+            continue
+        }
+        let name_end = scan_xml_name(line, i)
+        if name_end > i {
+            ansi(mut out, "35", slice_owned(line, i, name_end), color)
+            i = name_end
+            continue
+        }
+        out.push_byte(b)
+        i = utf8_advance(line, i)
+    }
+}
+
+priv fn scan_quoted_end(line: str, start: u64) -> u64 {
+    if start >= line.len() {
+        return start
+    }
+    let q = line.byte(start)
+    let i = start + 1
+    while i < line.len() {
+        let b = line.byte(i)
+        if q == '"' && b == '\\' && i + 1 < line.len() {
+            i += 2
+            continue
+        }
+        if b == q {
+            if q == '\'' && i + 1 < line.len() && line.byte(i + 1) == '\'' {
+                i += 2
+                continue
+            }
+            return i + 1
+        }
+        i = utf8_advance(line, i)
+    }
+    line.len()
+}
+
+priv fn scan_toml_string_end(line: str, start: u64) -> u64 {
+    if start + 2 < line.len() && line.byte(start) == line.byte(start + 1) && line.byte(start) == line.byte(start + 2) {
+        let q = line.byte(start)
+        let i = start + 3
+        while i + 2 < line.len() {
+            if line.byte(i) == q && line.byte(i + 1) == q && line.byte(i + 2) == q {
+                return i + 3
+            }
+            i = utf8_advance(line, i)
+        }
+        return line.len()
+    }
+    scan_quoted_end(line, start)
+}
+
+priv fn scan_plain_end(line: str, start: u64) -> u64 {
+    let i = start
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == ' ' || b == '\t' || b == ',' || b == ']' || b == '}' || b == '[' || b == '{' || b == '#' || b == '"' || b == '\'' {
+            break
+        }
+        i = utf8_advance(line, i)
+    }
+    if i == start {
+        utf8_advance(line, start)
+    } else {
+        i
+    }
+}
+
+priv fn scan_xml_name(line: str, start: u64) -> u64 {
+    let i = start
+    while i < line.len() {
+        let b = line.byte(i)
+        if is_ascii_alpha(b) || is_ascii_digit(b) || b == '_' || b == '-' || b == ':' || b == '.' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn find_unquoted(line: str, start: u64, needle: u8) -> u64 {
+    let i = start
+    let quote: u8 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if quote != 0 {
+            if b == '\\' && quote == '"' && i + 1 < line.len() {
+                i += 2
+                continue
+            }
+            if b == quote {
+                quote = 0
+            }
+            i = utf8_advance(line, i)
+            continue
+        }
+        if b == '"' || b == '\'' {
+            quote = b
+            i += 1
+            continue
+        }
+        if b == needle {
+            return i
+        }
+        i = utf8_advance(line, i)
+    }
+    line.len()
+}
+
+priv fn find_from(line: str, start: u64, needle: str) -> u64 {
+    let i = start
+    while i + needle.len() <= line.len() {
+        let hit = for k in 0..needle.len() {
+            if line.byte(i + k) != needle.byte(k) {
+                break false
+            }
+        } else {
+            true
+        }
+        if hit {
+            return i
+        }
+        i += 1
+    }
+    line.len()
+}
+
+priv fn yaml_const(word: str) -> bool {
+    match word {
+        "true" | "false" | "null" | "Null" | "NULL" | "~" | "yes" | "no" | "on" | "off" => true,
+        _ => false,
+    }
+}
+
+priv fn looks_number(word: str) -> bool {
+    if word.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    if word.byte(0) == '-' || word.byte(0) == '+' {
+        i = 1
+    }
+    if i >= word.len() {
+        return false
+    }
+    let digits = false
+    while i < word.len() {
+        let b = word.byte(i)
+        if is_ascii_digit(b) {
+            digits = true
+            i += 1
+            continue
+        }
+        if b == '.' || b == '_' || b == 'e' || b == 'E' || b == '+' || b == '-' || b == 'x' || b == 'o' || b == 'b' || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') {
+            i += 1
+            continue
+        }
+        return false
+    }
+    digits
+}

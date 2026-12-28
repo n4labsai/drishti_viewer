@@ -1,1 +1,310 @@
-# drishti_viewer
+# Drishti
+
+**See any file, instantly.** Drishti v0.1.0 is a fast, low-RAM, read-only universal viewer for text, source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, Excel, Word, PowerPoint, PDF, RTF, OpenDocument, EPUB, images, directories, and zip archives.
+
+One native binary powers a CLI, a lean terminal TUI, and a studio-dark desktop GUI for **Linux X11**, **macOS AppKit**, and **experimental Windows Win32**. Waves 1–4 cover the formats above. Drishti is written in [Anomaly's Blood](https://github.com/anomalyco/blood).
+
+[MIT License](LICENSE) · [Benchmarks](BENCHMARKS.md) · [Roadmap](ROADMAP.md)
+
+## Screenshots
+
+Studio-dark native GUI with a 15% folder sidebar, format pills, and a live telemetry HUD.
+
+| Excel | Source |
+| --- | --- |
+| ![Drishti viewing sample.xlsx](docs/screenshots/drishti-xlsx.png) | ![Drishti viewing sample.py](docs/screenshots/drishti-code.png) |
+
+| Image | PDF |
+| --- | --- |
+| ![Drishti viewing sample_art.png](docs/screenshots/drishti-image.png) | ![Drishti viewing sample.pdf](docs/screenshots/drishti-pdf.png) |
+
+![Drishti viewing sample.yaml](docs/screenshots/drishti-yaml.png)
+
+## Benchmark comparison
+
+| Workload | Drishti | Typical alternative |
+| --- | --- | --- |
+| `sample.xlsx` | 12.45 ms, 2.81 MiB | LibreOffice Calc GUI 5118 ms, 201 MiB |
+| `sample.json` | 6.68 ms, 2.81 MiB | `jq` 11.24 ms, 2.18 MiB |
+| `sample.docx` | 1.6 ms, 4.0 MiB | pandoc 13.0 ms, 30.7 MiB |
+| `large.pdf` page 1 | 6.52 ms, 3.33 MiB | `pdftotext` 179 ms, 15.4 MiB |
+| `large.yaml --all` | 7.17 ms | `yq` 300.98 ms |
+| `large.toml --all` | 3.89 ms | `tomllib` 71.70 ms |
+| `large.xml --all` | 8.52 ms | `xmllint --format` 10.73 ms |
+| Native GUI `sample.xlsx` | ~17 ms startup, ~9.4 MiB RSS | LibreOffice Calc GUI 201 MiB |
+
+Numbers above are medians from the Linux runs in [BENCHMARKS.md](BENCHMARKS.md). The desktop GUI keeps the same Blood parsers and adds a tiny native window. Full methodology covers LibreOffice, openpyxl, pandas, jq, bat, pandoc, Pillow, ImageMagick, Poppler/`pdftotext`, less, cat, and unzip.
+
+## Quickstart
+
+Install Blood 0.0.25:
+
+```sh
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+sh install.sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood --version
+```
+
+Clone this repository:
+
+```sh
+git clone https://github.com/n4labsai/drishti_viewer.git
+cd drishti_viewer
+```
+
+| Platform | Needs |
+| --- | --- |
+| Linux x86-64 | Clang 16+, X11, Xft, a Haswell/Zen-class CPU |
+| macOS | Xcode Command Line Tools, AppKit |
+| Windows 10/11 x86-64 | Experimental Blood Windows target, Win32 |
+
+### Linux
+
+```sh
+sudo apt-get install -y clang libx11-dev libxft-dev libxrender-dev libfontconfig1-dev libfreetype6-dev
+blood pkg fetch
+blood test
+blood build -o ./drishti
+./drishti fixtures/hello.txt
+./drishti --gui fixtures/sample.xlsx
+./drishti --interactive fixtures
+sh packaging/install-desktop.sh
+```
+
+`packaging/install-desktop.sh` copies the binary to `~/.local/bin/drishti`, installs `packaging/drishti.desktop`, and registers MIME types so file managers can offer **Open With Drishti**.
+
+### macOS
+
+```sh
+xcode-select --install
+blood pkg fetch
+blood test
+blood build -o ./drishti
+./drishti --gui fixtures/sample.pdf
+sh packaging/macos/build-app.sh
+open -a "$PWD/Drishti.app" fixtures/sample.pdf
+```
+
+`packaging/macos/build-app.sh` writes `Drishti.app`. Copy it to `/Applications` so Finder can offer **Open With Drishti**. See [packaging/macos/README.md](packaging/macos/README.md).
+
+### Windows (experimental)
+
+```powershell
+blood pkg fetch
+blood test
+blood build -o .\drishti.exe
+.\drishti.exe --gui fixtures\sample.xlsx
+powershell -File packaging\windows\install-windows.ps1
+```
+
+`packaging/windows/install-windows.ps1` installs `drishti.exe` under `%LOCALAPPDATA%\Drishti` and registers Explorer **Open With Drishti**. `packaging/windows/drishti-open-with.reg` is the equivalent registry snippet.
+
+After a successful build, these commands work on every platform:
+
+```sh
+./drishti fixtures/sample.yaml
+./drishti fixtures/sample.toml
+./drishti fixtures/sample.xml
+./drishti --gui fixtures/sample_art.png
+```
+
+## Feature matrix
+
+| Surface | What you get |
+| --- | --- |
+| CLI `drishti FILE` | Fast stdout render, `--detect`, sheet/page/slide/chapter flags |
+| TUI `drishti --interactive` | Keyboard browser, no sidebar, low RAM |
+| GUI `drishti --gui` | 15% collapsible folder sidebar, 85% viewer, 5% live telemetry HUD |
+| Formats | Text/source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, XLSX, ODS, PDF, DOCX, PPTX, ODT, ODP, RTF, EPUB, ZIP, PNG/JPEG/GIF/WebP |
+| Desktop | Linux `.desktop` + MIME types, macOS `Drishti.app`, Windows Explorer Open With |
+
+## Usage
+
+```
+drishti [OPTIONS] [PATH]
+```
+
+`PATH` defaults to the current directory.
+
+| Flag | Meaning |
+| --- | --- |
+| `-n`, `--lines N` | Cap lines or table rows (default 200) |
+| `--all` | Stream the whole file |
+| `--width N` | Markdown wrap and image preview width |
+| `--plain` | Omit headers and decoration |
+| `--no-color` | Disable ANSI styling |
+| `--color` | Force ANSI styling when stdout is not a TTY |
+| `--sheet NAME` | Choose an Excel or OpenDocument sheet |
+| `--entry PATH` | Inspect one file inside a zip archive |
+| `--page N` | Show one PDF page |
+| `--pages A-B` | Show a PDF page range such as `1-5` |
+| `--slide N` | Show one PowerPoint or Impress slide |
+| `--notes` | Include PowerPoint or Impress speaker notes |
+| `--chapter N` | Show one EPUB chapter |
+| `--depth N` | Collapse XML deeper than N levels |
+| `--detect` | Print the detected format and exit |
+| `--interactive` | Open the terminal browser |
+| `--gui` | Open the native desktop viewer |
+| `--no-preview` | Skip image pixel preview |
+
+## Native desktop GUI
+
+Blood 0.0.25 ships a first-party `ui` package, but that stack needs Clang 19, Vulkan, and wgpu-native, and the official wgpu builds reserve large GPU blocks. Drishti keeps peak RAM tiny with a small native host:
+
+- Linux: X11 + Xft (`native/gui_x11.c`)
+- macOS: AppKit (`native/gui_macos.m`)
+- Windows: Win32 GDI (`native/gui_win32.c`)
+
+The Blood engine still detects formats, parses documents, highlights source, and decodes PNG/JPEG/GIF/WebP pixels.
+
+```sh
+blood build -o ./drishti
+./drishti --gui fixtures/sample.xlsx
+./drishti --gui fixtures/sample.py
+./drishti --gui fixtures/sample.pdf
+./drishti --gui fixtures/sample.yaml
+./drishti --gui fixtures/sample_art.png
+./drishti --depth 2 fixtures/sample_edge.xml
+```
+
+Launching with a file path loads that file immediately and fills the 15% sidebar with its parent folder, with the file highlighted. Arrow keys or a click select a sibling and open it on the right. Clicking a folder walks into it. `..` goes up.
+
+The studio-dark chrome uses an obsidian viewer (`#0d1117`), elevated sidebar (`#161b22`), and Blood crimson (`#e11d48`) for the active file bar and sheet/page pills. The bottom HUD shows the last file's parse+render time next to live RSS and CPU, for example `1.4 ms · 5.6 MiB RSS · 0.0% CPU`.
+
+| Key | Action |
+| --- | --- |
+| `Up` / `Down` | Select the previous or next sidebar entry and load files immediately |
+| `Enter` | Open the selected file or enter the selected folder |
+| `Backspace` / `h` | Go to the parent folder |
+| `Tab` or `b` | Collapse or expand the sidebar (`b` still pages up in the TUI) |
+| `j` / `k`, mouse wheel | Scroll the viewer vertically |
+| `Left` / `Right` / `l`, Shift+wheel | Scroll horizontally |
+| `[` / `]` or `p` / `n` | Previous or next sheet, PDF page, slide, or EPUB chapter |
+| Click a sheet/page pill | Jump to that sheet, page, slide, or chapter |
+| `Space` / Page Down, Page Up | Page the viewer |
+| `g` / `G` | Jump to the top or bottom |
+| `q` / Escape | Close the window |
+
+`--interactive` still opens the lean terminal TUI with no sidebar. In a directory or zip listing, `j`/`k` move the highlight, `Enter` opens the selected file or subdirectory, and `Backspace`/`h` returns to the parent listing.
+
+### Desktop integration
+
+**Linux**
+
+```sh
+blood build -o ./drishti
+sh packaging/install-desktop.sh
+```
+
+That installs `packaging/drishti.desktop` and registers MIME types for the formats Drishti already views.
+
+**macOS**
+
+```sh
+blood build -o ./drishti
+sh packaging/macos/build-app.sh
+```
+
+See [packaging/macos/README.md](packaging/macos/README.md).
+
+**Windows (experimental)**
+
+```powershell
+blood build -o .\drishti.exe
+powershell -File packaging\windows\install-windows.ps1
+```
+
+`packaging/windows/drishti-open-with.reg` is the equivalent registry snippet for Explorer **Open With Drishti**.
+
+## Supported formats
+
+| Format | Status | How it is viewed |
+| --- | --- | --- |
+| Plain text and source | v1 | Line numbers, syntax color for `.bl` `.py` `.js` `.ts` `.rs` `.go` `.c` `.h` `.sh` `.sql` `.html` `.css`, chunked reads |
+| Markdown (`.md`) | v1 | Formatted view |
+| CSV / TSV | v1 | Aligned table |
+| JSON | v1 | Structured tree |
+| Excel (`.xlsx`) | v1 | Sheet list and read-only table |
+| PNG, JPEG, GIF, WebP | v1 | Dimensions, metadata, half-block or ASCII preview in the CLI/TUI; real pixels in `--gui` |
+| Directory | v1 | Entry listing with kind and size |
+| Zip archive | v1 | Entry listing; `--entry` inspects a member |
+| PDF (`.pdf`) | Wave 2 | Metadata plus page-by-page text; default shows page 1 |
+| Word (`.docx`) | Wave 2 | Headings, paragraphs, lists, tables, metadata |
+| PowerPoint (`.pptx`) | Wave 2 | Slide list, titles, bullets, tables, optional notes |
+| RTF (`.rtf`) | Wave 3 | Plain text, paragraphs, tables, title/author metadata |
+| OpenDocument text (`.odt`) | Wave 3 | Headings, paragraphs, lists, tables, metadata |
+| OpenDocument sheet (`.ods`) | Wave 3 | Sheet list and read-only table |
+| OpenDocument presentation (`.odp`) | Wave 3 | Slide list, `--slide`, `--notes`, `--all` |
+| EPUB (`.epub`) | Wave 3 | Metadata, chapter list, `--chapter`, `--all` |
+| YAML (`.yaml`, `.yml`) | Wave 4 | Structured tree; parse errors fall back to highlighted text |
+| TOML (`.toml`) | Wave 4 | Table-grouped view; parse errors fall back to highlighted text |
+| XML (`.xml`, `.xsd`, `.xsl`, `.plist`, `.csproj`) | Wave 4 | Pretty-printed tree, `--depth N`; parse errors fall back to highlighted text |
+| Audio | planned | Detected today |
+| Video | planned | Detected today |
+
+Unknown binary files are identified and reported; they are not dumped as text.
+
+PDF text extraction covers uncompressed and FlateDecode streams, the common `Tj` / `TJ` operators, `/Tf` font selection, and `/ToUnicode` CMaps (`bfchar` / `bfrange`). If a page uses a filter or encoding this viewer cannot decode yet, Drishti still prints metadata and a note instead of crashing. Truncated PDFs that lack a trailer, xref, or `%%EOF` exit with an error. Truncated RTF whose groups are still open at EOF also exits with an error.
+
+## Architecture
+
+Detection runs first: magic bytes, then extension, then a text/binary sniff. RTF is recognized by the `{\rtf` header. Zip packages that carry an ODF or EPUB `mimetype` entry are classified from that content; `.xlsx`, `.docx`, `.pptx`, `.odt`, `.ods`, `.odp`, and `.epub` still fall back to extension. Files without a known extension that start with `<?xml` or a YAML `---` document marker are classified as XML or YAML. `.json`, `.md`, and `.txt` keep their existing kinds.
+
+A single `Kind` enum is the registry key. `render_path` dispatches directories and streamed text immediately; every other implemented format loads through `render_bytes`, the adapter entry used by zip members and tests. Audio and video already occupy `Kind` variants, so those viewers can plug in without rewriting detection or the CLI.
+
+```
+path ─► stat + 512-byte prefix ─► detect()
+                                      │
+                 ┌────────────────────┼────────────────────┐
+                 ▼                    ▼                    ▼
+           directory listing    chunked text         render_bytes()
+                                                      ├─ markdown
+                                                      ├─ csv/tsv
+                                                      ├─ json / yaml / toml
+                                                      ├─ xml pretty tree
+                                                      ├─ xlsx / docx / pptx / odt / ods / odp / epub (zip + xml)
+                                                      ├─ rtf control-word parse
+                                                      ├─ pdf text extract
+                                                      ├─ image decode/preview
+                                                      └─ zip listing / --entry
+```
+
+Text files are read in 64 KiB chunks. The default line cap keeps huge logs from filling RAM; `--all` streams to stdout. PDF defaults to page 1, PPTX and ODP default to slide 1, EPUB defaults to chapter 1, and DOCX, RTF, and ODT use the same line cap as other documents. ODS reuses the Excel sheet picker and row cap.
+
+Blood packages used: `csv`, `md`, `zip`, `xml`, `image`, `syntax`, `tui`. PDF FlateDecode uses `std.compress.deflate`.
+
+## Measured performance
+
+Full methodology and comparison tables are in [BENCHMARKS.md](BENCHMARKS.md). Numbers below are medians from that cgroup run: page cache dropped before each measured sample, stdout discarded.
+
+| Artifact | Value |
+| --- | --- |
+| Detect `hello.txt` | 10.93 ms, cgroup peak 2.56 MiB |
+| Render sample text/csv/json/xlsx/png/zip/dir | 6.7–16.9 ms, cgroup peak ~2.3–3.1 MiB |
+| 13.4 MB / 200,000-line text, default cap | 11.19 ms, cgroup peak 2.74 MiB |
+| Same file, `--all` | 58.41 ms, cgroup peak 30.07 MiB |
+| 8,000-row `.xlsx` | 85.81 ms, cgroup peak 10.55 MiB |
+| LibreOffice Calc GUI, same workbook | 5118.18 ms, cgroup peak 201.34 MiB |
+| Wave 2 `large.pdf` `--all` (50 pages, `/ToUnicode`) | 53.71 ms, cgroup peak 3.36 MiB |
+| `pdftotext large.pdf` | 179.19 ms, cgroup peak 15.38 MiB |
+| Wave 4 `large.yaml --all` | 7.17 ms (`yq` 300.98 ms) |
+| Wave 4 `large.toml --all` | 3.89 ms (`tomllib` 71.70 ms) |
+| Wave 4 `large.xml --all` | 8.52 ms (`xmllint --format` 10.73 ms) |
+
+The binary includes image decoding, zip/xlsx/docx/pptx, PDF text extraction, syntax highlighting, the TUI runtime, and the native GUI host. Startup stays in the low milliseconds because detection only reads a short prefix and text viewing never loads the whole file unless `--all` is set.
+
+## Tests
+
+```sh
+blood pkg fetch
+blood test
+blood lint
+blood build -o ./drishti
+```
+
+`detect_tests.blood`, `parse_tests.blood`, `view_tests.blood`, `nav_tests.blood`, `highlight_tests.blood`, `office_tests.blood`, `wave3_tests.blood`, `wave4_tests.blood`, and `gui_tests.blood` cover magic/extension detection, parsers, viewers, interactive listing navigation, source highlighting, Wave 2 PDF/DOCX/PPTX viewing, Wave 3 RTF/ODT/ODS/ODP/EPUB viewing, Wave 4 YAML/TOML/XML viewing, and the native GUI layout, launch highlighting, image decode, render timing, and `/proc` telemetry. Sample files live in `fixtures/`.
+
+## License
+
+Drishti is released under the [MIT License](LICENSE). Blood itself is early pre-alpha; see the [Blood repository](https://github.com/anomalyco/blood) for toolchain terms.

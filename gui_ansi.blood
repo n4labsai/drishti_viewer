@@ -1,0 +1,147 @@
+namespace drishti
+
+pub struct GuiSpan {
+    pub text: str
+    pub rgb: u32
+}
+
+pub struct GuiLine {
+    pub spans: Vec<GuiSpan>
+}
+
+pub fn gui_parse_ansi(src: str) -> Vec<GuiLine> {
+    let lines = Vec.new()
+    let spans = Vec.new()
+    let cur = std.bytes.Bytes.new()
+    let rgb = 0xd4d4d4
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == '\n' {
+            flush_span(mut spans, mut cur, rgb)
+            lines.push(GuiLine { spans: std.mem.take(mut spans) })
+            spans = Vec.new()
+            i += 1
+            continue
+        }
+        if b == 27 && i + 1 < src.len() && src.byte(i + 1) == '[' {
+            flush_span(mut spans, mut cur, rgb)
+            i += 2
+            let code = std.bytes.Bytes.new()
+            while i < src.len() {
+                let c = src.byte(i)
+                i += 1
+                if c >= 64 && c <= 126 {
+                    if c == 'm' {
+                        rgb = apply_sgr(bytes_text(code), rgb)
+                    }
+                    break
+                }
+                code.push_byte(c)
+            }
+            continue
+        }
+        cur.push_byte(b)
+        i += 1
+    }
+    flush_span(mut spans, mut cur, rgb)
+    if !spans.is_empty() || lines.is_empty() {
+        lines.push(GuiLine { spans })
+    }
+    lines
+}
+
+pub fn gui_line_text(line: GuiLine) -> str {
+    let out = ""
+    for sp in line.spans {
+        out.push(sp.text)
+    }
+    out
+}
+
+pub fn gui_max_line_width(lines: Vec<GuiLine>) -> u64 {
+    let w: u64 = 0
+    for line in lines {
+        let n = display_width(gui_line_text(line))
+        if n > w {
+            w = n
+        }
+    }
+    w
+}
+
+priv fn flush_span(mut spans: Vec<GuiSpan>, mut cur: std.bytes.Bytes, rgb: u32) {
+    if cur.is_empty() {
+        return
+    }
+    spans.push(GuiSpan { text: bytes_text(cur), rgb })
+    cur.clear()
+}
+
+priv fn bytes_text(buf: std.bytes.Bytes) -> str {
+    buf.to_str() ?? lossy(buf.view_of())
+}
+
+priv fn apply_sgr(code: str, current: u32) -> u32 {
+    if code.is_empty() || code == "0" {
+        return 0xd4d4d4
+    }
+    let parts = code.split(";")
+    let rgb = current
+    let i: u64 = 0
+    while i < parts.len() {
+        let p = parts[i]
+        if p == "0" {
+            rgb = 0xd4d4d4
+        } else {
+            if p == "1" {
+                rgb = brighten(rgb)
+            } else {
+                if p == "38" && i + 4 < parts.len() && parts[i + 1] == "2" {
+                    let r = std.num.parse_u64(parts[i + 2]) ?? 212
+                    let g = std.num.parse_u64(parts[i + 3]) ?? 212
+                    let b = std.num.parse_u64(parts[i + 4]) ?? 212
+                    rgb = pack_rgb(r, g, b)
+                    i += 4
+                } else {
+                    let named = named_color(p)
+                    if named is .Some(c) {
+                        rgb = c
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    rgb
+}
+
+priv fn named_color(p: str) -> Option<u32> {
+    match p {
+        "30" => .Some(0x1e1e1e),
+        "31" => .Some(0xf44747),
+        "32" => .Some(0x6a9955),
+        "33" => .Some(0xdcdcaa),
+        "34" => .Some(0x569cd6),
+        "35" => .Some(0xc586c0),
+        "36" => .Some(0x4ec9b0),
+        "37" => .Some(0xd4d4d4),
+        "90" => .Some(0x808080),
+        "91" => .Some(0xf44747),
+        "92" => .Some(0xb5cea8),
+        "93" => .Some(0xdcdcaa),
+        "94" => .Some(0x9cdcfe),
+        "95" => .Some(0xc586c0),
+        "96" => .Some(0x4ec9b0),
+        "97" => .Some(0xffffff),
+        _ => .None,
+    }
+}
+
+priv fn pack_rgb(r: u64, g: u64, b: u64) -> u32 {
+    ((r & 255) << 16 | (g & 255) << 8 | (b & 255)).to_u32()
+}
+
+priv fn brighten(rgb: u32) -> u32 {
+    rgb
+}

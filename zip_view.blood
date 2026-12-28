@@ -1,0 +1,56 @@
+namespace drishti
+
+pub fn render_zip_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let archive = try {
+        zip.Archive.from_bytes(data)?
+    } catch {
+        zip.Error.Truncated | zip.Error.Malformed | zip.Error.InvalidName { .. } | zip.Error.DuplicateEntry | zip.Error.Overlap | zip.Error.Unsupported { .. } | zip.Error.TooManyEntries { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. } | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing => fail .Malformed { path: path.clone(), detail: "invalid zip archive" }
+    }
+    if !opts.entry.is_empty() {
+        let inner = try {
+            zip.Archive.bytes(archive, opts.entry, zip.Options.default())?
+        } catch {
+            zip.Error.Truncated | zip.Error.Malformed | zip.Error.InvalidName { .. } | zip.Error.DuplicateEntry | zip.Error.Overlap | zip.Error.Unsupported { .. } | zip.Error.TooManyEntries { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. } | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing => fail .Missing { path: opts.entry.clone() }
+        }
+        let inner_name = opts.entry.clone()
+        let kind = detect(inner_name, inner, false)
+        let nested = Options {
+            lines: opts.lines,
+            all: opts.all,
+            width: opts.width,
+            color: opts.color,
+            sheet: opts.sheet.clone(),
+            entry: "",
+            plain: opts.plain,
+            preview: opts.preview,
+            page: opts.page,
+            pages: opts.pages.clone(),
+            slide: opts.slide,
+            notes: opts.notes,
+            chapter: opts.chapter,
+            depth: opts.depth,
+        }
+        render_bytes(inner_name, inner, kind, nested, mut out)?
+        return
+    }
+    let entries = zip.Archive.entries(archive)
+    if !opts.plain {
+        let extra = ""
+        extra.push_u64(entries.len())
+        extra.push(" entries")
+        header_line(mut out, path, .Zip, extra, opts.color)
+    }
+    let table = Table.new()
+    table.headers = ["path", "method", "size"]
+    for e in entries {
+        let method = match e.method {
+            .Stored => "stored",
+            .Deflated => "deflate",
+        }
+        table.rows.push([e.path.clone(), method, human_size(e.uncompressed_size)])
+    }
+    render_table(table, line_budget(opts), mut out)
+    if !opts.plain {
+        out.push_str("inspect an entry with --entry PATH\n")
+    }
+}

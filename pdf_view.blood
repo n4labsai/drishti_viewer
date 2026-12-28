@@ -1,0 +1,1314 @@
+namespace drishti
+
+pub struct PdfInfo {
+    pub version: str
+    pub title: str
+    pub author: str
+    pub pages: u64
+    pub encrypted: bool
+}
+
+@derive(Copy)
+struct PdfObj {
+    start: u64
+    end: u64
+}
+
+struct PdfCMap {
+    width: u64
+    map: Map<u64, str>
+}
+
+pub fn pdf_info(path: str, data: [u8]) -> PdfInfo fails { Error } {
+    pdf_validate(path, data)?
+    if data.len() < 5 || !starts_with_bytes(data, b"%PDF") {
+        fail .Malformed { path: path.clone(), detail: "not a PDF file" }
+    }
+    let version = pdf_version(data)
+    let objs = index_objects(data)
+    let encrypted = pdf_encrypted(data)
+    let info_ref = trailer_ref(data, "/Info")
+    let title = if info_ref > 0 {
+        dict_string(data, objs, info_ref, "/Title")
+    } else {
+        find_name_string(data, "/Title")
+    }
+    let author = if info_ref > 0 {
+        dict_string(data, objs, info_ref, "/Author")
+    } else {
+        find_name_string(data, "/Author")
+    }
+    let pages = collect_pages(data, objs)
+    if pages.is_empty() {
+        fail .Malformed { path: path.clone(), detail: "PDF has no pages or an invalid page tree" }
+    }
+    PdfInfo { version, title, author, pages: pages.len(), encrypted }
+}
+
+pub fn pdf_page_labels(path: str, data: [u8]) -> Vec<str> fails { Error } {
+    let info = pdf_info(path, data)?
+    let labels = Vec.new()
+    for i in 1..=info.pages {
+        let s = "Page "
+        s.push_u64(i)
+        labels.push(s)
+    }
+    labels
+}
+
+pub fn render_pdf_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let info = pdf_info(path, data)?
+    if !opts.plain {
+        let extra = ""
+        extra.push_u64(info.pages)
+        extra.push(" pages")
+        header_line(mut out, path, .Pdf, extra, opts.color)
+        out.push_str("version: ")
+        out.push_str(info.version)
+        out.push_byte('\n')
+        if !info.title.is_empty() {
+            out.push_str("title: ")
+            out.push_str(info.title)
+            out.push_byte('\n')
+        }
+        if !info.author.is_empty() {
+            out.push_str("author: ")
+            out.push_str(info.author)
+            out.push_byte('\n')
+        }
+        out.push_str("pages: ")
+        let n = ""
+        n.push_u64(info.pages)
+        out.push_str(n)
+        out.push_byte('\n')
+        if info.encrypted {
+            out.push_str("note: PDF is encrypted; text extraction may be incomplete\n")
+        }
+    }
+    if info.pages == 0 {
+        out.push_str("no pages found\n")
+        return
+    }
+    let range = page_range(opts, info.pages, path)?
+    let objs = index_objects(data)
+    let page_ids = collect_pages(data, objs)
+    let emitted = 0
+    let budget = line_budget(opts)
+    let notes = Vec.new()
+    for p in range.0..=range.1 {
+        if p == 0 || p > page_ids.len() {
+            continue
+        }
+        if !opts.plain {
+            out.push_str("\n--- page ")
+            let n = ""
+            n.push_u64(p)
+            out.push_str(n)
+            out.push_str(" ---\n")
+        }
+        let extracted = extract_page(data, objs, page_ids[p - 1], mut notes)
+        let lines = extracted.lines()
+        for line in lines {
+            if budget > 0 && emitted >= budget {
+                out.push_str("... truncated (pass --all)\n")
+                emit_notes(notes, mut out)
+                return
+            }
+            out.push_str(line)
+            out.push_byte('\n')
+            emitted += 1
+        }
+        if extracted.is_empty() {
+            out.push_str("(no extractable text on this page)\n")
+        }
+    }
+    if !opts.all && opts.page == 0 && opts.pages.is_empty() && range.1 < info.pages {
+        out.push_str("... more pages (pass --all, --page N, or --pages A-B)\n")
+    }
+    emit_notes(notes, mut out)
+}
+
+priv fn emit_notes(notes: Vec<str>, mut out: std.bytes.Bytes) {
+    for n in notes {
+        out.push_str("note: ")
+        out.push_str(n)
+        out.push_byte('\n')
+    }
+}
+
+priv fn page_range(opts: Options, pages: u64, path: str) -> (u64, u64) fails { Error } {
+    if opts.page > 0 {
+        if opts.page > pages {
+            fail .Malformed { path: path.clone(), detail: "page out of range" }
+        }
+        return (opts.page, opts.page)
+    }
+    if !opts.pages.is_empty() {
+        return parse_page_span(opts.pages, pages, path)?
+    }
+    if opts.all {
+        return (1, pages)
+    }
+    (1, 1)
+}
+
+priv fn parse_page_span(spec: str, pages: u64, path: str) -> (u64, u64) fails { Error } {
+    let dash = spec.find("-") ?? spec.len()
+    if dash < spec.len() {
+        let a = std.num.parse_u64(spec[0..dash].trim()) ?? 0
+        let b = std.num.parse_u64(spec[(dash + 1)..].trim()) ?? 0
+        if a == 0 || b == 0 || a > b || b > pages {
+            fail .Malformed { path: path.clone(), detail: "invalid --pages range" }
+        }
+        return (a, b)
+    }
+    let n = std.num.parse_u64(spec.trim()) ?? 0
+    if n == 0 || n > pages {
+        fail .Malformed { path: path.clone(), detail: "invalid --pages range" }
+    }
+    (n, n)
+}
+
+priv fn pdf_validate(path: str, data: [u8]) fails { Error } {
+    if data.len() < 8 || !starts_with_bytes(data, b"%PDF") {
+        fail .Malformed { path: path.clone(), detail: "not a PDF file" }
+    }
+    if !pdf_has_eof(data) {
+        fail .Malformed { path: path.clone(), detail: "truncated PDF: missing %%EOF" }
+    }
+    let trailer = std.bytes.find(data, 0, data.len(), std.bytes.of_str("trailer")) < data.len()
+    let startxref = std.bytes.find(data, 0, data.len(), std.bytes.of_str("startxref")) < data.len()
+    let xref = std.bytes.find(data, 0, data.len(), std.bytes.of_str("xref")) < data.len()
+    let xref_stream = std.bytes.find(data, 0, data.len(), std.bytes.of_str("/Type /XRef")) < data.len() || std.bytes.find(data, 0, data.len(), std.bytes.of_str("/Type/XRef")) < data.len()
+    if !trailer && !xref_stream {
+        fail .Malformed { path: path.clone(), detail: "truncated PDF: missing trailer" }
+    }
+    if !startxref && !xref && !xref_stream {
+        fail .Malformed { path: path.clone(), detail: "truncated PDF: missing xref" }
+    }
+}
+
+priv fn pdf_has_eof(data: [u8]) -> bool {
+    let window = if data.len() > 1024 { data.len() - 1024 } else { 0 }
+    std.bytes.find(data, window, data.len(), std.bytes.of_str("%%EOF")) < data.len()
+}
+
+priv fn pdf_version(data: [u8]) -> str {
+    let i = 5
+    let buf = std.bytes.Bytes.new()
+    while i < data.len() && data[i] != '\n' && data[i] != '\r' && buf.len() < 8 {
+        buf.push_byte(data[i])
+        i += 1
+    }
+    let s = buf.to_str() ?? lossy(buf.view_of())
+    if s.is_empty() {
+        "1.4"
+    } else {
+        s
+    }
+}
+
+priv fn index_objects(data: [u8]) -> Map<u64, PdfObj> {
+    let objs = Map.new()
+    let needle = std.bytes.of_str(" obj")
+    let at = 0
+    loop {
+        let hit = std.bytes.find(data, at, data.len(), needle)
+        if hit >= data.len() {
+            break
+        }
+        let id = object_id_before(data, hit)
+        if id > 0 {
+            let start = hit + 4
+            let end_needle = std.bytes.of_str("endobj")
+            let end = std.bytes.find(data, start, data.len(), end_needle)
+            let stop = if end < data.len() { end } else { data.len() }
+            objs.insert(id, PdfObj { start, end: stop })
+        }
+        at = hit + 4
+        if at >= data.len() {
+            break
+        }
+    }
+    objs
+}
+
+priv fn object_id_before(data: [u8], obj_at: u64) -> u64 {
+    if obj_at == 0 {
+        return 0
+    }
+    let i = obj_at
+    while i > 0 && (data[i - 1] == ' ' || data[i - 1] == '\n' || data[i - 1] == '\r' || data[i - 1] == '\t') {
+        i -= 1
+    }
+    // generation
+    let gen_end = i
+    while i > 0 && data[i - 1] >= '0' && data[i - 1] <= '9' {
+        i -= 1
+    }
+    if i == gen_end {
+        return 0
+    }
+    while i > 0 && (data[i - 1] == ' ' || data[i - 1] == '\n' || data[i - 1] == '\r' || data[i - 1] == '\t') {
+        i -= 1
+    }
+    let id_end = i
+    while i > 0 && data[i - 1] >= '0' && data[i - 1] <= '9' {
+        i -= 1
+    }
+    if i == id_end {
+        return 0
+    }
+    parse_uint_slice(data, i, id_end)
+}
+
+priv fn parse_uint_slice(data: [u8], start: u64, end: u64) -> u64 {
+    let n = 0
+    for i in start..end {
+        n = n * 10 + (data[i] - '0').to_u64()
+    }
+    n
+}
+
+priv fn trailer_ref(data: [u8], key: str) -> u64 {
+    let needle = std.bytes.of_str(key)
+    let at = 0
+    let last = 0
+    loop {
+        let hit = std.bytes.find(data, at, data.len(), needle)
+        if hit >= data.len() {
+            break
+        }
+        last = hit
+        at = hit + 1
+    }
+    if last == 0 && (data.len() < needle.len() || !starts_with_bytes(data, needle)) {
+        // last==0 can be a real hit at offset 0; check
+        if std.bytes.find(data, 0, data.len(), needle) >= data.len() {
+            return 0
+        }
+    }
+    parse_ref_after(data, last + needle.len())
+}
+
+priv fn parse_ref_after(data: [u8], start: u64) -> u64 {
+    let i = start
+    while i < data.len() && (data[i] == ' ' || data[i] == '\n' || data[i] == '\r' || data[i] == '\t') {
+        i += 1
+    }
+    let id_start = i
+    while i < data.len() && data[i] >= '0' && data[i] <= '9' {
+        i += 1
+    }
+    if i == id_start {
+        return 0
+    }
+    parse_uint_slice(data, id_start, i)
+}
+
+priv fn pdf_encrypted(data: [u8]) -> bool {
+    std.bytes.find(data, 0, data.len(), std.bytes.of_str("/Encrypt")) < data.len()
+}
+
+priv fn dict_string(data: [u8], objs: Map<u64, PdfObj>, id: u64, key: str) -> str {
+    let obj = objs.get_cloned(id)
+    if obj is .None {
+        return ""
+    }
+    let o = if obj is .Some(v) { v } else { PdfObj { start: 0, end: 0 } }
+    name_string_in(data, o.start, o.end, key)
+}
+
+priv fn find_name_string(data: [u8], key: str) -> str {
+    name_string_in(data, 0, data.len(), key)
+}
+
+priv fn name_string_in(data: [u8], start: u64, end: u64, key: str) -> str {
+    let needle = std.bytes.of_str(key)
+    let hit = std.bytes.find(data, start, end, needle)
+    if hit >= end {
+        return ""
+    }
+    let i = hit + needle.len()
+    while i < end && (data[i] == ' ' || data[i] == '\n' || data[i] == '\r' || data[i] == '\t') {
+        i += 1
+    }
+    if i >= end {
+        return ""
+    }
+    if data[i] == '(' {
+        return parse_literal(data, i + 1, end).0
+    }
+    if data[i] == '<' && i + 1 < end && data[i + 1] != '<' {
+        return parse_hex(data, i + 1, end).0
+    }
+    ""
+}
+
+priv fn collect_pages(data: [u8], objs: Map<u64, PdfObj>) -> Vec<u64> {
+    let pages = Vec.new()
+    let root = trailer_ref(data, "/Root")
+    let pages_ref = 0
+    if root > 0 {
+        pages_ref = dict_ref(data, objs, root, "/Pages")
+    }
+    if pages_ref == 0 {
+        pages_ref = find_type_ref(data, objs, "/Catalog", "/Pages")
+    }
+    if pages_ref > 0 {
+        walk_pages(data, objs, pages_ref, mut pages, 0)
+    }
+    if pages.is_empty() {
+        // Fallback: every /Type /Page object, in object-id order.
+        let ids = objs.keys_view()
+        let sorted = Vec.new()
+        for id in ids {
+            sorted.push(id)
+        }
+        sorted.sort()
+        for id in sorted {
+            if object_is_page(data, objs, id) {
+                pages.push(id)
+            }
+        }
+    }
+    pages
+}
+
+priv fn find_type_ref(data: [u8], objs: Map<u64, PdfObj>, type_name: str, key: str) -> u64 {
+    let ids = objs.keys_view()
+    for id in ids {
+        let obj = objs.get_view(id)
+        if obj is .Some(o) {
+            if object_has_type(data, o, type_name) {
+                let r = dict_ref_in(data, o.start, o.end, key)
+                if r > 0 {
+                    return r
+                }
+            }
+        }
+    }
+    0
+}
+
+priv fn object_is_page(data: [u8], objs: Map<u64, PdfObj>, id: u64) -> bool {
+    let obj = objs.get_cloned(id)
+    if obj is .None {
+        return false
+    }
+    let o = if obj is .Some(v) { v } else { PdfObj { start: 0, end: 0 } }
+    object_has_type(data, o, "/Page") && !object_has_type(data, o, "/Pages")
+}
+
+priv fn object_has_type(data: [u8], o: PdfObj, type_name: str) -> bool {
+    let needle = std.bytes.of_str("/Type")
+    let hit = std.bytes.find(data, o.start, o.end, needle)
+    if hit >= o.end {
+        return false
+    }
+    let i = hit + 5
+    while i < o.end && (data[i] == ' ' || data[i] == '\n' || data[i] == '\r') {
+        i += 1
+    }
+    let name = std.bytes.of_str(type_name)
+    if i + name.len() > o.end {
+        return false
+    }
+    for k in 0..name.len() {
+        if data[i + k] != name[k] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn walk_pages(data: [u8], objs: Map<u64, PdfObj>, id: u64, mut pages: Vec<u64>, depth: u64) {
+    if depth > 32 || pages.len() > 10000 {
+        return
+    }
+    let obj = objs.get_cloned(id)
+    if obj is .None {
+        return
+    }
+    let o = if obj is .Some(v) { v } else { PdfObj { start: 0, end: 0 } }
+    if object_has_type(data, o, "/Pages") {
+        let kids = dict_kids(data, o)
+        for kid in kids {
+            walk_pages(data, objs, kid, mut pages, depth + 1)
+        }
+        return
+    }
+    pages.push(id)
+}
+
+priv fn dict_kids(data: [u8], o: PdfObj) -> Vec<u64> {
+    let kids = Vec.new()
+    let needle = std.bytes.of_str("/Kids")
+    let hit = std.bytes.find(data, o.start, o.end, needle)
+    if hit >= o.end {
+        return kids
+    }
+    let i = hit + 5
+    while i < o.end && data[i] != '[' {
+        i += 1
+    }
+    if i >= o.end {
+        return kids
+    }
+    i += 1
+    while i < o.end && data[i] != ']' {
+        while i < o.end && (data[i] < '0' || data[i] > '9') && data[i] != ']' {
+            i += 1
+        }
+        if i >= o.end || data[i] == ']' {
+            break
+        }
+        let start = i
+        while i < o.end && data[i] >= '0' && data[i] <= '9' {
+            i += 1
+        }
+        kids.push(parse_uint_slice(data, start, i))
+        // skip generation and R
+        while i < o.end && data[i] != ']' && (data[i] < 'A' || data[i] > 'Z') && (data[i] < 'a' || data[i] > 'z') {
+            i += 1
+        }
+        if i < o.end && (data[i] == 'R' || data[i] == 'r') {
+            i += 1
+        }
+    }
+    kids
+}
+
+priv fn dict_ref(data: [u8], objs: Map<u64, PdfObj>, id: u64, key: str) -> u64 {
+    let obj = objs.get_cloned(id)
+    if obj is .None {
+        return 0
+    }
+    let o = if obj is .Some(v) { v } else { PdfObj { start: 0, end: 0 } }
+    dict_ref_in(data, o.start, o.end, key)
+}
+
+priv fn dict_ref_in(data: [u8], start: u64, end: u64, key: str) -> u64 {
+    let needle = std.bytes.of_str(key)
+    let hit = std.bytes.find(data, start, end, needle)
+    if hit >= end {
+        return 0
+    }
+    parse_ref_after(data, hit + needle.len())
+}
+
+priv fn extract_page(data: [u8], objs: Map<u64, PdfObj>, page_id: u64, mut notes: Vec<str>) -> str {
+    let fonts = load_page_fonts(data, objs, page_id, mut notes)
+    let contents = dict_ref(data, objs, page_id, "/Contents")
+    if contents == 0 {
+        return extract_contents_array(data, objs, page_id, fonts, mut notes)
+    }
+    decode_content_object(data, objs, contents, fonts, mut notes)
+}
+
+priv fn extract_contents_array(data: [u8], objs: Map<u64, PdfObj>, page_id: u64, fonts: Map<str, PdfCMap>, mut notes: Vec<str>) -> str {
+    let obj = objs.get_cloned(page_id)
+    if obj is .None {
+        return ""
+    }
+    let o = if obj is .Some(v) { v } else { PdfObj { start: 0, end: 0 } }
+    let needle = std.bytes.of_str("/Contents")
+    let hit = std.bytes.find(data, o.start, o.end, needle)
+    if hit >= o.end {
+        return ""
+    }
+    let i = hit + 9
+    while i < o.end && data[i] != '[' && data[i] != '/' {
+        i += 1
+    }
+    if i >= o.end || data[i] != '[' {
+        return ""
+    }
+    let text = ""
+    i += 1
+    while i < o.end && data[i] != ']' {
+        while i < o.end && (data[i] < '0' || data[i] > '9') && data[i] != ']' {
+            i += 1
+        }
+        if i >= o.end || data[i] == ']' {
+            break
+        }
+        let start = i
+        while i < o.end && data[i] >= '0' && data[i] <= '9' {
+            i += 1
+        }
+        let id = parse_uint_slice(data, start, i)
+        text.push(decode_content_object(data, objs, id, fonts, mut notes))
+        while i < o.end && data[i] != ']' && data[i] != 'R' {
+            i += 1
+        }
+        if i < o.end && data[i] == 'R' {
+            i += 1
+        }
+    }
+    text
+}
+
+priv fn decode_content_object(data: [u8], objs: Map<u64, PdfObj>, id: u64, fonts: Map<str, PdfCMap>, mut notes: Vec<str>) -> str {
+    let obj = objs.get_cloned(id)
+    if obj is .None {
+        return ""
+    }
+    let o = if obj is .Some(v) { v } else { PdfObj { start: 0, end: 0 } }
+    let stream = stream_bytes(data, o)
+    if stream.0 >= stream.1 {
+        return ""
+    }
+    let raw = data[stream.0..stream.1]
+    let filter = stream_filter(data, o)
+    let decoded = Vec.new()
+    if filter.is_empty() {
+        decoded = raw_to_vec(raw)
+    } else {
+        if filter == "FlateDecode" {
+            decoded = inflate_pdf(raw, mut notes)
+        } else {
+            let msg = "unsupported PDF filter /"
+            msg.push(filter)
+            msg.push(" on object ")
+            msg.push_u64(id)
+            push_unique(mut notes, msg)
+            return ""
+        }
+    }
+    extract_text_ops(decoded, fonts)
+}
+
+priv fn raw_to_vec(raw: [u8]) -> Vec<u8> {
+    let v = Vec.with_capacity(raw.len())
+    for b in raw {
+        v.push(b)
+    }
+    v
+}
+
+priv fn inflate_pdf(raw: [u8], mut notes: Vec<str>) -> Vec<u8> {
+    let opts = std.compress.deflate.Options { max_out: 8_388_608, max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS, size_hint: 65536 }
+    let zlib = try {
+        std.compress.deflate.inflate_zlib(raw, opts)?
+    } catch {
+        std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => []
+    }
+    if !zlib.is_empty() {
+        return zlib
+    }
+    try {
+        std.compress.deflate.inflate(raw, opts)?
+    } catch {
+        std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => {
+            push_unique(mut notes, "FlateDecode stream could not be inflated")
+            []
+        }
+    }
+}
+
+priv fn stream_filter(data: [u8], o: PdfObj) -> str {
+    let needle = std.bytes.of_str("/Filter")
+    let hit = std.bytes.find(data, o.start, o.end, needle)
+    if hit >= o.end {
+        return ""
+    }
+    let i = hit + 7
+    while i < o.end && data[i] != '/' && data[i] != '[' {
+        i += 1
+    }
+    if i < o.end && data[i] == '[' {
+        i += 1
+        while i < o.end && data[i] != '/' && data[i] != ']' {
+            i += 1
+        }
+    }
+    if i >= o.end || data[i] != '/' {
+        return ""
+    }
+    i += 1
+    let buf = std.bytes.Bytes.new()
+    while i < o.end && ((data[i] >= 'A' && data[i] <= 'Z') || (data[i] >= 'a' && data[i] <= 'z') || (data[i] >= '0' && data[i] <= '9')) {
+        buf.push_byte(data[i])
+        i += 1
+    }
+    buf.to_str() ?? lossy(buf.view_of())
+}
+
+priv fn stream_bytes(data: [u8], o: PdfObj) -> (u64, u64) {
+    let needle = std.bytes.of_str("stream")
+    let hit = std.bytes.find(data, o.start, o.end, needle)
+    if hit >= o.end {
+        return (0, 0)
+    }
+    let i = hit + 6
+    if i < data.len() && data[i] == '\r' {
+        i += 1
+    }
+    if i < data.len() && data[i] == '\n' {
+        i += 1
+    }
+    let end_needle = std.bytes.of_str("endstream")
+    let end = std.bytes.find(data, i, o.end, end_needle)
+    if end >= o.end {
+        return (i, o.end)
+    }
+    let stop = end
+    if stop > i && data[stop - 1] == '\n' {
+        stop -= 1
+    }
+    if stop > i && data[stop - 1] == '\r' {
+        stop -= 1
+    }
+    (i, stop)
+}
+
+priv fn extract_text_ops(data: Vec<u8>, fonts: Map<str, PdfCMap>) -> str {
+    let out = ""
+    let i: u64 = 0
+    let n = data.len()
+    let font = ""
+    while i < n {
+        if data[i] == '/' {
+            let named = parse_pdf_name(data, i + 1, n)
+            let after_name = skip_ws_bytes(data, named.1)
+            let after_size = skip_pdf_number(data, after_name)
+            let after_tf = skip_ws_bytes(data, after_size)
+            if after_size > after_name && after_tf + 1 < n && data[after_tf] == 'T' && data[after_tf + 1] == 'f' {
+                font = named.0
+                i = after_tf + 2
+                continue
+            }
+            i = named.1
+            continue
+        }
+        if data[i] == '(' {
+            let parsed = parse_literal_raw(data, i + 1, n)
+            let after = skip_ws_bytes(data, parsed.1)
+            if is_tj(data, after) {
+                append_shown(mut out, decode_shown(parsed.0.view_of(), fonts, font))
+            }
+            i = parsed.1
+            continue
+        }
+        if data[i] == '<' && i + 1 < n && data[i + 1] != '<' {
+            let parsed = parse_hex_raw(data, i + 1, n)
+            let after = skip_ws_bytes(data, parsed.1)
+            if is_tj(data, after) {
+                append_shown(mut out, decode_shown(parsed.0.view_of(), fonts, font))
+            }
+            i = parsed.1
+            continue
+        }
+        if data[i] == '[' {
+            let chunk = extract_tj_array(data, i + 1, n, fonts, font)
+            append_shown(mut out, chunk.0)
+            i = chunk.1
+            continue
+        }
+        if data[i] == 'T' && i + 1 < n && (data[i + 1] == '*' || data[i + 1] == 'd' || data[i + 1] == 'D') {
+            if !out.is_empty() && !out.ends_with("\n") {
+                out.push_byte('\n')
+            }
+        }
+        if data[i] == '\'' || (data[i] == '"') {
+            if !out.is_empty() && !out.ends_with("\n") {
+                out.push_byte('\n')
+            }
+        }
+        i += 1
+    }
+    out.trim()
+}
+
+priv fn append_shown(mut out: str, shown: str) {
+    if shown.trim().is_empty() {
+        return
+    }
+    if !out.is_empty() && !out.ends_with("\n") && !out.ends_with(" ") {
+        out.push(" ")
+    }
+    out.push(shown)
+}
+
+priv fn extract_tj_array(data: [u8], start: u64, end: u64, fonts: Map<str, PdfCMap>, font: str) -> (str, u64) {
+    let text = ""
+    let i = start
+    while i < end && data[i] != ']' {
+        if data[i] == '(' {
+            let parsed = parse_literal_raw(data, i + 1, end)
+            text.push(decode_shown(parsed.0.view_of(), fonts, font))
+            i = parsed.1
+            continue
+        }
+        if data[i] == '<' && i + 1 < end && data[i + 1] != '<' {
+            let parsed = parse_hex_raw(data, i + 1, end)
+            text.push(decode_shown(parsed.0.view_of(), fonts, font))
+            i = parsed.1
+            continue
+        }
+        i += 1
+    }
+    if i < end && data[i] == ']' {
+        i += 1
+    }
+    (text, i)
+}
+
+priv fn parse_pdf_name(data: [u8], start: u64, end: u64) -> (str, u64) {
+    let buf = std.bytes.Bytes.new()
+    let i = start
+    while i < end && !is_pdf_delim(data[i]) {
+        buf.push_byte(data[i])
+        i += 1
+    }
+    (buf.to_str() ?? lossy(buf.view_of()), i)
+}
+
+priv fn is_pdf_delim(b: u8) -> bool {
+    b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == '/' || b == '[' || b == ']' || b == '(' || b == ')' || b == '<' || b == '>' || b == '{' || b == '}' || b == '%'
+}
+
+priv fn skip_pdf_number(data: [u8], start: u64) -> u64 {
+    let i = start
+    if i < data.len() && (data[i] == '+' || data[i] == '-') {
+        i += 1
+    }
+    let digits = i
+    while i < data.len() && data[i] >= '0' && data[i] <= '9' {
+        i += 1
+    }
+    if i < data.len() && data[i] == '.' {
+        i += 1
+        while i < data.len() && data[i] >= '0' && data[i] <= '9' {
+            i += 1
+        }
+    }
+    if i == digits {
+        return start
+    }
+    i
+}
+
+priv fn is_tj(data: [u8], at: u64) -> bool {
+    if at + 1 < data.len() && data[at] == 'T' && (data[at + 1] == 'j' || data[at + 1] == 'J') {
+        return true
+    }
+    if at < data.len() && (data[at] == '\'' || data[at] == '"') {
+        return true
+    }
+    false
+}
+
+priv fn skip_ws_bytes(data: [u8], start: u64) -> u64 {
+    let i = start
+    while i < data.len() && (data[i] == ' ' || data[i] == '\n' || data[i] == '\r' || data[i] == '\t') {
+        i += 1
+    }
+    i
+}
+
+priv fn parse_literal(data: [u8], start: u64, end: u64) -> (str, u64) {
+    let parsed = parse_literal_raw(data, start, end)
+    (decode_pdf_bytes(parsed.0.view_of()), parsed.1)
+}
+
+priv fn parse_literal_raw(data: [u8], start: u64, end: u64) -> (std.bytes.Bytes, u64) {
+    let raw = std.bytes.Bytes.new()
+    let i = start
+    let depth: u64 = 1
+    while i < end && depth > 0 {
+        let b = data[i]
+        if b == '\\' && i + 1 < end {
+            let n = data[i + 1]
+            if n == 'n' {
+                raw.push_byte('\n')
+                i += 2
+                continue
+            }
+            if n == 'r' {
+                raw.push_byte('\r')
+                i += 2
+                continue
+            }
+            if n == 't' {
+                raw.push_byte('\t')
+                i += 2
+                continue
+            }
+            if n == 'b' {
+                raw.push_byte(8)
+                i += 2
+                continue
+            }
+            if n == 'f' {
+                raw.push_byte(12)
+                i += 2
+                continue
+            }
+            if n == '(' || n == ')' || n == '\\' {
+                raw.push_byte(n)
+                i += 2
+                continue
+            }
+            if n >= '0' && n <= '7' {
+                let val = (n - '0').to_u64()
+                i += 2
+                let k: u64 = 1
+                while k < 3 && i < end && data[i] >= '0' && data[i] <= '7' {
+                    val = val * 8 + (data[i] - '0').to_u64()
+                    i += 1
+                    k += 1
+                }
+                raw.push_byte(val.to_u8())
+                continue
+            }
+            if n == '\n' || n == '\r' {
+                i += 2
+                continue
+            }
+            raw.push_byte(n)
+            i += 2
+            continue
+        }
+        if b == '(' {
+            depth += 1
+            raw.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == ')' {
+            depth -= 1
+            if depth == 0 {
+                i += 1
+                break
+            }
+            raw.push_byte(b)
+            i += 1
+            continue
+        }
+        raw.push_byte(b)
+        i += 1
+    }
+    (raw, i)
+}
+
+priv fn parse_hex(data: [u8], start: u64, end: u64) -> (str, u64) {
+    let parsed = parse_hex_raw(data, start, end)
+    (decode_pdf_bytes(parsed.0.view_of()), parsed.1)
+}
+
+priv fn parse_hex_raw(data: [u8], start: u64, end: u64) -> (std.bytes.Bytes, u64) {
+    let raw = std.bytes.Bytes.new()
+    let i = start
+    let hi: Option<u8> = .None
+    while i < end && data[i] != '>' {
+        let b = data[i]
+        i += 1
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' {
+            continue
+        }
+        let v = hex_val(b)
+        if hi is .None {
+            hi = .Some(v)
+        } else {
+            let top = if hi is .Some(h) { h } else { 0 }
+            raw.push_byte(((top.to_u64() * 16) + v.to_u64()).to_u8())
+            hi = .None
+        }
+    }
+    if hi is .Some(h) {
+        raw.push_byte((h.to_u64() * 16).to_u8())
+    }
+    if i < end && data[i] == '>' {
+        i += 1
+    }
+    (raw, i)
+}
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        return b - '0'
+    }
+    if b >= 'a' && b <= 'f' {
+        return b - 'a' + 10
+    }
+    if b >= 'A' && b <= 'F' {
+        return b - 'A' + 10
+    }
+    0
+}
+
+priv fn decode_pdf_bytes(data: [u8]) -> str {
+    if data.len() >= 2 && data[0] == 254 && data[1] == 255 {
+        let s = ""
+        let i: u64 = 2
+        while i + 1 < data.len() {
+            let cp = data[i].to_u64() * 256 + data[i + 1].to_u64()
+            if cp < 128 {
+                s.push_byte(cp.to_u8())
+            } else {
+                s.push("?")
+            }
+            i += 2
+        }
+        return s
+    }
+    lossy(data)
+}
+
+priv fn push_unique(mut notes: Vec<str>, msg: str) {
+    for n in notes {
+        if n == msg {
+            return
+        }
+    }
+    notes.push(msg.clone())
+}
+
+priv fn decode_shown(raw: [u8], fonts: Map<str, PdfCMap>, font: str) -> str {
+    let cmap = fonts.lookup(font)
+    if cmap is .Some(c) {
+        return apply_cmap(raw, c)
+    }
+    decode_pdf_bytes(raw)
+}
+
+priv fn apply_cmap(raw: [u8], cmap: PdfCMap) -> str {
+    let out = ""
+    let i: u64 = 0
+    let width = if cmap.width == 0 { 1 } else { cmap.width }
+    while i < raw.len() {
+        let code: u64 = 0
+        if width == 1 {
+            code = raw[i].to_u64()
+            i += 1
+        } else {
+            if i + 1 >= raw.len() {
+                break
+            }
+            code = raw[i].to_u64() * 256 + raw[i + 1].to_u64()
+            i += 2
+        }
+        let mapped = cmap.map.lookup(code)
+        if mapped is .Some(s) {
+            out.push(s)
+        } else {
+            if code >= 32 && code < 127 {
+                out.push_byte(code.to_u8())
+            }
+        }
+    }
+    out
+}
+
+priv fn load_page_fonts(data: [u8], objs: Map<u64, PdfObj>, page_id: u64, mut notes: Vec<str>) -> Map<str, PdfCMap> {
+    let fonts = Map.new()
+    let resources = page_resources_range(data, objs, page_id, 0)
+    if resources.0 >= resources.1 {
+        return fonts
+    }
+    let font_range = named_dict_range(data, objs, resources.0, resources.1, "/Font")
+    if font_range.0 >= font_range.1 {
+        return fonts
+    }
+    let i = font_range.0
+    while i < font_range.1 {
+        if data[i] == '/' {
+            let named = parse_pdf_name(data, i + 1, font_range.1)
+            let font_id = parse_ref_after(data, named.1)
+            if font_id > 0 {
+                let cmap = load_font_cmap(data, objs, font_id, mut notes)
+                if cmap.map.len() > 0 {
+                    fonts.insert(named.0, cmap)
+                }
+            }
+            i = named.1
+            continue
+        }
+        i += 1
+    }
+    fonts
+}
+
+priv fn page_resources_range(data: [u8], objs: Map<u64, PdfObj>, id: u64, depth: u64) -> (u64, u64) {
+    if depth > 16 {
+        return (0, 0)
+    }
+    let obj = objs.get_cloned(id)
+    if obj is .None {
+        return (0, 0)
+    }
+    let o = if obj is .Some(v) { v } else { PdfObj { start: 0, end: 0 } }
+    let found = named_dict_range(data, objs, o.start, o.end, "/Resources")
+    if found.0 < found.1 {
+        return found
+    }
+    let parent = dict_ref_in(data, o.start, o.end, "/Parent")
+    if parent > 0 {
+        return page_resources_range(data, objs, parent, depth + 1)
+    }
+    (0, 0)
+}
+
+priv fn named_dict_range(data: [u8], objs: Map<u64, PdfObj>, start: u64, end: u64, key: str) -> (u64, u64) {
+    let needle = std.bytes.of_str(key)
+    let hit = std.bytes.find(data, start, end, needle)
+    if hit >= end {
+        return (0, 0)
+    }
+    let i = skip_ws_bytes(data, hit + needle.len())
+    if i < end && data[i] == '<' && i + 1 < end && data[i + 1] == '<' {
+        let close = dict_close(data, i, end)
+        return (i, close)
+    }
+    let id = parse_ref_after(data, i)
+    if id == 0 {
+        return (0, 0)
+    }
+    let obj = objs.get_cloned(id)
+    if obj is .None {
+        return (0, 0)
+    }
+    let o = if obj is .Some(v) { v } else { PdfObj { start: 0, end: 0 } }
+    (o.start, o.end)
+}
+
+priv fn dict_close(data: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    let depth: u64 = 0
+    while i + 1 < end {
+        if data[i] == '<' && data[i + 1] == '<' {
+            depth += 1
+            i += 2
+            continue
+        }
+        if data[i] == '>' && data[i + 1] == '>' {
+            if depth > 0 {
+                depth -= 1
+            }
+            i += 2
+            if depth == 0 {
+                return i
+            }
+            continue
+        }
+        i += 1
+    }
+    end
+}
+
+priv fn load_font_cmap(data: [u8], objs: Map<u64, PdfObj>, font_id: u64, mut notes: Vec<str>) -> PdfCMap {
+    let empty = PdfCMap { width: 1, map: Map.new() }
+    let to_unicode = dict_ref(data, objs, font_id, "/ToUnicode")
+    if to_unicode == 0 {
+        return empty
+    }
+    let stream = decode_stream_object(data, objs, to_unicode, mut notes)
+    if stream.is_empty() {
+        return empty
+    }
+    parse_tounicode(stream.view_of())
+}
+
+priv fn decode_stream_object(data: [u8], objs: Map<u64, PdfObj>, id: u64, mut notes: Vec<str>) -> Vec<u8> {
+    let obj = objs.get_cloned(id)
+    if obj is .None {
+        return []
+    }
+    let o = if obj is .Some(v) { v } else { PdfObj { start: 0, end: 0 } }
+    let stream = stream_bytes(data, o)
+    if stream.0 >= stream.1 {
+        return []
+    }
+    let raw = data[stream.0..stream.1]
+    let filter = stream_filter(data, o)
+    if filter.is_empty() {
+        return raw_to_vec(raw)
+    }
+    if filter == "FlateDecode" {
+        return inflate_pdf(raw, mut notes)
+    }
+    let msg = "unsupported PDF filter /"
+    msg.push(filter)
+    msg.push(" on object ")
+    msg.push_u64(id)
+    push_unique(mut notes, msg)
+    []
+}
+
+priv fn parse_tounicode(data: [u8]) -> PdfCMap {
+    let cmap = PdfCMap { width: 1, map: Map.new() }
+    let space = std.bytes.of_str("begincodespacerange")
+    let space_at = std.bytes.find(data, 0, data.len(), space)
+    if space_at < data.len() {
+        let first = next_hex_bytes(data, space_at + space.len(), data.len())
+        if !first.0.is_empty() {
+            cmap.width = first.0.len()
+        }
+    }
+    parse_bfchar(data, mut cmap)
+    parse_bfrange(data, mut cmap)
+    cmap
+}
+
+priv fn parse_bfchar(data: [u8], mut cmap: PdfCMap) {
+    let begin = std.bytes.of_str("beginbfchar")
+    let end_mark = std.bytes.of_str("endbfchar")
+    let at: u64 = 0
+    loop {
+        let hit = std.bytes.find(data, at, data.len(), begin)
+        if hit >= data.len() {
+            break
+        }
+        let stop = std.bytes.find(data, hit + begin.len(), data.len(), end_mark)
+        let limit = if stop < data.len() { stop } else { data.len() }
+        let i = hit + begin.len()
+        while i < limit {
+            let src = next_hex_bytes(data, i, limit)
+            if src.0.is_empty() {
+                break
+            }
+            let dst = next_hex_bytes(data, src.1, limit)
+            if dst.0.is_empty() {
+                break
+            }
+            cmap.map.insert(hex_bytes_to_code(src.0.view_of()), cmap_dst_text(dst.0.view_of()))
+            i = dst.1
+        }
+        at = if stop < data.len() { stop + end_mark.len() } else { data.len() }
+    }
+}
+
+priv fn parse_bfrange(data: [u8], mut cmap: PdfCMap) {
+    let begin = std.bytes.of_str("beginbfrange")
+    let end_mark = std.bytes.of_str("endbfrange")
+    let at: u64 = 0
+    loop {
+        let hit = std.bytes.find(data, at, data.len(), begin)
+        if hit >= data.len() {
+            break
+        }
+        let stop = std.bytes.find(data, hit + begin.len(), data.len(), end_mark)
+        let limit = if stop < data.len() { stop } else { data.len() }
+        let i = hit + begin.len()
+        while i < limit {
+            let lo = next_hex_bytes(data, i, limit)
+            if lo.0.is_empty() {
+                break
+            }
+            let hi = next_hex_bytes(data, lo.1, limit)
+            if hi.0.is_empty() {
+                break
+            }
+            let after = skip_ws_bytes(data, hi.1)
+            let start_code = hex_bytes_to_code(lo.0.view_of())
+            let end_code = hex_bytes_to_code(hi.0.view_of())
+            if after < limit && data[after] == '[' {
+                let cursor = after + 1
+                let code = start_code
+                while code <= end_code && cursor < limit && data[cursor] != ']' {
+                    let dst = next_hex_bytes(data, cursor, limit)
+                    if dst.0.is_empty() {
+                        break
+                    }
+                    cmap.map.insert(code, cmap_dst_text(dst.0.view_of()))
+                    cursor = dst.1
+                    code += 1
+                }
+                while cursor < limit && data[cursor] != ']' {
+                    cursor += 1
+                }
+                if cursor < limit && data[cursor] == ']' {
+                    cursor += 1
+                }
+                i = cursor
+                continue
+            }
+            let dst = next_hex_bytes(data, hi.1, limit)
+            if dst.0.is_empty() {
+                break
+            }
+            let text = cmap_dst_text(dst.0.view_of())
+            let code = start_code
+            while code <= end_code {
+                cmap.map.insert(code, text.clone())
+                text = bump_cmap_dst(text)
+                code += 1
+            }
+            i = dst.1
+        }
+        at = if stop < data.len() { stop + end_mark.len() } else { data.len() }
+    }
+}
+
+priv fn next_hex_bytes(data: [u8], start: u64, end: u64) -> (std.bytes.Bytes, u64) {
+    let i = start
+    while i < end && data[i] != '<' {
+        if data[i] == '[' || data[i] == ']' {
+            return (std.bytes.Bytes.new(), i)
+        }
+        i += 1
+    }
+    if i >= end || data[i] != '<' {
+        return (std.bytes.Bytes.new(), end)
+    }
+    parse_hex_raw(data, i + 1, end)
+}
+
+priv fn hex_bytes_to_code(data: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in data {
+        n = n * 256 + b.to_u64()
+    }
+    n
+}
+
+priv fn cmap_dst_text(data: [u8]) -> str {
+    if data.len() >= 2 && data.len() % 2 == 0 {
+        return utf16be_to_str(data)
+    }
+    decode_pdf_bytes(data)
+}
+
+priv fn utf16be_to_str(data: [u8]) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i + 1 < data.len() {
+        let cp = data[i].to_u64() * 256 + data[i + 1].to_u64()
+        push_codepoint(mut buf, cp)
+        i += 2
+    }
+    buf.to_str() ?? lossy(buf.view_of())
+}
+
+priv fn push_codepoint(mut buf: std.bytes.Bytes, cp: u64) {
+    if cp < 128 {
+        buf.push_byte(cp.to_u8())
+        return
+    }
+    if cp < 2048 {
+        buf.push_byte((192 + cp / 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+        return
+    }
+    buf.push_byte((224 + cp / 4096).to_u8())
+    buf.push_byte((128 + (cp / 64) % 64).to_u8())
+    buf.push_byte((128 + cp % 64).to_u8())
+}
+
+priv fn bump_cmap_dst(text: str) -> str {
+    if text.is_empty() {
+        return text.clone()
+    }
+    let last = text.byte(text.len() - 1)
+    if last < 127 {
+        let out = ""
+        if text.len() > 1 {
+            out.push(text[0..text.len() - 1])
+        }
+        out.push_byte(last + 1)
+        return out
+    }
+    text.clone()
+}

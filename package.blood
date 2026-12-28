@@ -1,0 +1,39 @@
+Package {
+    name: "drishti"
+    version: "0.1.0"
+    entry: "drishti.main"
+    toolchain: "0.0.25"
+    ffi: Ffi {
+        symbols: ["drishti_gui_*"]
+        linux: Link {
+            c_sources: ["native/gui_x11.c"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c11", "-I/usr/include/freetype2"]
+            libs: ["X11", "Xft", "Xrender", "fontconfig", "freetype"]
+        }
+        macos: Link {
+            c_sources: ["native/gui_macos.m"]
+            include_dirs: ["native"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit", "CoreText", "CoreGraphics", "Foundation"]
+        }
+        windows: Link {
+            c_sources: ["native/gui_win32.c"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c11"]
+            libs: ["gdi32", "user32", "psapi"]
+        }
+    }
+    deps: [
+        Dep { name: "csv", source: .Blood }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+    grants: [
+        Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }
+    ]
+}

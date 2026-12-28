@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Drishti
+GenericName=File Viewer
+Comment=Fast read-only viewer for documents, spreadsheets, images, and archives
+Exec=drishti --gui %f
+Icon=text-x-generic
+Terminal=false
+Categories=Utility;Viewer;Office;
+MimeType=text/plain;text/markdown;text/csv;text/tab-separated-values;application/json;application/yaml;application/toml;application/xml;text/xml;application/pdf;application/rtf;application/zip;application/epub+zip;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/vnd.openxmlformats-officedocument.presentationml.presentation;application/vnd.oasis.opendocument.text;application/vnd.oasis.opendocument.spreadsheet;application/vnd.oasis.opendocument.presentation;image/png;image/jpeg;image/gif;image/webp;
+StartupNotify=true
+NoDisplay=false

@@ -1,0 +1,6 @@
+{
+  "name": "Drishti",
+  "readonly": true,
+  "formats": ["text", "md", "csv", "json", "xlsx", "png"],
+  "limits": { "ram": "low", "startup": "fast" }
+}

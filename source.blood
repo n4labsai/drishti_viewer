@@ -1,0 +1,60 @@
+namespace drishti
+
+pub const PREFIX_BYTES: u64 = 512
+pub const CHUNK_BYTES: u64 = 65536
+pub const MAX_LOAD_BYTES: u64 = 67_108_864
+
+pub fn stat_path(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => {
+            if kind is .NotFound {
+                fail .Missing { path: p }
+            }
+            fail .Io { path: p, detail: "stat failed" }
+        }
+    }
+}
+
+pub fn read_all(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let st = stat_path(path)?
+    if st.len > MAX_LOAD_BYTES {
+        fail .Limit { path: path.clone(), detail: "file exceeds 64 MiB load cap" }
+    }
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail .Io { path: p, detail: "read failed" }
+    }
+}
+
+pub fn read_prefix(path: str, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        std.sys.IoError { kind, path: p } => {
+            if kind is .NotFound {
+                fail .Missing { path: p }
+            }
+            fail .Io { path: p, detail: "open failed" }
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    try {
+        let _ = std.sys.Fs.read_at(fd, 0, n, mut buf)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail .Io { path: p, detail: "read failed" }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn detect_path(path: str) -> Kind needs { std.sys.Fs } fails { Error } {
+    let st = stat_path(path)?
+    if st.kind is .Dir {
+        return .Directory
+    }
+    let prefix = read_prefix(path, PREFIX_BYTES)?
+    detect(path, prefix, false)
+}

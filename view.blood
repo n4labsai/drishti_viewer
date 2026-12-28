@@ -1,0 +1,62 @@
+namespace drishti
+
+/// Render any supported path into `out`. Audio and video are detected and reported.
+pub fn render_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let kind = detect_path(path)?
+    if kind is .Directory {
+        render_dir(path, opts, mut out)?
+        return
+    }
+    if kind is .Text {
+        render_text_path(path, opts, mut out)?
+        return
+    }
+    let data = read_all(path)?
+    render_bytes(path, data, kind, opts, mut out)?
+}
+
+/// Adapter entry for in-memory payloads (zip entries, tests).
+pub fn render_bytes(path: str, data: [u8], kind: Kind, opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    match kind {
+        .Text => render_text_bytes(path, data, opts, mut out),
+        .Markdown => render_markdown_bytes(path, data, opts, mut out)?,
+        .Csv | .Tsv => render_csv_bytes(path, data, kind, opts, mut out)?,
+        .Json => render_json_bytes(path, data, opts, mut out)?,
+        .Yaml => render_yaml_bytes(path, data, opts, mut out)?,
+        .Toml => render_toml_bytes(path, data, opts, mut out)?,
+        .Xml => render_xml_bytes(path, data, opts, mut out)?,
+        .Xlsx => render_xlsx_bytes(path, data, opts, mut out)?,
+        .Docx => render_docx_bytes(path, data, opts, mut out)?,
+        .Pdf => render_pdf_bytes(path, data, opts, mut out)?,
+        .Pptx => render_pptx_bytes(path, data, opts, mut out)?,
+        .Rtf => render_rtf_bytes(path, data, opts, mut out)?,
+        .Odt => render_odt_bytes(path, data, opts, mut out)?,
+        .Ods => render_ods_bytes(path, data, opts, mut out)?,
+        .Odp => render_odp_bytes(path, data, opts, mut out)?,
+        .Epub => render_epub_bytes(path, data, opts, mut out)?,
+        .Png | .Jpeg | .Gif | .Webp => render_image_bytes(path, data, kind, opts, mut out)?,
+        .Zip => render_zip_bytes(path, data, opts, mut out)?,
+        .Directory => fail .Malformed { path: path.clone(), detail: "directory payload" },
+        .Binary => render_binary(path, data, opts, mut out),
+        .Audio | .Video => render_planned(path, data, kind, opts, mut out),
+    }
+}
+
+priv fn render_binary(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) {
+    if !opts.plain {
+        header_line(mut out, path, .Binary, human_size(data.len()), opts.color)
+    }
+    out.push_str("binary file, ")
+    let s = ""
+    s.push_u64(data.len())
+    out.push_str(s)
+    out.push_str(" bytes; no dedicated viewer\n")
+}
+
+priv fn render_planned(path: str, data: [u8], kind: Kind, opts: Options, mut out: std.bytes.Bytes) {
+    if !opts.plain {
+        header_line(mut out, path, kind, human_size(data.len()), opts.color)
+    }
+    out.push_str(kind.label())
+    out.push_str(" is detected; a dedicated viewer is planned\n")
+}

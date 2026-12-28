@@ -1,0 +1,162 @@
+# Drishti v1 benchmarks
+
+Verified on this Linux x86-64 VM after the v1 viewer was already working. Wave 2 fixture timings are included at the end for the new office formats.
+
+## Method
+
+- Host: Linux x86-64, kernel `6.12.120+`
+- Toolchain: Blood `0.0.25`, release `blood build -o ./drishti`
+- Binary: `3,385,760` bytes
+- Isolation: cgroup v2 at `/sys/fs/cgroup/drishti-bench`
+- Memory: peak of sampled `memory.current` while the process ran. This VM accepts writes to `memory.peak` but does not reset that file, so the peak was sampled instead.
+- Cache: page cache dropped (`drop_caches`) before every measured run
+- Output: stdout and stderr discarded
+- Statistic: median wall time and median cgroup peak
+- Runs: 7 for small fixtures, 5 for large files, 3 for LibreOffice
+
+LibreOffice Calc GUI timings run until a LibreOffice window appears, then 3 seconds of settle. Headless LibreOffice is `soffice --headless --convert-to csv`.
+
+Comparison tools on this VM: LibreOffice Calc 24.2.7.2 (GUI and headless), openpyxl 3.1.2, pandas 2.1.4, `jq`, `bat` (`batcat`), `pandoc`, Pillow, ImageMagick (`identify` / `convert`), `less`, `cat`, `unzip`.
+
+Large inputs were generated for the comparison and are not checked into `fixtures/`:
+
+| File | Size |
+| --- | --- |
+| `large.txt` | 13,400,000 bytes, 200,000 lines |
+| `large.csv` | 1,397,800 bytes, 50,000 rows |
+| `large.json` | 1,007,780 bytes, 20,000 objects |
+| `large.md` | 573,799 bytes |
+| `large.xlsx` | 173,651 bytes, 8,000 rows |
+| `large.png` | 168,451 bytes, 1600x1000 |
+| `large.jpg` | 262,840 bytes, 1600x1000 |
+| `large.zip` | 876,821 bytes |
+
+## Small fixtures
+
+| Command | Median time | Median cgroup peak |
+| --- | --- | --- |
+| `drishti --detect fixtures/hello.txt` | 10.93 ms | 2.56 MiB |
+| `drishti fixtures/hello.txt` | 13.11 ms | 2.56 MiB |
+| `cat fixtures/hello.txt` | 8.02 ms | 0.68 MiB |
+| `less -E fixtures/hello.txt` | 10.85 ms | 1.19 MiB |
+| `batcat --paging=never fixtures/hello.txt` | 42.08 ms | 7.62 MiB |
+| `drishti fixtures/readme.md` | 9.65 ms | 3.06 MiB |
+| `pandoc -t plain fixtures/readme.md` | 158.17 ms | 32.96 MiB |
+| `drishti fixtures/people.csv` | 10.54 ms | 2.58 MiB |
+| pandas `read_csv(people.csv)` | 1018.13 ms | 77.99 MiB |
+| `drishti fixtures/sample.json` | 6.68 ms | 2.81 MiB |
+| `jq . fixtures/sample.json` | 11.24 ms | 2.18 MiB |
+| `drishti fixtures/sample.xlsx` | 12.45 ms | 2.81 MiB |
+| openpyxl `load_workbook(sample.xlsx)` | 731.80 ms | 48.90 MiB |
+| pandas `read_excel(sample.xlsx)` | 1503.46 ms | 98.56 MiB |
+| LibreOffice headless convert `sample.xlsx` | 1663.35 ms | 228.96 MiB |
+| `drishti fixtures/sample.png` | 16.91 ms | 2.81 MiB |
+| `identify fixtures/sample.png` | 45.74 ms | 8.20 MiB |
+| `convert fixtures/sample.png txt:-` | 88.85 ms | 8.54 MiB |
+| Pillow open/load `sample.png` | 239.18 ms | 18.49 MiB |
+| `drishti fixtures/sample.zip` | 10.48 ms | 2.81 MiB |
+| `unzip -l fixtures/sample.zip` | 7.19 ms | 1.55 MiB |
+| `drishti fixtures` | 8.92 ms | 2.31 MiB |
+
+## Large files
+
+| Command | Median time | Median cgroup peak |
+| --- | --- | --- |
+| `drishti large.txt` (default 200-line cap) | 11.19 ms | 2.74 MiB |
+| `drishti --all large.txt` | 58.41 ms | 30.07 MiB |
+| `cat large.txt` | 31.12 ms | 13.62 MiB |
+| `less -E large.txt` | 238.76 ms | 14.18 MiB |
+| `batcat --paging=never large.txt` | 157.93 ms | 20.88 MiB |
+| `drishti large.csv` (default cap) | 43.68 ms | 12.05 MiB |
+| `drishti --all large.csv` | 58.51 ms | 13.76 MiB |
+| pandas `read_csv(large.csv)` | 1108.92 ms | 89.11 MiB |
+| `drishti large.json` | 47.51 ms | 7.30 MiB |
+| `jq . large.json` | 121.45 ms | 15.02 MiB |
+| `drishti large.md` | 39.93 ms | 6.05 MiB |
+| `pandoc -t plain large.md` | 5618.05 ms | 294.23 MiB |
+| `drishti large.xlsx` | 85.81 ms | 10.55 MiB |
+| openpyxl read-only scan of `large.xlsx` | 1129.80 ms | 50.25 MiB |
+| pandas `read_excel(large.xlsx)` | 2120.81 ms | 102.72 MiB |
+| LibreOffice headless convert `large.xlsx` | 2381.76 ms | 229.05 MiB |
+| LibreOffice Calc GUI open `large.xlsx` | 5118.18 ms | 201.34 MiB |
+| `drishti large.png` | 29.44 ms | 9.55 MiB |
+| `drishti large.jpg` | 23.70 ms | 10.05 MiB |
+| `identify large.png` | 38.34 ms | 8.30 MiB |
+| `convert large.png txt:-` | 30435.19 ms | 20.00 MiB |
+| Pillow open/load `large.png` | 197.48 ms | 24.50 MiB |
+| `drishti large.zip` | 19.06 ms | 5.32 MiB |
+| `unzip -l large.zip` | 9.01 ms | 1.55 MiB |
+
+Default text viewing stays near 3 MiB on a 13.4 MB / 200,000-line file because Drishti reads 64 KiB chunks and stops at the line cap. `--all` streams the file and peaks at 30.07 MiB.
+
+On the 8,000-row workbook, Drishti used 10.55 MiB and 85.81 ms. LibreOffice Calc GUI used 201.34 MiB; headless conversion used 229.05 MiB.
+
+## Wave 2 office and PDF
+
+Linux cgroup medians from Wave 2 local testing, plus a follow-up `large.pdf` run on this VM after `/ToUnicode` decoding landed.
+
+### DOCX
+
+| File | Tool | Median time | Median cgroup peak |
+| --- | --- | --- | --- |
+| `sample.docx` | Drishti | 1.6 ms | 4.0 MiB |
+| `sample.docx` | pandoc | 13.0 ms | 30.7 MiB |
+| `sample.docx` | LibreOffice Writer GUI | 547.3 ms | 319.6 MiB |
+| `large.docx` (20 pages) | Drishti `--all` | 2.0 ms | 4.4 MiB |
+| `large.docx` (20 pages) | pandoc | 187.4 ms | 128.2 MiB |
+| `large.docx` (20 pages) | LibreOffice Writer GUI | 537.3 ms | 323.9 MiB |
+
+### PPTX
+
+| File | Tool | Median time | Median cgroup peak |
+| --- | --- | --- | --- |
+| `sample.pptx` (2 slides) | Drishti `--all --notes` | 1.3 ms | 4.0 MiB |
+| `sample.pptx` (2 slides) | LibreOffice Impress GUI | 445.5 ms | 215.3 MiB |
+| `large.pptx` (30 slides) | Drishti `--all --notes` | 2.8 ms | 4.2 MiB |
+| `large.pptx` (30 slides) | LibreOffice Impress GUI | 824.1 ms | 285.6 MiB |
+
+### PDF
+
+`large.pdf` is a 50-page LibreOffice export (143,743 bytes) with embedded Carlito/Caladea subset fonts and `/ToUnicode` CMaps. After CMap decoding, `drishti --all` extracts the same 9,150 words as `pdftotext`.
+
+Measured on this VM with the same cgroup method as the v1 tables: page cache dropped before each sample, stdout discarded, median of 7 runs. Release binary for this run: `3,410,336` bytes.
+
+| Command | Median time | Median cgroup peak |
+| --- | --- | --- |
+| `drishti --page 1 large.pdf` | 6.52 ms | 3.33 MiB |
+| `drishti --all large.pdf` | 53.71 ms | 3.36 MiB |
+| `pdftotext large.pdf` (this VM) | 179.19 ms | 15.38 MiB |
+
+Wave 2 local comparison figures for the same file:
+
+| Tool | Median time | Median RAM |
+| --- | --- | --- |
+| `pdftotext` | 51.7 ms | 17.8 MiB |
+| LibreOffice Draw GUI | 987.9 ms | 265.6 MiB |
+
+## Wave 4 YAML, TOML, and XML
+
+Linux wall-clock medians from `bench/compare_viewers.py` on this VM after Wave 4 landed. Large inputs were generated by that harness and are not checked into `fixtures/`. Stdout was discarded. These figures are process wall times, not the earlier cgroup `memory.peak` method.
+
+| File | Size |
+| --- | --- |
+| `large.yaml` | 373,801 bytes, 8,000 items |
+| `large.toml` | 197,798 bytes, 4,000 `[[item]]` tables |
+| `large.xml` | 397,823 bytes, 8,000 `<item>` elements |
+
+Release binary for this run: `3,709,344` bytes.
+
+| Command | Median time |
+| --- | --- |
+| `drishti large.yaml --all` | 7.17 ms |
+| `yq . large.yaml` | 300.98 ms |
+| `python3 yaml.safe_load large.yaml` | 1094.30 ms |
+| `cat large.yaml` | 0.54 ms |
+| `drishti large.toml --all` | 3.89 ms |
+| `python3 tomllib.load large.toml` | 71.70 ms |
+| `cat large.toml` | 0.50 ms |
+| `drishti large.xml --all` | 8.52 ms |
+| `xmllint --format large.xml` | 10.73 ms |
+| `cat large.xml` | 0.51 ms |
+
+`bat` / `batcat` was not installed on this VM. Cgroup peak RAM for these Wave 4 files is pending a local measurement with the v1 cgroup method.

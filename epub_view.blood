@@ -1,0 +1,630 @@
+namespace drishti
+
+pub struct EpubChapter {
+    pub number: u64
+    pub title: str
+    pub href: str
+}
+
+pub struct EpubBook {
+    pub title: str
+    pub creator: str
+    pub language: str
+    pub publisher: str
+    pub chapters: Vec<EpubChapter>
+    archive: zip.Archive
+}
+
+pub fn open_epub(path: str, data: [u8]) -> EpubBook fails { Error } {
+    let archive = open_ooxml(path, data, "epub")?
+    if zip.Archive.find(archive, "META-INF/container.xml") is .None {
+        fail .Malformed { path: path.clone(), detail: "epub is missing META-INF/container.xml" }
+    }
+    let container = ooxml_text(path, archive, "META-INF/container.xml")?
+    let opf_path = epub_rootfile(path, container)?
+    let opf = ooxml_text(path, archive, opf_path)?
+    let opf_dir = std.path.parent(opf_path) ?? ""
+    let parsed = parse_opf(path, opf, opf_dir)?
+    let titles = load_epub_toc(path, archive, opf_dir, parsed.nav_href, parsed.ncx_href)
+    let chapters = Vec.new()
+    for i in 0..parsed.chapters.len() {
+        let href = parsed.chapters[i].href.clone()
+        let mapped = titles.lookup(href) ?? ""
+        let title = if !mapped.is_empty() && mapped != href {
+            mapped
+        } else {
+            epub_fallback_title(path, archive, href)
+        }
+        chapters.push(EpubChapter { number: i + 1, title, href })
+    }
+    EpubBook {
+        title: parsed.title,
+        creator: parsed.creator,
+        language: parsed.language,
+        publisher: parsed.publisher,
+        chapters,
+        archive,
+    }
+}
+
+pub fn epub_chapter_labels(path: str, data: [u8]) -> Vec<str> fails { Error } {
+    let book = open_epub(path, data)?
+    let labels = Vec.new()
+    for ch in book.chapters {
+        let label = "Chapter "
+        label.push_u64(ch.number)
+        if !ch.title.is_empty() {
+            label.push(": ")
+            label.push(ch.title)
+        }
+        labels.push(label)
+    }
+    labels
+}
+
+pub fn render_epub_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let book = open_epub(path, data)?
+    if !opts.plain {
+        let extra = ""
+        extra.push_u64(book.chapters.len())
+        extra.push(" chapters")
+        header_line(mut out, path, .Epub, extra, opts.color)
+        if !book.title.is_empty() {
+            out.push_str("title: ")
+            out.push_str(book.title)
+            out.push_byte('\n')
+        }
+        if !book.creator.is_empty() {
+            out.push_str("creator: ")
+            out.push_str(book.creator)
+            out.push_byte('\n')
+        }
+        if !book.language.is_empty() {
+            out.push_str("language: ")
+            out.push_str(book.language)
+            out.push_byte('\n')
+        }
+        if !book.publisher.is_empty() {
+            out.push_str("publisher: ")
+            out.push_str(book.publisher)
+            out.push_byte('\n')
+        }
+        out.push_str("chapters:\n")
+        for ch in book.chapters {
+            out.push_str("  ")
+            let n = ""
+            n.push_u64(ch.number)
+            out.push_str(n)
+            out.push_str(". ")
+            if ch.title.is_empty() {
+                out.push_str(ch.href)
+            } else {
+                out.push_str(ch.title)
+            }
+            out.push_byte('\n')
+        }
+    }
+    if book.chapters.is_empty() {
+        out.push_str("no chapters found\n")
+        return
+    }
+    let range = epub_chapter_range(opts, book.chapters.len(), path)?
+    let lines = Vec.new()
+    for ch in book.chapters {
+        if ch.number < range.0 || ch.number > range.1 {
+            continue
+        }
+        lines.push("")
+        let head = "--- chapter "
+        head.push_u64(ch.number)
+        head.push(" ---")
+        lines.push(head)
+        let markup = ooxml_text(path, book.archive, ch.href)?
+        let body = strip_xhtml(path, markup)?
+        for line in body {
+            lines.push(line.clone())
+        }
+    }
+    emit_capped(lines, opts, mut out)
+    if !opts.all && opts.chapter == 0 && range.1 < book.chapters.len() {
+        out.push_str("... more chapters (pass --all or --chapter N)\n")
+    }
+}
+
+priv fn epub_chapter_range(opts: Options, n: u64, path: str) -> (u64, u64) fails { Error } {
+    if opts.chapter > 0 {
+        if opts.chapter > n {
+            fail .Malformed { path: path.clone(), detail: "chapter out of range" }
+        }
+        return (opts.chapter, opts.chapter)
+    }
+    if opts.all {
+        return (1, n)
+    }
+    (1, 1)
+}
+
+struct OpfParse {
+    title: str
+    creator: str
+    language: str
+    publisher: str
+    nav_href: str
+    ncx_href: str
+    chapters: Vec<EpubChapter>
+}
+
+priv fn epub_rootfile(path: str, markup: str) -> str fails { Error } {
+    let found = ""
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(markup))
+    scanner.finish()
+    try {
+        loop {
+            let step = scanner.next()?
+            match step {
+                .Token(tok) => {
+                    let buf = scanner.buffer()
+                    if (tok.kind is .StartTag || tok.kind is .EmptyTag) && ooxml_local_is(tok, buf, "rootfile") {
+                        let full = xml_attr_local(tok, buf, "full-path") ?? ""
+                        if !full.is_empty() && found.is_empty() {
+                            found = full
+                        }
+                    }
+                },
+                .NeedMore => break,
+                .Eof => break,
+            }
+        }
+    } catch {
+        xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => fail .Malformed { path: path.clone(), detail: "epub container xml failed" }
+    }
+    if found.is_empty() {
+        fail .Malformed { path: path.clone(), detail: "epub container has no rootfile" }
+    }
+    found
+}
+
+priv fn parse_opf(path: str, markup: str, opf_dir: str) -> OpfParse fails { Error } {
+    let title = ""
+    let creator = ""
+    let language = ""
+    let publisher = ""
+    let take = ""
+    let manifest = Map.new()
+    let nav_id = ""
+    let ncx_id = ""
+    let spine_ids: Vec<str> = []
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(markup))
+    scanner.finish()
+    try {
+        loop {
+            let step = scanner.next()?
+            match step {
+                .Token(tok) => {
+                    let buf = scanner.buffer()
+                    match tok.kind {
+                        .StartTag | .EmptyTag => {
+                            if ooxml_local_is(tok, buf, "title") || ooxml_local_is(tok, buf, "creator") || ooxml_local_is(tok, buf, "language") || ooxml_local_is(tok, buf, "publisher") {
+                                take = lossy(tok.local(buf))
+                            }
+                            if ooxml_local_is(tok, buf, "item") {
+                                let id = xml_attr_local(tok, buf, "id") ?? ""
+                                let href = xml_attr_local(tok, buf, "href") ?? ""
+                                let media = xml_attr_local(tok, buf, "media-type") ?? ""
+                                let props = xml_attr_local(tok, buf, "properties") ?? ""
+                                if !id.is_empty() && !href.is_empty() {
+                                    manifest.insert(id.clone(), resolve_rel_target(opf_dir, href))
+                                }
+                                if props.contains("nav") {
+                                    nav_id = id.clone()
+                                }
+                                if media == "application/x-dtbncx+xml" {
+                                    ncx_id = id.clone()
+                                }
+                            }
+                            if ooxml_local_is(tok, buf, "itemref") {
+                                let idref = xml_attr_local(tok, buf, "idref") ?? ""
+                                if !idref.is_empty() {
+                                    spine_ids.push(idref)
+                                }
+                            }
+                            if ooxml_local_is(tok, buf, "spine") {
+                                let toc = xml_attr_local(tok, buf, "toc") ?? ""
+                                if ncx_id.is_empty() && !toc.is_empty() {
+                                    ncx_id = toc
+                                }
+                            }
+                        },
+                        .EndTag => {
+                            if ooxml_local_is(tok, buf, "title") || ooxml_local_is(tok, buf, "creator") || ooxml_local_is(tok, buf, "language") || ooxml_local_is(tok, buf, "publisher") {
+                                take = ""
+                            }
+                        },
+                        .Text | .Cdata => {
+                            if take == "title" && title.is_empty() {
+                                title.push(xml.decode(tok.content(buf)))
+                            }
+                            if take == "creator" && creator.is_empty() {
+                                creator.push(xml.decode(tok.content(buf)))
+                            }
+                            if take == "language" && language.is_empty() {
+                                language.push(xml.decode(tok.content(buf)))
+                            }
+                            if take == "publisher" && publisher.is_empty() {
+                                publisher.push(xml.decode(tok.content(buf)))
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                .NeedMore => break,
+                .Eof => break,
+            }
+        }
+    } catch {
+        xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => fail .Malformed { path: path.clone(), detail: "epub opf xml failed" }
+    }
+    let chapters = Vec.new()
+    for id in spine_ids {
+        let href = manifest.lookup(id) ?? ""
+        if href.is_empty() {
+            continue
+        }
+        chapters.push(EpubChapter { number: chapters.len() + 1, title: href.clone(), href })
+    }
+    if chapters.is_empty() {
+        fail .Malformed { path: path.clone(), detail: "epub spine is empty" }
+    }
+    let nav_href = manifest.lookup(nav_id) ?? ""
+    let ncx_href = manifest.lookup(ncx_id) ?? ""
+    OpfParse {
+        title: title.trim(),
+        creator: creator.trim(),
+        language: language.trim(),
+        publisher: publisher.trim(),
+        nav_href,
+        ncx_href,
+        chapters,
+    }
+}
+
+priv fn load_epub_toc(path: str, archive: zip.Archive, opf_dir: str, nav_href: str, ncx_href: str) -> Map<str, str> {
+    let titles = Map.new()
+    if !nav_href.is_empty() {
+        let markup = ooxml_text_opt(path, archive, nav_href)
+        let nav_dir = std.path.parent(nav_href) ?? opf_dir.clone()
+        parse_nav_toc(markup, nav_dir, mut titles)
+    }
+    if titles.len() == 0 && !ncx_href.is_empty() {
+        let markup = ooxml_text_opt(path, archive, ncx_href)
+        let ncx_dir = std.path.parent(ncx_href) ?? opf_dir.clone()
+        parse_ncx_toc(markup, ncx_dir, mut titles)
+    }
+    titles
+}
+
+priv fn parse_nav_toc(markup: str, base_dir: str, mut titles: Map<str, str>) {
+    if markup.is_empty() {
+        return
+    }
+    let in_a = false
+    let href = ""
+    let label = ""
+    try {
+        let scanner = xml.Scanner.new()
+        scanner.push(std.bytes.of_str(markup))
+        scanner.finish()
+        loop {
+            let step = scanner.next()?
+            match step {
+                .Token(tok) => {
+                    let buf = scanner.buffer()
+                    if (tok.kind is .StartTag || tok.kind is .EmptyTag) && ooxml_local_is(tok, buf, "a") {
+                        in_a = true
+                        href = xml_attr_local(tok, buf, "href") ?? ""
+                        label = ""
+                    }
+                    if tok.kind is .Text || tok.kind is .Cdata {
+                        if in_a {
+                            label.push(xml.decode(tok.content(buf)))
+                        }
+                    }
+                    if tok.kind is .EndTag && ooxml_local_is(tok, buf, "a") {
+                        let key = epub_href_key(resolve_rel_target(base_dir, href))
+                        let text = label.trim()
+                        if !key.is_empty() && !text.is_empty() && titles.lookup(key) is .None {
+                            titles.insert(key, text)
+                        }
+                        in_a = false
+                    }
+                },
+                .NeedMore => break,
+                .Eof => break,
+            }
+        }
+    } catch {
+        xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => {
+            return
+        }
+    }
+}
+
+priv fn parse_ncx_toc(markup: str, base_dir: str, mut titles: Map<str, str>) {
+    if markup.is_empty() {
+        return
+    }
+    let in_label = false
+    let label = ""
+    try {
+        let scanner = xml.Scanner.new()
+        scanner.push(std.bytes.of_str(markup))
+        scanner.finish()
+        loop {
+            let step = scanner.next()?
+            match step {
+                .Token(tok) => {
+                    let buf = scanner.buffer()
+                    if tok.kind is .StartTag && ooxml_local_is(tok, buf, "navLabel") {
+                        in_label = true
+                        label = ""
+                    }
+                    if (tok.kind is .Text || tok.kind is .Cdata) && in_label {
+                        label.push(xml.decode(tok.content(buf)))
+                    }
+                    if tok.kind is .EndTag && ooxml_local_is(tok, buf, "navLabel") {
+                        in_label = false
+                    }
+                    if (tok.kind is .StartTag || tok.kind is .EmptyTag) && ooxml_local_is(tok, buf, "content") {
+                        let src = xml_attr_local(tok, buf, "src") ?? ""
+                        let key = epub_href_key(resolve_rel_target(base_dir, src))
+                        let text = label.trim()
+                        if !key.is_empty() && !text.is_empty() && titles.lookup(key) is .None {
+                            titles.insert(key, text)
+                        }
+                    }
+                },
+                .NeedMore => break,
+                .Eof => break,
+            }
+        }
+    } catch {
+        xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => {
+            return
+        }
+    }
+}
+
+priv fn epub_href_key(href: str) -> str {
+    let cut = href.find("#") ?? href.len()
+    let owned = ""
+    owned.push(href[0..cut])
+    owned
+}
+
+priv fn strip_xhtml(path: str, markup: str) -> Vec<str> fails { Error } {
+    let lines = Vec.new()
+    let para = ""
+    let skip: u64 = 0
+    let heading: u64 = 0
+    let li_depth: u64 = 0
+    let row: Vec<str> = []
+    let cell = ""
+    let in_cell = false
+    let in_row = false
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(markup))
+    scanner.finish()
+    try {
+        loop {
+            let step = scanner.next()?
+            match step {
+                .Token(tok) => {
+                    let buf = scanner.buffer()
+                    match tok.kind {
+                        .StartTag | .EmptyTag => {
+                            let name = lossy(tok.local(buf))
+                            if name == "head" || name == "script" || name == "style" {
+                                skip += 1
+                            }
+                            if skip == 0 {
+                                if name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6" {
+                                    heading = xhtml_heading(name)
+                                    para = ""
+                                }
+                                if name == "ul" || name == "ol" {
+                                    if li_depth > 0 {
+                                        xhtml_flush_para(mut lines, para, heading, true)
+                                        para = ""
+                                        heading = 0
+                                    }
+                                }
+                                if name == "p" || name == "div" || name == "li" || name == "blockquote" {
+                                    if name == "li" {
+                                        if li_depth > 0 && !para.trim().is_empty() {
+                                            xhtml_flush_para(mut lines, para, heading, true)
+                                        }
+                                        li_depth += 1
+                                    }
+                                    para = ""
+                                }
+                                if name == "br" {
+                                    para.push(" ")
+                                }
+                                if name == "tr" {
+                                    in_row = true
+                                    row = []
+                                }
+                                if name == "td" || name == "th" {
+                                    in_cell = true
+                                    cell = ""
+                                }
+                            }
+                            if tok.kind is .EmptyTag && (name == "head" || name == "script" || name == "style") && skip > 0 {
+                                skip -= 1
+                            }
+                        },
+                        .EndTag => {
+                            let name = lossy(tok.local(buf))
+                            if name == "head" || name == "script" || name == "style" {
+                                if skip > 0 {
+                                    skip -= 1
+                                }
+                            } else if skip == 0 {
+                                if name == "td" || name == "th" {
+                                    row.push(cell.trim())
+                                    in_cell = false
+                                }
+                                if name == "tr" && in_row {
+                                    if !row.is_empty() {
+                                        lines.push(std.text.join(row, " | "))
+                                    }
+                                    in_row = false
+                                }
+                                if name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6" || name == "p" || name == "li" || name == "blockquote" {
+                                    xhtml_flush_para(mut lines, para, heading, name == "li")
+                                    para = ""
+                                    heading = 0
+                                    if name == "li" && li_depth > 0 {
+                                        li_depth -= 1
+                                    }
+                                }
+                            }
+                        },
+                        .Text | .Cdata => {
+                            if skip == 0 {
+                                let text = xml.decode(tok.content(buf))
+                                if in_cell {
+                                    cell.push(text)
+                                } else {
+                                    para.push(text)
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                .NeedMore => break,
+                .Eof => break,
+            }
+        }
+    } catch {
+        xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => fail .Malformed { path: path.clone(), detail: "epub chapter xhtml failed" }
+    }
+    let tail = para.trim()
+    if !tail.is_empty() {
+        lines.push(tail)
+    }
+    lines
+}
+
+priv fn xhtml_flush_para(mut lines: Vec<str>, para: str, heading: u64, list_item: bool) {
+    let line = format_xhtml_line(para, heading, list_item)
+    if !line.is_empty() {
+        lines.push(line)
+    }
+}
+
+priv fn epub_fallback_title(path: str, archive: zip.Archive, href: str) -> str {
+    let markup = ooxml_text_opt(path, archive, href)
+    let heading = xhtml_first_heading(markup)
+    if !heading.is_empty() {
+        return heading
+    }
+    let title = ooxml_core_prop(markup, "title")
+    if !title.is_empty() && title != "nav.xhtml" && !title.ends_with(".xhtml") {
+        return title
+    }
+    if href.ends_with("nav.xhtml") || href.contains("/nav.") {
+        return "Contents"
+    }
+    if !title.is_empty() {
+        return title
+    }
+    std.path.file_name(href) ?? href.clone()
+}
+
+priv fn xhtml_first_heading(markup: str) -> str {
+    if markup.is_empty() {
+        return ""
+    }
+    let take = false
+    let heading = ""
+    try {
+        let scanner = xml.Scanner.new()
+        scanner.push(std.bytes.of_str(markup))
+        scanner.finish()
+        loop {
+            let step = scanner.next()?
+            match step {
+                .Token(tok) => {
+                    let buf = scanner.buffer()
+                    let name = lossy(tok.local(buf))
+                    if tok.kind is .StartTag && (name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6") {
+                        take = true
+                        heading = ""
+                    }
+                    if (tok.kind is .Text || tok.kind is .Cdata) && take {
+                        heading.push(xml.decode(tok.content(buf)))
+                    }
+                    if tok.kind is .EndTag && take && (name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6") {
+                        let text = heading.trim()
+                        if !text.is_empty() {
+                            return text
+                        }
+                        take = false
+                    }
+                },
+                .NeedMore => break,
+                .Eof => break,
+            }
+        }
+    } catch {
+        xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => {
+            return ""
+        }
+    }
+    heading.trim()
+}
+
+priv fn xhtml_heading(name: str) -> u64 {
+    if name == "h1" {
+        return 1
+    }
+    if name == "h2" {
+        return 2
+    }
+    if name == "h3" {
+        return 3
+    }
+    if name == "h4" {
+        return 4
+    }
+    if name == "h5" {
+        return 5
+    }
+    6
+}
+
+priv fn format_xhtml_line(para: str, heading: u64, list_item: bool) -> str {
+    let text = para.trim()
+    if text.is_empty() {
+        return ""
+    }
+    if heading > 0 {
+        let s = ""
+        for _ in 0..heading {
+            s.push("#")
+        }
+        s.push(" ")
+        s.push(text)
+        return s
+    }
+    if list_item {
+        let s = "- "
+        s.push(text)
+        return s
+    }
+    text.clone()
+}

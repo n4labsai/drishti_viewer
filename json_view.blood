@@ -1,0 +1,85 @@
+namespace drishti
+
+pub fn render_json_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let src = try {
+        std.text.from_utf8_slice(data)?
+    } catch {
+        std.Malformed { .. } => fail .Malformed { path: path.clone(), detail: "json is not valid UTF-8" }
+    }
+    if !opts.plain {
+        header_line(mut out, path, .Json, human_size(data.len()), opts.color)
+    }
+    let pretty = try {
+        std.json.format_pretty(src)?
+    } catch {
+        std.json.Bad { .. } => fail .Malformed { path: path.clone(), detail: "invalid json" }
+    }
+    if opts.plain {
+        out.push_str(pretty)
+        out.push_byte('\n')
+        return
+    }
+    render_json_tree(path, data, mut out)?
+}
+
+pub fn render_json_tree(path: str, data: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    let cur = std.json.Cursor.new(data)
+    try {
+        write_json_value(cur, 0, mut out)?
+    } catch {
+        std.json.Bad { .. } => fail .Malformed { path: path.clone(), detail: "invalid json" }
+    }
+    out.push_byte('\n')
+}
+
+priv fn write_json_value(c: std.json.Cursor, indent: u64, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    let kind = c.kind()?
+    match kind {
+        .Null => out.push_str("null"),
+        .Bool => {
+            if c.as_bool()? {
+                out.push_str("true")
+            } else {
+                out.push_str("false")
+            }
+        },
+        .Number => {
+            out.push_bytes(c.raw()?)
+        },
+        .Str => {
+            out.push_byte('"')
+            out.push_str(c.as_str()?)
+            out.push_byte('"')
+        },
+        .Array => {
+            out.push_str("[\n")
+            let walk = c
+            while walk.next_elem()? is .Some(child) {
+                write_indent(indent + 1, mut out)
+                write_json_value(child, indent + 1, mut out)?
+                out.push_byte('\n')
+            }
+            write_indent(indent, mut out)
+            out.push_byte(']')
+        },
+        .Object => {
+            out.push_str("{\n")
+            let walk = c
+            while walk.next_field()? is .Some(field) {
+                write_indent(indent + 1, mut out)
+                out.push_str(field.key_str()?)
+                out.push_str(": ")
+                write_json_value(field.value, indent + 1, mut out)?
+                out.push_byte('\n')
+            }
+            write_indent(indent, mut out)
+            out.push_byte('}')
+        },
+    }
+}
+
+priv fn write_indent(n: u64, mut out: std.bytes.Bytes) {
+    for _ in 0..n {
+        out.push_str("  ")
+    }
+}

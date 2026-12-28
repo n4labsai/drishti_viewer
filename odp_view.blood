@@ -1,0 +1,220 @@
+namespace drishti
+
+pub struct OdpSlide {
+    pub number: u64
+    pub title: str
+    pub lines: Vec<str>
+    pub notes: Vec<str>
+}
+
+pub fn odp_slides(path: str, data: [u8]) -> Vec<OdpSlide> fails { Error } {
+    let archive = open_ooxml(path, data, "odp")?
+    if zip.Archive.find(archive, "content.xml") is .None {
+        fail .Malformed { path: path.clone(), detail: "odp is missing content.xml" }
+    }
+    parse_odp_xml(path, ooxml_text(path, archive, "content.xml")?)?
+}
+
+pub fn odp_slide_labels(path: str, data: [u8]) -> Vec<str> fails { Error } {
+    let slides = odp_slides(path, data)?
+    let labels = Vec.new()
+    for s in slides {
+        labels.push(pptx_nav_label(s.number, s.title))
+    }
+    labels
+}
+
+pub fn render_odp_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let archive = open_ooxml(path, data, "odp")?
+    let slides = odp_slides(path, data)?
+    let meta = ooxml_text_opt(path, archive, "meta.xml")
+    let title = odf_meta_title(meta)
+    let author = odf_meta_author(meta)
+    if !opts.plain {
+        let extra = ""
+        extra.push_u64(slides.len())
+        extra.push(" slides")
+        header_line(mut out, path, .Odp, extra, opts.color)
+        emit_odf_meta(mut out, title, author)
+        out.push_str("slides:\n")
+        for s in slides {
+            out.push_str("  ")
+            let n = ""
+            n.push_u64(s.number)
+            out.push_str(n)
+            out.push_str(". ")
+            if s.title.is_empty() {
+                out.push_str("(untitled)")
+            } else {
+                out.push_str(s.title)
+            }
+            out.push_byte('\n')
+        }
+    }
+    if slides.is_empty() {
+        out.push_str("no slides found\n")
+        return
+    }
+    let range = odp_slide_range(opts, slides.len(), path)?
+    let lines = Vec.new()
+    for s in slides {
+        if s.number < range.0 || s.number > range.1 {
+            continue
+        }
+        lines.push("")
+        let head = "--- slide "
+        head.push_u64(s.number)
+        head.push(" ---")
+        lines.push(head)
+        for line in s.lines {
+            lines.push(line.clone())
+        }
+        if opts.notes && !s.notes.is_empty() {
+            lines.push("notes:")
+            for line in s.notes {
+                let row = "  "
+                row.push(line)
+                lines.push(row)
+            }
+        }
+    }
+    emit_capped(lines, opts, mut out)
+    if !opts.all && opts.slide == 0 && range.1 < slides.len() {
+        out.push_str("... more slides (pass --all or --slide N)\n")
+    }
+}
+
+priv fn odp_notes_chrome(class_name: str) -> bool {
+    class_name == "page-number" || class_name == "date-time" || class_name == "footer" || class_name == "header"
+}
+
+priv fn odp_slide_range(opts: Options, n: u64, path: str) -> (u64, u64) fails { Error } {
+    if opts.slide > 0 {
+        if opts.slide > n {
+            fail .Malformed { path: path.clone(), detail: "slide out of range" }
+        }
+        return (opts.slide, opts.slide)
+    }
+    if opts.all {
+        return (1, n)
+    }
+    (1, 1)
+}
+
+priv fn parse_odp_xml(path: str, markup: str) -> Vec<OdpSlide> fails { Error } {
+    let slides = Vec.new()
+    let in_page = false
+    let in_notes = false
+    let in_title = false
+    let in_p = false
+    let para = ""
+    let page_name = ""
+    let title = ""
+    let lines: Vec<str> = []
+    let notes: Vec<str> = []
+    let frame_class = ""
+    let notes_chrome: u64 = 0
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(markup))
+    scanner.finish()
+    try {
+        loop {
+            let step = scanner.next()?
+            match step {
+                .Token(tok) => {
+                    let buf = scanner.buffer()
+                    match tok.kind {
+                        .StartTag | .EmptyTag => {
+                            if ooxml_local_is(tok, buf, "page") {
+                                in_page = true
+                                in_notes = false
+                                page_name = xml_attr_local(tok, buf, "name") ?? ""
+                                title = ""
+                                lines = []
+                                notes = []
+                            }
+                            if in_page && ooxml_local_is(tok, buf, "notes") {
+                                in_notes = true
+                            }
+                            if in_page && ooxml_local_is(tok, buf, "frame") {
+                                frame_class = xml_attr_local(tok, buf, "class") ?? ""
+                                in_title = frame_class == "title"
+                                if in_notes && odp_notes_chrome(frame_class) {
+                                    notes_chrome += 1
+                                }
+                            }
+                            if in_page && tok.kind is .StartTag && (ooxml_local_is(tok, buf, "page-number") || ooxml_local_is(tok, buf, "date") || ooxml_local_is(tok, buf, "time")) {
+                                notes_chrome += 1
+                            }
+                            if in_page && (ooxml_local_is(tok, buf, "p") || ooxml_local_is(tok, buf, "h")) {
+                                in_p = true
+                                para = ""
+                            }
+                        },
+                        .EndTag => {
+                            if in_p && (ooxml_local_is(tok, buf, "p") || ooxml_local_is(tok, buf, "h")) {
+                                let text = para.trim()
+                                if !text.is_empty() && notes_chrome == 0 {
+                                    if in_notes {
+                                        notes.push(text.clone())
+                                    } else {
+                                        if in_title && title.is_empty() {
+                                            title = text.clone()
+                                        }
+                                        if lines.is_empty() {
+                                            lines.push(text.clone())
+                                        } else {
+                                            let bullet = "- "
+                                            bullet.push(text)
+                                            lines.push(bullet)
+                                        }
+                                    }
+                                }
+                                in_p = false
+                            }
+                            if ooxml_local_is(tok, buf, "frame") {
+                                if in_notes && odp_notes_chrome(frame_class) && notes_chrome > 0 {
+                                    notes_chrome -= 1
+                                }
+                                in_title = false
+                                frame_class = ""
+                            }
+                            if ooxml_local_is(tok, buf, "page-number") || ooxml_local_is(tok, buf, "date") || ooxml_local_is(tok, buf, "time") {
+                                if notes_chrome > 0 {
+                                    notes_chrome -= 1
+                                }
+                            }
+                            if ooxml_local_is(tok, buf, "notes") {
+                                in_notes = false
+                            }
+                            if in_page && ooxml_local_is(tok, buf, "page") {
+                                if title.is_empty() {
+                                    title = page_name.clone()
+                                }
+                                if title.is_empty() && !lines.is_empty() {
+                                    title = lines[0].clone()
+                                }
+                                slides.push(OdpSlide { number: slides.len() + 1, title: title.clone(), lines: lines.clone(), notes: notes.clone() })
+                                in_page = false
+                            }
+                        },
+                        .Text | .Cdata => {
+                            if in_p && notes_chrome == 0 {
+                                para.push(xml.decode(tok.content(buf)))
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                .NeedMore => break,
+                .Eof => break,
+            }
+        }
+    } catch {
+        xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => fail .Malformed { path: path.clone(), detail: "odp content xml failed" }
+    }
+    if slides.is_empty() {
+        fail .Malformed { path: path.clone(), detail: "odp has no slides" }
+    }
+    slides
+}

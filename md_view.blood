@@ -1,0 +1,25 @@
+namespace drishti
+
+pub fn render_markdown_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let src = try {
+        std.text.from_utf8_slice(data)?
+    } catch {
+        std.Malformed { .. } => fail .Malformed { path: path.clone(), detail: "markdown is not valid UTF-8" }
+    }
+    if !opts.plain {
+        header_line(mut out, path, .Markdown, human_size(data.len()), opts.color)
+    }
+    if opts.plain {
+        out.push_str(src)
+        if !src.ends_with("\n") {
+            out.push_byte('\n')
+        }
+        return
+    }
+    let rendered = md.to_ansi(src, opts.width)
+    let visible = if opts.color { rendered } else { strip_ansi(rendered) }
+    out.push_str(visible)
+    if !visible.ends_with("\n") {
+        out.push_byte('\n')
+    }
+}

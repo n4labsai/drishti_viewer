@@ -1,0 +1,38 @@
+# Blood toolchain cache
+.blood/
+
+# Built viewer binaries
+/drishti
+/drishti.exe
+drishti
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+*.so
+*.dylib
+*.a
+
+# Build output
+build/
+target/
+Drishti.app/
+*.app/
+
+# OS and editor scratch
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/
+
+# Archives and temp files
+*.tar.gz
+*.tmp
+*.log
+scratch/
+tmp/

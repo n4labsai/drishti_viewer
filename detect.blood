@@ -1,0 +1,277 @@
+namespace drishti
+
+/// Classify by magic bytes first, then extension, then a text/binary sniff.
+pub fn detect(path: str, prefix: [u8], is_dir: bool) -> Kind {
+    if is_dir {
+        return .Directory
+    }
+    let magic = magic_kind(prefix)
+    if magic is .Some(k) {
+        return refine_container(path, prefix, k)
+    }
+    let ext = kind_from_ext(extension_lower(path))
+    if ext is .Some(k) {
+        return k
+    }
+    let sniffed = sniff_text_kind(prefix)
+    if sniffed is .Some(k) {
+        return k
+    }
+    if looks_binary(prefix) {
+        .Binary
+    } else {
+        .Text
+    }
+}
+
+priv fn magic_kind(prefix: [u8]) -> Option<Kind> {
+    if starts_with_bytes(prefix, b"\x89PNG\r\n\x1a\n") {
+        return .Some(.Png)
+    }
+    if starts_with_bytes(prefix, b"\xff\xd8\xff") {
+        return .Some(.Jpeg)
+    }
+    if starts_with_bytes(prefix, b"GIF87a") || starts_with_bytes(prefix, b"GIF89a") {
+        return .Some(.Gif)
+    }
+    if starts_with_bytes(prefix, b"RIFF") && bytes_eq_at(prefix, 8, b"WEBP") {
+        return .Some(.Webp)
+    }
+    if starts_with_bytes(prefix, b"%PDF") {
+        return .Some(.Pdf)
+    }
+    if looks_rtf(prefix) {
+        return .Some(.Rtf)
+    }
+    if starts_with_bytes(prefix, b"PK\x03\x04") || starts_with_bytes(prefix, b"PK\x05\x06") || starts_with_bytes(prefix, b"PK\x07\x08") {
+        return .Some(.Zip)
+    }
+    if starts_with_bytes(prefix, b"ID3") || starts_with_bytes(prefix, b"fLaC") || starts_with_bytes(prefix, b"OggS") {
+        return .Some(.Audio)
+    }
+    if starts_with_bytes(prefix, b"RIFF") && bytes_eq_at(prefix, 8, b"WAVE") {
+        return .Some(.Audio)
+    }
+    if bytes_eq_at(prefix, 4, b"ftyp") {
+        return .Some(.Video)
+    }
+    if starts_with_bytes(prefix, b"RIFF") && bytes_eq_at(prefix, 8, b"AVI ") {
+        return .Some(.Video)
+    }
+    .None
+}
+
+priv fn refine_container(path: str, prefix: [u8], kind: Kind) -> Kind {
+    if kind is .Zip {
+        let packed = zip_package_kind(prefix)
+        if packed is .Some(k) {
+            return k
+        }
+        let ext = extension_lower(path)
+        if ext == "xlsx" || ext == "xlsm" {
+            return .Xlsx
+        }
+        if ext == "pptx" {
+            return .Pptx
+        }
+        if ext == "docx" {
+            return .Docx
+        }
+        if ext == "odt" {
+            return .Odt
+        }
+        if ext == "ods" {
+            return .Ods
+        }
+        if ext == "odp" {
+            return .Odp
+        }
+        if ext == "epub" {
+            return .Epub
+        }
+        if ext == "zip" {
+            return .Zip
+        }
+        if looks_ooxml_xlsx(prefix) {
+            return .Xlsx
+        }
+        return .Zip
+    }
+    kind
+}
+
+priv fn looks_rtf(prefix: [u8]) -> bool {
+    let i = skip_rtf_lead(prefix)
+    if i + 5 > prefix.len() {
+        return false
+    }
+    prefix[i] == '{' && prefix[i + 1] == '\\' && prefix[i + 2] == 'r' && prefix[i + 3] == 't' && prefix[i + 4] == 'f'
+}
+
+priv fn skip_rtf_lead(prefix: [u8]) -> u64 {
+    let i: u64 = 0
+    if prefix.len() >= 3 && prefix[0] == 0xef && prefix[1] == 0xbb && prefix[2] == 0xbf {
+        i = 3
+    }
+    while i < prefix.len() && (prefix[i] == ' ' || prefix[i] == '\t' || prefix[i] == '\n' || prefix[i] == '\r') {
+        i += 1
+    }
+    i
+}
+
+priv fn zip_package_kind(prefix: [u8]) -> Option<Kind> {
+    if prefix_has(prefix, "application/epub+zip") {
+        return .Some(.Epub)
+    }
+    if prefix_has(prefix, "application/vnd.oasis.opendocument.text") {
+        return .Some(.Odt)
+    }
+    if prefix_has(prefix, "application/vnd.oasis.opendocument.spreadsheet") {
+        return .Some(.Ods)
+    }
+    if prefix_has(prefix, "application/vnd.oasis.opendocument.presentation") {
+        return .Some(.Odp)
+    }
+    .None
+}
+
+priv fn prefix_has(prefix: [u8], text: str) -> bool {
+    let needle = std.bytes.of_str(text)
+    if prefix.len() < needle.len() {
+        return false
+    }
+    std.bytes.find(prefix, 0, prefix.len(), needle) < prefix.len()
+}
+
+priv fn looks_ooxml_xlsx(prefix: [u8]) -> bool {
+    let needle = std.bytes.of_str("xl/")
+    if prefix.len() < needle.len() {
+        return false
+    }
+    std.bytes.find(prefix, 0, prefix.len(), needle) < prefix.len()
+}
+
+priv fn sniff_text_kind(prefix: [u8]) -> Option<Kind> {
+    let i = skip_text_lead(prefix)
+    if looks_xml_decl(prefix, i) {
+        return .Some(.Xml)
+    }
+    if looks_yaml_doc(prefix, i) {
+        return .Some(.Yaml)
+    }
+    .None
+}
+
+priv fn skip_text_lead(prefix: [u8]) -> u64 {
+    let i: u64 = 0
+    if prefix.len() >= 3 && prefix[0] == 0xef && prefix[1] == 0xbb && prefix[2] == 0xbf {
+        i = 3
+    }
+    while i < prefix.len() && (prefix[i] == ' ' || prefix[i] == '\t' || prefix[i] == '\n' || prefix[i] == '\r') {
+        i += 1
+    }
+    i
+}
+
+priv fn looks_xml_decl(prefix: [u8], i: u64) -> bool {
+    if i + 5 > prefix.len() {
+        return false
+    }
+    prefix[i] == '<' && prefix[i + 1] == '?' && prefix[i + 2] == 'x' && prefix[i + 3] == 'm' && prefix[i + 4] == 'l'
+}
+
+priv fn looks_yaml_doc(prefix: [u8], i: u64) -> bool {
+    if i + 3 > prefix.len() {
+        return false
+    }
+    if prefix[i] != '-' || prefix[i + 1] != '-' || prefix[i + 2] != '-' {
+        return false
+    }
+    if i + 3 == prefix.len() {
+        return true
+    }
+    let b = prefix[i + 3]
+    b == '\n' || b == '\r' || b == ' ' || b == '\t'
+}
+
+priv fn kind_from_ext(ext: str) -> Option<Kind> {
+    match ext {
+        "txt" => .Some(.Text),
+        "text" => .Some(.Text),
+        "log" => .Some(.Text),
+        "blood" => .Some(.Text),
+        "bl" => .Some(.Text),
+        "rs" => .Some(.Text),
+        "py" => .Some(.Text),
+        "js" => .Some(.Text),
+        "ts" => .Some(.Text),
+        "c" => .Some(.Text),
+        "h" => .Some(.Text),
+        "go" => .Some(.Text),
+        "java" => .Some(.Text),
+        "toml" => .Some(.Toml),
+        "yaml" => .Some(.Yaml),
+        "yml" => .Some(.Yaml),
+        "xml" => .Some(.Xml),
+        "xsd" => .Some(.Xml),
+        "xsl" => .Some(.Xml),
+        "xslt" => .Some(.Xml),
+        "plist" => .Some(.Xml),
+        "csproj" => .Some(.Xml),
+        "html" => .Some(.Text),
+        "css" => .Some(.Text),
+        "sh" => .Some(.Text),
+        "sql" => .Some(.Text),
+        "md" => .Some(.Markdown),
+        "markdown" => .Some(.Markdown),
+        "mdown" => .Some(.Markdown),
+        "csv" => .Some(.Csv),
+        "tsv" => .Some(.Tsv),
+        "json" => .Some(.Json),
+        "xlsx" => .Some(.Xlsx),
+        "xlsm" => .Some(.Xlsx),
+        "png" => .Some(.Png),
+        "jpg" => .Some(.Jpeg),
+        "jpeg" => .Some(.Jpeg),
+        "gif" => .Some(.Gif),
+        "webp" => .Some(.Webp),
+        "zip" => .Some(.Zip),
+        "pdf" => .Some(.Pdf),
+        "pptx" => .Some(.Pptx),
+        "docx" => .Some(.Docx),
+        "rtf" => .Some(.Rtf),
+        "odt" => .Some(.Odt),
+        "ods" => .Some(.Ods),
+        "odp" => .Some(.Odp),
+        "epub" => .Some(.Epub),
+        "mp3" => .Some(.Audio),
+        "wav" => .Some(.Audio),
+        "flac" => .Some(.Audio),
+        "ogg" => .Some(.Audio),
+        "m4a" => .Some(.Audio),
+        "aac" => .Some(.Audio),
+        "mp4" => .Some(.Video),
+        "webm" => .Some(.Video),
+        "mkv" => .Some(.Video),
+        "mov" => .Some(.Video),
+        "avi" => .Some(.Video),
+        _ => .None,
+    }
+}
+
+pub fn lang_for_path(path: str) -> str {
+    match extension_lower(path) {
+        "blood" => "blood",
+        "bl" => "blood",
+        "rs" => "rust",
+        "py" => "python",
+        "js" => "js",
+        "ts" => "ts",
+        "c" => "c",
+        "h" => "c",
+        "sh" => "shell",
+        "json" => "json",
+        "sql" => "sql",
+        _ => "plain",
+    }
+}

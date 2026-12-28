@@ -1,0 +1,258 @@
+namespace drishti
+
+const ODS_MAX_COLS: u64 = 256
+const ODS_MAX_ROWS: u64 = 50_000
+const ODS_MAX_REPEAT: u64 = 256
+
+pub struct OdsSheet {
+    pub name: str
+    table: Table
+}
+
+pub fn ods_sheet_names(path: str, data: [u8]) -> Vec<str> fails { Error } {
+    let sheets = load_ods_sheets(path, data)?
+    let names = Vec.new()
+    for s in sheets {
+        names.push(s.name.clone())
+    }
+    names
+}
+
+pub fn render_ods_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let sheets = load_ods_sheets(path, data)?
+    if !opts.plain {
+        let extra = ""
+        extra.push_u64(sheets.len())
+        extra.push(" sheets")
+        header_line(mut out, path, .Ods, extra, opts.color)
+    }
+    out.push_str("sheets:\n")
+    for i in 0..sheets.len() {
+        out.push_str("  ")
+        let n = ""
+        n.push_u64(i + 1)
+        out.push_str(n)
+        out.push_str(". ")
+        out.push_str(sheets[i].name)
+        out.push_byte('\n')
+    }
+    let picked = pick_ods_sheet(sheets, opts.sheet)
+    if picked is .None {
+        fail .Malformed { path: path.clone(), detail: "sheet not found" }
+    }
+    let sheet = if picked is .Some(s) { s.clone() } else { sheets[0].clone() }
+    out.push_str("\n[")
+    out.push_str(sheet.name)
+    out.push_str("]\n")
+    render_table(sheet.table, line_budget(opts), mut out)
+}
+
+priv fn pick_ods_sheet(sheets: Vec<OdsSheet>, want: str) -> Option<OdsSheet> {
+    if sheets.is_empty() {
+        return .None
+    }
+    if want.is_empty() {
+        return .Some(sheets[0].clone())
+    }
+    for s in sheets {
+        if s.name == want {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+priv fn load_ods_sheets(path: str, data: [u8]) -> Vec<OdsSheet> fails { Error } {
+    let archive = open_ooxml(path, data, "ods")?
+    if zip.Archive.find(archive, "content.xml") is .None {
+        fail .Malformed { path: path.clone(), detail: "ods is missing content.xml" }
+    }
+    let markup = ooxml_text(path, archive, "content.xml")?
+    parse_ods_xml(path, markup)?
+}
+
+priv fn parse_ods_xml(path: str, markup: str) -> Vec<OdsSheet> fails { Error } {
+    let sheets = Vec.new()
+    let in_sheet = false
+    let name = ""
+    let rows: Vec<Vec<str>> = []
+    let row: Vec<str> = []
+    let cell = ""
+    let fallback = ""
+    let in_cell = false
+    let in_p = false
+    let row_repeat: u64 = 1
+    let col_repeat: u64 = 1
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(markup))
+    scanner.finish()
+    try {
+        loop {
+            let step = scanner.next()?
+            match step {
+                .Token(tok) => {
+                    let buf = scanner.buffer()
+                    match tok.kind {
+                        .StartTag | .EmptyTag => {
+                            if ooxml_local_is(tok, buf, "table") {
+                                in_sheet = true
+                                name = xml_attr_local(tok, buf, "name") ?? "Sheet"
+                                rows = []
+                            }
+                            if in_sheet && ooxml_local_is(tok, buf, "table-row") {
+                                row = []
+                                row_repeat = ods_repeat(tok, buf, "number-rows-repeated")
+                            }
+                            if in_sheet && (ooxml_local_is(tok, buf, "table-cell") || ooxml_local_is(tok, buf, "covered-table-cell")) {
+                                in_cell = true
+                                cell = ""
+                                fallback = ods_cell_fallback(tok, buf)
+                                col_repeat = ods_repeat(tok, buf, "number-columns-repeated")
+                            }
+                            if in_cell && ooxml_local_is(tok, buf, "p") {
+                                in_p = true
+                            }
+                            if tok.kind is .EmptyTag && in_cell && (ooxml_local_is(tok, buf, "table-cell") || ooxml_local_is(tok, buf, "covered-table-cell")) {
+                                ods_push_cell(mut row, ods_cell_text(cell, fallback), col_repeat)
+                                in_cell = false
+                                in_p = false
+                            }
+                            if tok.kind is .EmptyTag && in_sheet && ooxml_local_is(tok, buf, "table-row") {
+                                ods_push_row(mut rows, mut row, row_repeat)
+                            }
+                        },
+                        .EndTag => {
+                            if ooxml_local_is(tok, buf, "p") {
+                                in_p = false
+                            }
+                            if in_cell && (ooxml_local_is(tok, buf, "table-cell") || ooxml_local_is(tok, buf, "covered-table-cell")) {
+                                ods_push_cell(mut row, ods_cell_text(cell, fallback), col_repeat)
+                                in_cell = false
+                                in_p = false
+                            }
+                            if in_sheet && ooxml_local_is(tok, buf, "table-row") {
+                                ods_push_row(mut rows, mut row, row_repeat)
+                            }
+                            if in_sheet && ooxml_local_is(tok, buf, "table") {
+                                sheets.push(OdsSheet { name: name.clone(), table: ods_table_from_rows(rows) })
+                                in_sheet = false
+                            }
+                        },
+                        .Text | .Cdata => {
+                            if in_p {
+                                cell.push(xml.decode(tok.content(buf)))
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                .NeedMore => break,
+                .Eof => break,
+            }
+        }
+    } catch {
+        xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => fail .Malformed { path: path.clone(), detail: "ods content xml failed" }
+    }
+    if sheets.is_empty() {
+        fail .Malformed { path: path.clone(), detail: "ods has no sheets" }
+    }
+    sheets
+}
+
+priv fn ods_repeat(tok: xml.Token, buf: [u8], name: str) -> u64 {
+    let raw = xml_attr_local(tok, buf, name) ?? "1"
+    let n = std.num.parse_u64(raw) ?? 1
+    if n == 0 {
+        1
+    } else {
+        n
+    }
+}
+
+priv fn ods_cell_text(cell: str, fallback: str) -> str {
+    let text = cell.trim()
+    if !text.is_empty() {
+        return text
+    }
+    fallback.clone()
+}
+
+priv fn ods_cell_fallback(tok: xml.Token, buf: [u8]) -> str {
+    let value = xml_attr_local(tok, buf, "value") ?? ""
+    if !value.is_empty() {
+        return value
+    }
+    let date = xml_attr_local(tok, buf, "date-value") ?? ""
+    if !date.is_empty() {
+        return date
+    }
+    let boolean = xml_attr_local(tok, buf, "boolean-value") ?? ""
+    if boolean == "true" {
+        return "TRUE"
+    }
+    if boolean == "false" {
+        return "FALSE"
+    }
+    ""
+}
+
+priv fn ods_push_cell(mut row: Vec<str>, cell: str, repeat: u64) {
+    let text = cell.trim()
+    let n = if repeat > ODS_MAX_REPEAT { ODS_MAX_REPEAT } else { repeat }
+    for _ in 0..n {
+        if row.len() >= ODS_MAX_COLS {
+            return
+        }
+        row.push(text.clone())
+    }
+}
+
+priv fn ods_trim_row(mut row: Vec<str>) {
+    while !row.is_empty() {
+        let last = row.get_cloned(row.len() - 1) ?? ""
+        if !last.is_empty() {
+            break
+        }
+        let _ = row.pop() ?? ""
+    }
+}
+
+priv fn ods_push_row(mut rows: Vec<Vec<str>>, mut row: Vec<str>, repeat: u64) {
+    if rows.len() >= ODS_MAX_ROWS {
+        return
+    }
+    ods_trim_row(mut row)
+    if ods_row_empty(row) {
+        return
+    }
+    let n = if repeat > ODS_MAX_REPEAT { ODS_MAX_REPEAT } else { repeat }
+    for _ in 0..n {
+        if rows.len() >= ODS_MAX_ROWS {
+            return
+        }
+        rows.push(row.clone())
+    }
+}
+
+priv fn ods_row_empty(row: Vec<str>) -> bool {
+    for cell in row {
+        if !cell.is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ods_table_from_rows(rows: Vec<Vec<str>>) -> Table {
+    let table = Table.new()
+    if rows.is_empty() {
+        return table
+    }
+    table.headers = rows[0].clone()
+    if rows.len() >= 2 {
+        for i in 1..rows.len() {
+            table.rows.push(rows[i].clone())
+        }
+    }
+    table
+}

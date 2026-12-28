@@ -1,0 +1,226 @@
+namespace drishti
+
+fn render_office(path: str, opts: Options) -> str needs { std.sys.Fs } fails { Error, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    render_path(path, opts, mut out)?
+    out.to_str()?
+}
+
+test "detects wave 2 office fixtures" {
+    provide { std.sys.Host } {
+        assert detect_path("fixtures/sample.pdf")? == .Pdf
+        assert detect_path("fixtures/sample.docx")? == .Docx
+        assert detect_path("fixtures/sample.pptx")? == .Pptx
+        assert detect_path("fixtures/sample_flate.pdf")? == .Pdf
+    }
+}
+
+test "pdf viewer shows metadata and first page by default" {
+    provide { std.sys.Host } {
+        let opts = Options { color: false, ..Options.defaults() }
+        let text = render_office("fixtures/sample.pdf", opts)?
+        assert text.contains("Drishti Sample PDF")
+        assert text.contains("Drishti Fixtures")
+        assert text.contains("1.4")
+        assert text.contains("Page one")
+        assert !text.contains("Second page body")
+        assert text.contains("more pages")
+    }
+}
+
+test "pdf --page --pages and --all select text" {
+    provide { std.sys.Host } {
+        let page2 = render_office("fixtures/sample.pdf", Options { color: false, page: 2, ..Options.defaults() })?
+        assert page2.contains("Second page body")
+        assert page2.contains("Page two")
+        assert !page2.contains("Page one")
+        let span = render_office("fixtures/sample.pdf", Options { color: false, pages: "1-2", all: true, ..Options.defaults() })?
+        assert span.contains("Page one")
+        assert span.contains("Second page body")
+        let all = render_office("fixtures/sample.pdf", Options { color: false, all: true, ..Options.defaults() })?
+        assert all.contains("Page one")
+        assert all.contains("Second page body")
+    }
+}
+
+test "flate pdf streams extract text" {
+    provide { std.sys.Host } {
+        let text = render_office("fixtures/sample_flate.pdf", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("Page one")
+        assert text.contains("Second page body")
+    }
+}
+
+test "exotic pdf filter fails softly with metadata" {
+    provide { std.sys.Host } {
+        let text = render_office("fixtures/sample_exotic.pdf", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("Exotic PDF")
+        assert text.contains("unsupported PDF filter")
+        assert text.contains("LZWDecode")
+    }
+}
+
+test "pdf page out of range is reported" {
+    provide { std.sys.Host } {
+        let failed = false
+        try {
+            let _ = render_office("fixtures/sample.pdf", Options { color: false, page: 9, ..Options.defaults() })?
+        } catch {
+            Error.Malformed { .. } => {
+                failed = true
+            },
+            Error.Io { .. } | Error.Missing { .. } | Error.Limit { .. } | std.Malformed { .. } => {
+                failed = false
+            },
+        }
+        assert failed
+    }
+}
+
+test "tounicode cmap decodes bfchar and bfrange glyph ids" {
+    provide { std.sys.Host } {
+        let text = render_office("fixtures/sample_tounicode.pdf", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("Hij!")
+        assert !text.contains("01020304")
+    }
+}
+
+test "truncated pdf is rejected" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("drishti")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("trunc.pdf")?
+        let src = std.sys.Fs.read("fixtures/sample.pdf")?
+        let cut = std.bytes.Bytes.new()
+        let n = if src.len() < 200 { src.len() } else { 200 }
+        for i in 0..n {
+            cut.push_byte(src[i])
+        }
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(cut))?
+        let failed = false
+        try {
+            let _ = render_office(path, Options { color: false, ..Options.defaults() })?
+        } catch {
+            Error.Malformed { .. } => {
+                failed = true
+            },
+            Error.Io { .. } | Error.Missing { .. } | Error.Limit { .. } | std.Malformed { .. } => {
+                failed = false
+            },
+        }
+        assert failed
+    }
+}
+
+test "malformed pdf is reported" {
+    let out = std.bytes.Bytes.new()
+    let failed = false
+    try {
+        render_pdf_bytes("bad.pdf", b"not a pdf", Options.defaults(), mut out)?
+    } catch {
+        Error.Malformed { .. } => {
+            failed = true
+        },
+        Error.Io { .. } | Error.Missing { .. } | Error.Limit { .. } => {
+            failed = false
+        },
+    }
+    assert failed
+}
+
+test "docx viewer renders headings lists tables and metadata" {
+    provide { std.sys.Host } {
+        let text = render_office("fixtures/sample.docx", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("Drishti Sample Document")
+        assert text.contains("Drishti Fixtures")
+        assert text.contains("# Drishti Wave 2 Document")
+        assert text.contains("sample Word file")
+        assert text.contains("- First bullet")
+        assert text.contains("1. Open the file read-only")
+        assert text.contains("2. Jump with --all")
+        assert text.contains("DOCX")
+        assert text.contains("Wave 2")
+        assert text.contains("words:")
+    }
+}
+
+test "docx default cap can truncate" {
+    provide { std.sys.Host } {
+        let text = render_office("fixtures/sample.docx", Options { color: false, lines: 3, all: false, ..Options.defaults() })?
+        assert text.contains("truncated")
+    }
+}
+
+test "pptx lists slides and honors --slide and --notes" {
+    provide { std.sys.Host } {
+        let listing = render_office("fixtures/sample.pptx", Options { color: false, ..Options.defaults() })?
+        assert listing.contains("Drishti Sample Deck")
+        assert listing.contains("Drishti Wave 2 Slides")
+        assert listing.contains("First slide bullet")
+        assert listing.contains("more slides")
+        assert !listing.contains("Jump here with --slide 2")
+        let slide2 = render_office("fixtures/sample.pptx", Options { color: false, slide: 2, ..Options.defaults() })?
+        assert slide2.contains("Second Slide Title")
+        assert slide2.contains("Jump here with --slide 2")
+        let notes = render_office("fixtures/sample.pptx", Options { color: false, notes: true, all: true, ..Options.defaults() })?
+        assert notes.contains("Speaker notes for the opening slide")
+        assert notes.contains("Overview")
+    }
+}
+
+test "malformed docx and pptx are reported" {
+    provide { std.sys.Host } {
+        let out = std.bytes.Bytes.new()
+        let bad_docx = false
+        try {
+            render_docx_bytes("bad.docx", b"PK\x03\x04not-a-zip", Options.defaults(), mut out)?
+        } catch {
+            Error.Malformed { .. } => {
+                bad_docx = true
+            },
+            Error.Io { .. } | Error.Missing { .. } | Error.Limit { .. } => {
+                bad_docx = false
+            },
+        }
+        assert bad_docx
+        let bad_pptx = false
+        try {
+            render_pptx_bytes("bad.pptx", b"PK\x03\x04not-a-zip", Options.defaults(), mut out)?
+        } catch {
+            Error.Malformed { .. } => {
+                bad_pptx = true
+            },
+            Error.Io { .. } | Error.Missing { .. } | Error.Limit { .. } => {
+                bad_pptx = false
+            },
+        }
+        assert bad_pptx
+    }
+}
+
+test "interactive pdf and pptx listings expose pages and slides" {
+    provide { std.sys.Host } {
+        let opts = Options { color: false, ..Options.defaults() }
+        let pdf = browser_load("fixtures/sample.pdf", opts)?
+        assert pdf.listing
+        assert pdf.entries.len() == 2
+        assert pdf.entries[0].name.contains("Page 1")
+        browser_open(mut pdf)?
+        assert !pdf.listing
+        assert pdf.body.contains("Page one")
+        browser_back(mut pdf)?
+        assert pdf.listing
+        let deck = browser_load("fixtures/sample.pptx", opts)?
+        assert deck.listing
+        assert deck.entries.len() == 2
+        browser_down(mut deck)
+        browser_open(mut deck)?
+        assert deck.body.contains("Second Slide Title")
+        assert !deck.body.contains("slides:")
+        assert deck.body.contains("--- slide 2 ---")
+        browser_back(mut deck)?
+        assert deck.listing
+        assert pptx_nav_label(1, "Slide 1 intro") == "Slide 1 intro"
+        assert pptx_nav_label(2, "Second Slide Title") == "Slide 2: Second Slide Title"
+    }
+}

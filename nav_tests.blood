@@ -1,0 +1,100 @@
+namespace drishti
+
+fn find_entry(entries: Vec<NavEntry>, name: str) -> u64 {
+    for i in 0..entries.len() {
+        if entries[i].name == name {
+            return i
+        }
+    }
+    entries.len()
+}
+
+test "directory listing cursor moves and opens a child" {
+    provide { std.sys.Host } {
+        let opts = Options { color: false, ..Options.defaults() }
+        let b = browser_load("fixtures", opts)?
+        assert b.listing
+        assert b.status.contains("Enter open")
+        assert b.status.contains("h/Backspace back")
+        let notes = find_entry(b.entries, "notes")
+        assert notes < b.entries.len()
+        assert b.entries[notes].is_dir
+        b.cursor = notes
+        browser_down(mut b)
+        browser_up(mut b)
+        assert b.cursor == notes
+        browser_open(mut b)?
+        assert b.listing
+        assert b.path.contains("notes")
+        let todo = find_entry(b.entries, "todo.txt")
+        assert todo < b.entries.len()
+        b.cursor = todo
+        browser_open(mut b)?
+        assert !b.listing
+        assert b.body.contains("inspect this nested file")
+        browser_back(mut b)?
+        assert b.listing
+        assert b.path.contains("notes")
+        browser_back(mut b)?
+        assert b.listing
+        assert b.path == "fixtures"
+        assert b.cursor == notes
+    }
+}
+
+test "zip listing opens a member and returns to the archive" {
+    provide { std.sys.Host } {
+        let opts = Options { color: false, ..Options.defaults() }
+        let b = browser_load("fixtures/sample.zip", opts)?
+        assert b.listing
+        let hello = find_entry(b.entries, "hello.txt")
+        assert hello < b.entries.len()
+        b.cursor = hello
+        browser_open(mut b)?
+        assert !b.listing
+        assert b.zip_entry == "hello.txt"
+        assert b.body.contains("inside zip")
+        browser_back(mut b)?
+        assert b.listing
+        assert b.zip_entry.is_empty()
+        assert b.cursor == hello
+        let nested = find_entry(b.entries, "nested/note.md")
+        assert nested < b.entries.len()
+    }
+}
+
+test "document scroll jumps by page and to the ends" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("drishti")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("long.txt")?
+        let body = std.bytes.Bytes.new()
+        for i in 0..40 {
+            body.push_str("row ")
+            body.push_u64(i)
+            body.push_byte('\n')
+        }
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(body))?
+        let opts = Options { color: false, all: true, ..Options.defaults() }
+        let b = browser_load(path, opts)?
+        assert !b.listing
+        assert b.scroll == 0
+        browser_page_down(mut b)
+        assert b.scroll == 16
+        browser_bottom(mut b)
+        assert b.scroll > 16
+        browser_top(mut b)
+        assert b.scroll == 0
+        browser_page_down(mut b)
+        browser_page_up(mut b)
+        assert b.scroll == 0
+    }
+}
+
+test "parent path walks up one listing" {
+    assert parent_path("fixtures/notes") == "fixtures"
+    assert parent_path("fixtures") == "."
+    assert parent_path(".") == ".."
+    assert clamp_cursor(9, 3) == 2
+    assert clamp_cursor(0, 0) == 0
+}

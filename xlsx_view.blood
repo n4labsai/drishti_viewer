@@ -1,0 +1,392 @@
+namespace drishti
+
+pub struct SheetInfo {
+    pub name: str
+    pub path: str
+}
+
+pub struct Workbook {
+    pub sheets: Vec<SheetInfo>
+    archive: zip.Archive
+    strings: Vec<str>
+}
+
+pub fn open_workbook(path: str, data: [u8]) -> Workbook fails { Error } {
+    let archive = try {
+        zip.Archive.from_bytes(data)?
+    } catch {
+        zip.Error.Truncated | zip.Error.Malformed | zip.Error.InvalidName { .. } | zip.Error.DuplicateEntry | zip.Error.Overlap | zip.Error.Unsupported { .. } | zip.Error.TooManyEntries { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. } | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing => fail .Malformed { path: path.clone(), detail: "xlsx is not a valid zip package" }
+    }
+    let wb_xml = zip_text(path, archive, "xl/workbook.xml")?
+    let rels_xml = zip_text(path, archive, "xl/_rels/workbook.xml.rels") ?? ""
+    let sheets = parse_workbook(path, wb_xml, rels_xml)?
+    let strings = if zip.Archive.find(archive, "xl/sharedStrings.xml") is .Some(_) {
+        parse_shared_strings(path, zip_bytes(path, archive, "xl/sharedStrings.xml")?)?
+    } else {
+        []
+    }
+    Workbook { sheets, archive, strings }
+}
+
+pub fn render_xlsx_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let book = open_workbook(path, data)?
+    if !opts.plain {
+        let extra = ""
+        extra.push_u64(book.sheets.len())
+        extra.push(" sheets")
+        header_line(mut out, path, .Xlsx, extra, opts.color)
+    }
+    out.push_str("sheets:\n")
+    for i in 0..book.sheets.len() {
+        out.push_str("  ")
+        let n = ""
+        n.push_u64(i + 1)
+        out.push_str(n)
+        out.push_str(". ")
+        out.push_str(book.sheets[i].name)
+        out.push_byte('\n')
+    }
+    let sheet = pick_sheet(book, opts.sheet)
+    if sheet is .None {
+        fail .Malformed { path: path.clone(), detail: "sheet not found" }
+    }
+    let picked = if sheet is .Some(s) { s.clone() } else { book.sheets[0].clone() }
+    out.push_str("\n[")
+    out.push_str(picked.name)
+    out.push_str("]\n")
+    let xml = zip_bytes(path, book.archive, picked.path)?
+    let table = parse_sheet(path, xml, book.strings)?
+    render_table(table, line_budget(opts), mut out)
+}
+
+priv fn pick_sheet(book: Workbook, want: str) -> Option<SheetInfo> {
+    if book.sheets.is_empty() {
+        return .None
+    }
+    if want.is_empty() {
+        return .Some(book.sheets[0].clone())
+    }
+    for s in book.sheets {
+        if s.name == want {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+priv fn zip_bytes(path: str, archive: zip.Archive, name: str) -> Vec<u8> fails { Error } {
+    try {
+        zip.Archive.bytes(archive, name, zip.Options.default())?
+    } catch {
+        zip.Error.Truncated | zip.Error.Malformed | zip.Error.InvalidName { .. } | zip.Error.DuplicateEntry | zip.Error.Overlap | zip.Error.Unsupported { .. } | zip.Error.TooManyEntries { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. } | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing => fail .Malformed { path: path.clone(), detail: "missing xlsx part" }
+    }
+}
+
+priv fn zip_text(path: str, archive: zip.Archive, name: str) -> str fails { Error } {
+    let bytes = zip_bytes(path, archive, name)?
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => fail .Malformed { path: path.clone(), detail: "xlsx xml is not UTF-8" }
+    }
+}
+
+priv fn parse_workbook(path: str, wb_xml: str, rels_xml: str) -> Vec<SheetInfo> fails { Error } {
+    let rels = parse_rels(rels_xml)
+    let sheets = Vec.new()
+    scan_xml(wb_xml, { tok, buf =>
+        if tok.kind is .StartTag || tok.kind is .EmptyTag {
+            if tok.named(buf, "sheet") || local_is(tok, buf, "sheet") {
+                let name = (attr_value(tok, buf, "name") ?? "Sheet").clone()
+                let rid = attr_value(tok, buf, "id") ?? ""
+                let target = rels.lookup(rid) ?? ""
+                let sheet_path = resolve_sheet_path(target).clone()
+                sheets.push(SheetInfo { name, path: sheet_path })
+            }
+        }
+    }) catch {
+        xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => fail .Malformed { path: path.clone(), detail: "workbook xml failed" }
+    }
+    if sheets.is_empty() {
+        fail .Malformed { path: path.clone(), detail: "xlsx has no sheets" }
+    }
+    sheets
+}
+
+priv fn parse_rels(rels_xml: str) -> Map<str, str> {
+    let rels = Map.new()
+    if rels_xml.is_empty() {
+        return rels
+    }
+    try {
+        scan_xml(rels_xml, { tok, buf =>
+            if tok.kind is .StartTag || tok.kind is .EmptyTag {
+                if local_is(tok, buf, "Relationship") {
+                    let id = attr_value(tok, buf, "Id") ?? ""
+                    let target = attr_value(tok, buf, "Target") ?? ""
+                    if !id.is_empty() {
+                        rels.insert(id, target)
+                    }
+                }
+            }
+        })?
+    } catch {
+        xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => {
+            rels = Map.new()
+        }
+    }
+    rels
+}
+
+priv fn parse_shared_strings(path: str, data: Vec<u8>) -> Vec<str> fails { Error } {
+    let markup = try {
+        std.text.from_utf8_slice(data)?
+    } catch {
+        std.Malformed { .. } => fail .Malformed { path: path.clone(), detail: "shared strings are not UTF-8" }
+    }
+    let strings = Vec.new()
+    let current = ""
+    let in_si = false
+    let in_t = false
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(markup))
+    scanner.finish()
+    try {
+        loop {
+            let step = scanner.next()?
+            match step {
+                .Token(tok) => {
+                    let buf = scanner.buffer()
+                    match tok.kind {
+                        .StartTag => {
+                            if local_is(tok, buf, "si") {
+                                in_si = true
+                                current = ""
+                            }
+                            if in_si && local_is(tok, buf, "t") {
+                                in_t = true
+                            }
+                        },
+                        .EndTag => {
+                            if local_is(tok, buf, "t") {
+                                in_t = false
+                            }
+                            if local_is(tok, buf, "si") {
+                                strings.push(current.clone())
+                                in_si = false
+                                in_t = false
+                            }
+                        },
+                        .Text | .Cdata => {
+                            if in_t {
+                                current.push(xml.decode(tok.content(buf)))
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                .NeedMore => break,
+                .Eof => break,
+            }
+        }
+    } catch {
+        xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => fail .Malformed { path: path.clone(), detail: "shared strings xml failed" }
+    }
+    strings
+}
+
+priv fn parse_sheet(path: str, data: Vec<u8>, strings: Vec<str>) -> Table fails { Error } {
+    let markup = try {
+        std.text.from_utf8_slice(data)?
+    } catch {
+        std.Malformed { .. } => fail .Malformed { path: path.clone(), detail: "sheet xml is not UTF-8" }
+    }
+    let rows_map = Map.new()
+    let max_row = 0
+    let max_col = 0
+    let cell_ref = ""
+    let cell_type = ""
+    let cell_value = ""
+    let in_v = false
+    let in_t = false
+    let in_is = false
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(markup))
+    scanner.finish()
+    try {
+        loop {
+            let step = scanner.next()?
+            match step {
+                .Token(tok) => {
+                    let buf = scanner.buffer()
+                    match tok.kind {
+                        .StartTag | .EmptyTag => {
+                            if local_is(tok, buf, "c") {
+                                cell_ref = attr_value(tok, buf, "r") ?? ""
+                                cell_type = attr_value(tok, buf, "t") ?? ""
+                                cell_value = ""
+                            }
+                            if local_is(tok, buf, "v") {
+                                in_v = true
+                            }
+                            if local_is(tok, buf, "is") {
+                                in_is = true
+                            }
+                            if in_is && local_is(tok, buf, "t") {
+                                in_t = true
+                            }
+                            if tok.kind is .EmptyTag && local_is(tok, buf, "c") {
+                                store_cell(mut rows_map, mut max_row, mut max_col, cell_ref, cell_type, cell_value, strings)
+                            }
+                        },
+                        .EndTag => {
+                            if local_is(tok, buf, "v") {
+                                in_v = false
+                            }
+                            if local_is(tok, buf, "t") {
+                                in_t = false
+                            }
+                            if local_is(tok, buf, "is") {
+                                in_is = false
+                            }
+                            if local_is(tok, buf, "c") {
+                                store_cell(mut rows_map, mut max_row, mut max_col, cell_ref, cell_type, cell_value, strings)
+                            }
+                        },
+                        .Text | .Cdata => {
+                            if in_v || in_t {
+                                cell_value.push(xml.decode(tok.content(buf)))
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                .NeedMore => break,
+                .Eof => break,
+            }
+        }
+    } catch {
+        xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => fail .Malformed { path: path.clone(), detail: "sheet xml failed" }
+    }
+    table_from_cells(rows_map, max_row, max_col)
+}
+
+priv fn store_cell(mut rows_map: Map<u64, Map<u64, str>>, mut max_row: u64, mut max_col: u64, cell_ref: str, cell_type: str, cell_value: str, strings: Vec<str>) {
+    let rc = split_cell_ref(cell_ref)
+    if rc.0 == 0 || rc.1 == 0 {
+        return
+    }
+    let value = decode_cell(cell_type, cell_value, strings)
+    if rc.0 > max_row {
+        max_row = rc.0
+    }
+    if rc.1 > max_col {
+        max_col = rc.1
+    }
+    let row = rows_map.get_cloned(rc.0) ?? Map.new()
+    row.insert(rc.1, value)
+    rows_map.insert(rc.0, row)
+}
+
+priv fn decode_cell(cell_type: str, raw: str, strings: Vec<str>) -> str {
+    if cell_type == "s" {
+        let idx = std.num.parse_u64(raw.trim()) ?? 0
+        return strings.get_cloned(idx) ?? raw.clone()
+    }
+    if cell_type == "b" {
+        if raw == "1" {
+            return "TRUE"
+        }
+        return "FALSE"
+    }
+    raw.clone()
+}
+
+priv fn table_from_cells(rows_map: Map<u64, Map<u64, str>>, max_row: u64, max_col: u64) -> Table {
+    let table = Table.new()
+    if max_row == 0 || max_col == 0 {
+        return table
+    }
+    table.headers = row_cells(rows_map, 1, max_col)
+    if max_row >= 2 {
+        for r in 2..=max_row {
+            table.rows.push(row_cells(rows_map, r, max_col))
+        }
+    }
+    table
+}
+
+priv fn row_cells(rows_map: Map<u64, Map<u64, str>>, r: u64, max_col: u64) -> Vec<str> {
+    let cells = Vec.with_capacity(max_col)
+    let row = rows_map.get_cloned(r) ?? Map.new()
+    for c in 1..=max_col {
+        cells.push(row.get_cloned(c) ?? "")
+    }
+    cells
+}
+
+priv fn split_cell_ref(r: str) -> (u64, u64) {
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < r.len() {
+        let b = r.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            let base: u8 = 'A'
+            let one: u8 = 1
+            col = col * 26 + (b - base + one).to_u64()
+            i += 1
+        } else if b >= 'a' && b <= 'z' {
+            let base: u8 = 'a'
+            let one: u8 = 1
+            col = col * 26 + (b - base + one).to_u64()
+            i += 1
+        } else {
+            break
+        }
+    }
+    let row = std.num.parse_u64(r[i..]) ?? 0
+    (row, col)
+}
+
+priv fn resolve_sheet_path(target: str) -> str {
+    if target.starts_with("/") {
+        let owned = ""
+        owned.push(target[1..])
+        return owned
+    }
+    if target.starts_with("xl/") {
+        return target.clone()
+    }
+    std.path.join("xl", target)
+}
+
+priv fn local_is(tok: xml.Token, buf: [u8], name: str) -> bool {
+    lossy(tok.local(buf)) == name
+}
+
+priv fn attr_value(tok: xml.Token, buf: [u8], name: str) -> Option<str> {
+    let a = tok.attr(buf, name)
+    if a is .Some(attr) {
+        return .Some(attr.value(buf))
+    }
+    // Namespaced attributes such as r:id
+    let q = tok.attr_qualified(buf, "r:id")
+    if name == "id" && q is .Some(attr) {
+        return .Some(attr.value(buf))
+    }
+    .None
+}
+
+priv fn scan_xml(src: str, visit: (xml.Token, [u8]) -> ()) fails { xml.Error } {
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(src))
+    scanner.finish()
+    loop {
+        let step = scanner.next()?
+        match step {
+            .Token(tok) => visit(tok, scanner.buffer()),
+            .NeedMore => break,
+            .Eof => break,
+        }
+    }
+}

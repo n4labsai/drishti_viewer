@@ -1,0 +1,47 @@
+namespace drishti
+
+pub fn render_csv_bytes(path: str, data: [u8], kind: Kind, opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let csv_opts = if kind is .Tsv { csv.Options.tsv() } else { csv.Options.rfc4180() }
+    let table = parse_table(path, data, csv_opts)?
+    if !opts.plain {
+        let extra = ""
+        extra.push_u64(table.rows.len())
+        extra.push(" rows")
+        header_line(mut out, path, kind, extra, opts.color)
+    }
+    render_table(table, line_budget(opts), mut out)
+}
+
+pub fn parse_table(path: str, data: [u8], csv_opts: csv.Options) -> Table fails { Error } {
+    let table = Table.new()
+    let rec = csv.OwnedRecord.new()
+    let cur = csv.Cursor.new(csv.bom_len(data), 1)
+    let first = true
+    loop {
+        let row = try {
+            cur.next_record(data, csv_opts, mut rec)?
+        } catch {
+            csv.Error.UnclosedQuote { .. } | csv.Error.BareQuote { .. } | csv.Error.TrailingAfterQuote { .. } | csv.Error.FieldTooLarge { .. } | csv.Error.TooManyFields { .. } => fail .Malformed { path: path.clone(), detail: "csv parse failed" }
+        }
+        if row is .None {
+            break
+        }
+        let cells = record_cells(rec)
+        if first {
+            table.headers = cells
+            first = false
+        } else {
+            table.rows.push(cells)
+        }
+        rec.clear()
+    }
+    table
+}
+
+priv fn record_cells(rec: csv.OwnedRecord) -> Vec<str> {
+    let cells = Vec.with_capacity(csv.OwnedRecord.len(rec))
+    for i in 0..csv.OwnedRecord.len(rec) {
+        cells.push(lossy(csv.OwnedRecord.field(rec, i)))
+    }
+    cells
+}

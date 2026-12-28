@@ -1,0 +1,519 @@
+namespace drishti
+
+pub struct NavEntry {
+    pub name: str
+    pub target: str
+    pub is_dir: bool
+}
+
+pub struct NavPlace {
+    pub path: str
+    pub zip_entry: str
+    pub part: str
+    pub cursor: u64
+    pub scroll: u64
+}
+
+pub struct Browser {
+    pub path: str
+    pub zip_entry: str
+    pub part: str
+    pub body: str
+    pub status: str
+    pub scroll: u64
+    pub cursor: u64
+    pub listing: bool
+    pub entries: Vec<NavEntry>
+    pub history: Vec<NavPlace>
+    pub opts: Options
+}
+
+pub fn parent_path(path: str) -> str {
+    if path.is_empty() || path == "/" {
+        return path.clone()
+    }
+    if path == "." {
+        return ".."
+    }
+    let parent = std.path.parent(path) ?? ""
+    if parent.is_empty() {
+        "."
+    } else {
+        parent
+    }
+}
+
+pub fn clamp_cursor(cursor: u64, n: u64) -> u64 {
+    if n == 0 {
+        0
+    } else {
+        if cursor >= n {
+            n - 1
+        } else {
+            cursor
+        }
+    }
+}
+
+pub fn list_dir_nav(path: str) -> Vec<NavEntry> needs { std.sys.Fs } fails { Error } {
+    let raw = try {
+        std.sys.Fs.list(path)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail .Io { path: p, detail: "list failed" }
+    }
+    raw.sort_by { a, b => a.name.cmp(b.name) }
+    let entries = Vec.new()
+    for e in raw {
+        entries.push(NavEntry {
+            name: e.name.clone(),
+            target: std.path.join(path, e.name),
+            is_dir: e.kind is .Dir,
+        })
+    }
+    entries
+}
+
+pub fn list_zip_nav(path: str) -> Vec<NavEntry> needs { std.sys.Fs } fails { Error } {
+    let data = read_all(path)?
+    let archive = try {
+        zip.Archive.from_bytes(data)?
+    } catch {
+        zip.Error.Truncated | zip.Error.Malformed | zip.Error.InvalidName { .. } | zip.Error.DuplicateEntry | zip.Error.Overlap | zip.Error.Unsupported { .. } | zip.Error.TooManyEntries { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. } | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing => fail .Malformed { path: path.clone(), detail: "invalid zip archive" }
+    }
+    let raw = zip.Archive.entries(archive)
+    let entries = Vec.new()
+    for e in raw {
+        entries.push(NavEntry {
+            name: e.path.clone(),
+            target: e.path.clone(),
+            is_dir: e.path.ends_with("/"),
+        })
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    entries
+}
+
+pub fn listing_status() -> str {
+    "q quit   j/k move   Space/b page   g/G ends   Enter open   h/Backspace back   Drishti read-only viewer"
+}
+
+pub fn file_status() -> str {
+    "q quit   j/k scroll   Space/b page   g/G top/bottom   h/Backspace back   Drishti read-only viewer"
+}
+
+const PAGE_SCROLL: u64 = 16
+
+pub fn browser_load(path: str, opts: Options) -> Browser needs { std.sys.Fs } fails { Error } {
+    let b = Browser {
+        path: path.clone(),
+        zip_entry: "",
+        part: "",
+        body: "",
+        status: file_status(),
+        scroll: 0,
+        cursor: 0,
+        listing: false,
+        entries: [],
+        history: [],
+        opts: clone_opts(opts),
+    }
+    browser_show(mut b, path, "")?
+    b
+}
+
+pub fn browser_up(mut b: Browser) {
+    if b.listing {
+        if b.cursor > 0 {
+            b.cursor -= 1
+        }
+        keep_cursor_visible(mut b)
+    } else {
+        if b.scroll > 0 {
+            b.scroll -= 1
+        }
+    }
+}
+
+pub fn browser_down(mut b: Browser) {
+    if b.listing {
+        if b.cursor + 1 < b.entries.len() {
+            b.cursor += 1
+        }
+        keep_cursor_visible(mut b)
+    } else {
+        b.scroll += 1
+        clamp_scroll(mut b)
+    }
+}
+
+pub fn browser_page_up(mut b: Browser) {
+    if b.listing {
+        if b.cursor > PAGE_SCROLL {
+            b.cursor -= PAGE_SCROLL
+        } else {
+            b.cursor = 0
+        }
+        keep_cursor_visible(mut b)
+    } else {
+        if b.scroll > PAGE_SCROLL {
+            b.scroll -= PAGE_SCROLL
+        } else {
+            b.scroll = 0
+        }
+    }
+}
+
+pub fn browser_page_down(mut b: Browser) {
+    if b.listing {
+        b.cursor += PAGE_SCROLL
+        b.cursor = clamp_cursor(b.cursor, b.entries.len())
+        keep_cursor_visible(mut b)
+    } else {
+        b.scroll += PAGE_SCROLL
+        clamp_scroll(mut b)
+    }
+}
+
+pub fn browser_top(mut b: Browser) {
+    if b.listing {
+        b.cursor = 0
+        keep_cursor_visible(mut b)
+    } else {
+        b.scroll = 0
+    }
+}
+
+pub fn browser_bottom(mut b: Browser) {
+    if b.listing {
+        if b.entries.is_empty() {
+            b.cursor = 0
+        } else {
+            b.cursor = b.entries.len() - 1
+        }
+        keep_cursor_visible(mut b)
+    } else {
+        let lines = body_line_count(b.body)
+        if lines > PAGE_SCROLL {
+            b.scroll = lines - PAGE_SCROLL
+        } else {
+            b.scroll = 0
+        }
+    }
+}
+
+priv fn clamp_scroll(mut b: Browser) {
+    let lines = body_line_count(b.body)
+    if lines == 0 {
+        b.scroll = 0
+        return
+    }
+    if b.scroll >= lines {
+        b.scroll = lines - 1
+    }
+}
+
+priv fn body_line_count(body: str) -> u64 {
+    if body.is_empty() {
+        return 0
+    }
+    let n = 1
+    for i in 0..body.len() {
+        if body.byte(i) == '\n' {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn browser_open(mut b: Browser) needs { std.sys.Fs } fails { Error } {
+    if !b.listing || b.entries.is_empty() {
+        return
+    }
+    let idx = clamp_cursor(b.cursor, b.entries.len())
+    let entry = b.entries[idx].clone()
+    push_history(mut b)
+    if b.zip_entry.is_empty() && b.part.is_empty() && detect_path(b.path)? is .Zip {
+        browser_show(mut b, b.path.clone(), entry.target)?
+        return
+    }
+    if b.listing && b.part.is_empty() {
+        let kind = detect_path(b.path)?
+        if kind is .Pdf || kind is .Pptx || kind is .Odp || kind is .Epub {
+            browser_show_part(mut b, b.path.clone(), entry.target)?
+            return
+        }
+    }
+    if entry.is_dir {
+        browser_show(mut b, entry.target, "")?
+        return
+    }
+    let kind = detect_path(entry.target)?
+    if kind is .Directory || kind is .Zip {
+        browser_show(mut b, entry.target, "")?
+        return
+    }
+    browser_show(mut b, entry.target, "")?
+}
+
+pub fn browser_back(mut b: Browser) needs { std.sys.Fs } fails { Error } {
+    if let_pop(mut b)? {
+        return
+    }
+    if !b.zip_entry.is_empty() {
+        browser_show(mut b, b.path.clone(), "")?
+        return
+    }
+    if !b.part.is_empty() {
+        browser_show(mut b, b.path.clone(), "")?
+        return
+    }
+    let parent = parent_path(b.path)
+    if parent != b.path {
+        browser_show(mut b, parent, "")?
+    }
+}
+
+priv fn let_pop(mut b: Browser) -> bool needs { std.sys.Fs } fails { Error } {
+    let prev = b.history.try_pop()
+    if prev is .Some(place) {
+        if !place.part.is_empty() {
+            browser_show_part(mut b, place.path, place.part)?
+        } else {
+            browser_show(mut b, place.path, place.zip_entry)?
+        }
+        b.cursor = clamp_cursor(place.cursor, b.entries.len())
+        b.scroll = place.scroll
+        keep_cursor_visible(mut b)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn push_history(mut b: Browser) {
+    b.history.push(NavPlace {
+        path: b.path.clone(),
+        zip_entry: b.zip_entry.clone(),
+        part: b.part.clone(),
+        cursor: b.cursor,
+        scroll: b.scroll,
+    })
+}
+
+priv fn browser_show(mut b: Browser, path: str, zip_entry: str) needs { std.sys.Fs } fails { Error } {
+    b.path = path.clone()
+    b.zip_entry = zip_entry.clone()
+    b.part = ""
+    b.scroll = 0
+    b.cursor = 0
+    b.entries.clear()
+    b.body = ""
+    if !zip_entry.is_empty() {
+        let data = read_all(path)?
+        let nested = Options { entry: zip_entry.clone(), ..clone_opts(b.opts) }
+        let out = std.bytes.Bytes.new()
+        render_zip_bytes(path, data, nested, mut out)?
+        b.body = out.to_str() ?? lossy(out.view_of())
+        b.listing = false
+        b.status = file_status()
+        return
+    }
+    let kind = detect_path(path)?
+    if kind is .Directory {
+        b.entries = list_dir_nav(path)?
+        b.listing = true
+        b.status = listing_status()
+        b.body = listing_body(b)
+        return
+    }
+    if kind is .Zip {
+        b.entries = list_zip_nav(path)?
+        b.listing = true
+        b.status = listing_status()
+        b.body = listing_body(b)
+        return
+    }
+    if kind is .Pdf {
+        b.entries = list_pdf_nav(path)?
+        b.listing = true
+        b.status = listing_status()
+        b.body = listing_body(b)
+        return
+    }
+    if kind is .Pptx {
+        b.entries = list_pptx_nav(path)?
+        b.listing = true
+        b.status = listing_status()
+        b.body = listing_body(b)
+        return
+    }
+    if kind is .Odp {
+        b.entries = list_odp_nav(path)?
+        b.listing = true
+        b.status = listing_status()
+        b.body = listing_body(b)
+        return
+    }
+    if kind is .Epub {
+        b.entries = list_epub_nav(path)?
+        b.listing = true
+        b.status = listing_status()
+        b.body = listing_body(b)
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    render_path(path, b.opts, mut out)?
+    b.body = out.to_str() ?? lossy(out.view_of())
+    b.listing = false
+    b.status = file_status()
+}
+
+pub fn listing_body(b: Browser) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..b.entries.len() {
+        if i == b.cursor {
+            out.push_str("> ")
+        } else {
+            out.push_str("  ")
+        }
+        out.push_str(b.entries[i].name)
+        if b.entries[i].is_dir && !b.entries[i].name.ends_with("/") {
+            out.push_byte('/')
+        }
+        out.push_byte('\n')
+    }
+    if b.entries.is_empty() {
+        out.push_str("(empty)\n")
+    }
+    out.to_str() ?? lossy(out.view_of())
+}
+
+pub fn listing_label(e: NavEntry) -> str {
+    let s = e.name.clone()
+    if e.is_dir && !e.name.ends_with("/") {
+        s.push("/")
+    }
+    s
+}
+
+priv fn keep_cursor_visible(mut b: Browser) {
+    if !b.listing {
+        return
+    }
+    if b.cursor < b.scroll {
+        b.scroll = b.cursor
+    }
+    if b.cursor >= b.scroll + 18 {
+        b.scroll = b.cursor - 17
+    }
+}
+
+priv fn clone_opts(o: Options) -> Options {
+    Options {
+        lines: o.lines,
+        all: o.all,
+        width: o.width,
+        color: o.color,
+        sheet: o.sheet.clone(),
+        entry: o.entry.clone(),
+        plain: o.plain,
+        preview: o.preview,
+        page: o.page,
+        pages: o.pages.clone(),
+        slide: o.slide,
+        notes: o.notes,
+        chapter: o.chapter,
+        depth: o.depth,
+    }
+}
+
+priv fn browser_show_part(mut b: Browser, path: str, part: str) needs { std.sys.Fs } fails { Error } {
+    b.path = path.clone()
+    b.zip_entry = ""
+    b.part = part.clone()
+    b.scroll = 0
+    b.listing = false
+    b.entries.clear()
+    let kind = detect_path(path)?
+    let data = read_all(path)?
+    let opts = clone_opts(b.opts)
+    if kind is .Pdf {
+        let n = std.num.parse_u64(part_number(part, "page:")) ?? 1
+        opts.page = n
+        opts.pages = ""
+        opts.all = true
+    }
+    if kind is .Pptx || kind is .Odp {
+        let n = std.num.parse_u64(part_number(part, "slide:")) ?? 1
+        opts.slide = n
+        opts.all = true
+        opts.plain = true
+    }
+    if kind is .Epub {
+        let n = std.num.parse_u64(part_number(part, "chapter:")) ?? 1
+        opts.chapter = n
+        opts.all = true
+        opts.plain = true
+    }
+    let out = std.bytes.Bytes.new()
+    render_bytes(path, data, kind, opts, mut out)?
+    b.body = out.to_str() ?? lossy(out.view_of())
+    b.status = file_status()
+}
+
+priv fn part_number(part: str, prefix: str) -> str {
+    if part.starts_with(prefix) {
+        let s = ""
+        s.push(part[prefix.len()..])
+        return s
+    }
+    part.clone()
+}
+
+pub fn list_pdf_nav(path: str) -> Vec<NavEntry> needs { std.sys.Fs } fails { Error } {
+    let data = read_all(path)?
+    let labels = pdf_page_labels(path, data)?
+    let entries = Vec.new()
+    for i in 0..labels.len() {
+        let target = "page:"
+        target.push_u64(i + 1)
+        entries.push(NavEntry { name: labels[i].clone(), target, is_dir: false })
+    }
+    entries
+}
+
+pub fn list_pptx_nav(path: str) -> Vec<NavEntry> needs { std.sys.Fs } fails { Error } {
+    let data = read_all(path)?
+    let labels = pptx_slide_labels(path, data)?
+    let entries = Vec.new()
+    for i in 0..labels.len() {
+        let target = "slide:"
+        target.push_u64(i + 1)
+        entries.push(NavEntry { name: labels[i].clone(), target, is_dir: false })
+    }
+    entries
+}
+
+pub fn list_odp_nav(path: str) -> Vec<NavEntry> needs { std.sys.Fs } fails { Error } {
+    let data = read_all(path)?
+    let labels = odp_slide_labels(path, data)?
+    let entries = Vec.new()
+    for i in 0..labels.len() {
+        let target = "slide:"
+        target.push_u64(i + 1)
+        entries.push(NavEntry { name: labels[i].clone(), target, is_dir: false })
+    }
+    entries
+}
+
+pub fn list_epub_nav(path: str) -> Vec<NavEntry> needs { std.sys.Fs } fails { Error } {
+    let data = read_all(path)?
+    let labels = epub_chapter_labels(path, data)?
+    let entries = Vec.new()
+    for i in 0..labels.len() {
+        let target = "chapter:"
+        target.push_u64(i + 1)
+        entries.push(NavEntry { name: labels[i].clone(), target, is_dir: false })
+    }
+    entries
+}

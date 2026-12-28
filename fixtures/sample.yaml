@@ -1,0 +1,12 @@
+name: Drishti
+readonly: true
+wave: 4
+formats:
+  - yaml
+  - toml
+  - xml
+limits:
+  ram: low
+  startup: fast
+tags: [viewer, readonly]
+meta: { lang: blood, license: local }

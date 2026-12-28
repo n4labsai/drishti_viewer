@@ -1,0 +1,530 @@
+namespace drishti
+
+pub fn render_rtf_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let parsed = parse_rtf(path, data)?
+    if !opts.plain {
+        header_line(mut out, path, .Rtf, "", opts.color)
+        if !parsed.title.is_empty() {
+            out.push_str("title: ")
+            out.push_str(parsed.title)
+            out.push_byte('\n')
+        }
+        if !parsed.author.is_empty() {
+            out.push_str("author: ")
+            out.push_str(parsed.author)
+            out.push_byte('\n')
+        }
+        if !parsed.title.is_empty() || !parsed.author.is_empty() {
+            out.push_byte('\n')
+        }
+    }
+    emit_capped(parsed.lines, opts, mut out)
+}
+
+struct RtfDoc {
+    title: str
+    author: str
+    lines: Vec<str>
+}
+
+struct RtfState {
+    depth: u64
+    skip_until: u64
+    skipping: bool
+    uc: u64
+    skip_chars: u64
+    codepage: u64
+    in_info: bool
+    info_depth: u64
+    capture: str
+    title: str
+    author: str
+    para: std.bytes.Bytes
+    cell: std.bytes.Bytes
+    row: Vec<str>
+    in_table: bool
+    pending_high: u64
+    lines: Vec<str>
+}
+
+priv fn parse_rtf(path: str, data: [u8]) -> RtfDoc fails { Error } {
+    let start = rtf_start(data)
+    if start + 5 > data.len() || data[start] != '{' || data[start + 1] != '\\' || data[start + 2] != 'r' || data[start + 3] != 't' || data[start + 4] != 'f' {
+        fail .Malformed { path: path.clone(), detail: "rtf is missing {\\rtf header" }
+    }
+    let st = RtfState {
+        depth: 0,
+        skip_until: 0,
+        skipping: false,
+        uc: 1,
+        skip_chars: 0,
+        codepage: 1252,
+        in_info: false,
+        info_depth: 0,
+        capture: "",
+        title: "",
+        author: "",
+        para: std.bytes.Bytes.new(),
+        cell: std.bytes.Bytes.new(),
+        row: [],
+        in_table: false,
+        pending_high: 0,
+        lines: [],
+    }
+    let i = start
+    while i < data.len() {
+        i = rtf_step(data, i, mut st)
+    }
+    if st.pending_high != 0 {
+        rtf_emit_cp(mut st, 0xfffd)
+        st.pending_high = 0
+    }
+    rtf_flush_para(mut st)
+    if st.depth != 0 {
+        fail .Malformed { path: path.clone(), detail: "rtf is truncated" }
+    }
+    RtfDoc { title: st.title.trim(), author: st.author.trim(), lines: st.lines }
+}
+
+priv fn rtf_start(data: [u8]) -> u64 {
+    let i: u64 = 0
+    if data.len() >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf {
+        i = 3
+    }
+    while i < data.len() && (data[i] == ' ' || data[i] == '\t' || data[i] == '\n' || data[i] == '\r') {
+        i += 1
+    }
+    i
+}
+
+priv fn rtf_step(data: [u8], i: u64, mut st: RtfState) -> u64 {
+    let b = data[i]
+    if b == '{' {
+        st.depth += 1
+        let next = i + 1
+        if !st.skipping {
+            let dest = rtf_group_dest(data, next)
+            if dest == "*" || rtf_skip_dest(dest) {
+                st.skipping = true
+                st.skip_until = st.depth
+            } else if dest == "info" {
+                st.in_info = true
+                st.info_depth = st.depth
+            } else if st.in_info {
+                if dest == "title" && st.title.is_empty() {
+                    st.capture = dest
+                } else if dest == "author" && st.author.is_empty() {
+                    st.capture = dest
+                } else if !dest.is_empty() {
+                    st.skipping = true
+                    st.skip_until = st.depth
+                }
+            }
+        }
+        return next
+    }
+    if b == '}' {
+        if st.skipping && st.depth == st.skip_until {
+            st.skipping = false
+            st.skip_until = 0
+        }
+        if st.capture == "title" || st.capture == "author" {
+            st.capture = ""
+        }
+        if st.in_info && st.depth == st.info_depth {
+            st.in_info = false
+            st.info_depth = 0
+        }
+        if st.depth > 0 {
+            st.depth -= 1
+        }
+        return i + 1
+    }
+    if st.skipping {
+        return i + 1
+    }
+    if st.skip_chars > 0 {
+        return rtf_skip_replacement(data, i, mut st)
+    }
+    if b == '\\' {
+        return rtf_control(data, i, mut st)
+    }
+    if b == '\r' || b == '\n' {
+        return i + 1
+    }
+    if st.in_info && st.capture.is_empty() {
+        return i + 1
+    }
+    rtf_emit_byte(mut st, b)
+    i + 1
+}
+
+priv fn rtf_group_dest(data: [u8], start: u64) -> str {
+    let i = start
+    while i < data.len() && (data[i] == ' ' || data[i] == '\t' || data[i] == '\n' || data[i] == '\r') {
+        i += 1
+    }
+    if i >= data.len() || data[i] != '\\' {
+        return ""
+    }
+    if i + 1 < data.len() && data[i + 1] == '*' {
+        return "*"
+    }
+    let word = rtf_read_word(data, i + 1)
+    word.0
+}
+
+priv fn rtf_skip_dest(word: str) -> bool {
+    word == "fonttbl" || word == "colortbl" || word == "stylesheet" || word == "pict" || word == "object" || word == "header" || word == "footer" || word == "headerl" || word == "headerr" || word == "headerf" || word == "footerl" || word == "footerr" || word == "footerf" || word == "footnote" || word == "listtable" || word == "listoverridetable" || word == "revtbl" || word == "generator" || word == "xmlnstbl" || word == "rsidtbl" || word == "latentstyles" || word == "datastore" || word == "themedata" || word == "colorschememapping" || word == "filetbl" || word == "userprops" || word == "mmathPr" || word == "field" || word == "shp" || word == "shpinst" || word == "background" || word == "pn" || word == "pntxta" || word == "pntxtb"
+}
+
+priv fn rtf_control(data: [u8], start: u64, mut st: RtfState) -> u64 {
+    if start + 1 >= data.len() {
+        return data.len()
+    }
+    let c = data[start + 1]
+    if c == '\'' {
+        return rtf_hex_escape(data, start, mut st)
+    }
+    if c == '\\' || c == '{' || c == '}' {
+        if !st.in_info || !st.capture.is_empty() {
+            rtf_emit_byte(mut st, c)
+        }
+        return start + 2
+    }
+    if c == '~' {
+        rtf_emit_byte(mut st, ' ')
+        return start + 2
+    }
+    if c == '_' || c == '-' {
+        rtf_emit_byte(mut st, '-')
+        return start + 2
+    }
+    if c == '*' {
+        return start + 2
+    }
+    if !rtf_is_alpha(c) {
+        return start + 2
+    }
+    let parsed = rtf_read_word(data, start + 1)
+    let word = parsed.0
+    let num = parsed.1
+    let has_num = parsed.2
+    let i = parsed.3
+    rtf_apply_word(mut st, word, num, has_num)
+    if word == "bin" && has_num && num > 0 {
+        let skip = num.to_u64()
+        if i + skip > data.len() {
+            return data.len()
+        }
+        return i + skip
+    }
+    i
+}
+
+priv fn rtf_read_word(data: [u8], start: u64) -> (str, i64, bool, u64) {
+    let buf = std.bytes.Bytes.new()
+    let i = start
+    while i < data.len() && rtf_is_alpha(data[i]) {
+        buf.push_byte(data[i])
+        i += 1
+    }
+    let word = buf.to_str() ?? lossy(buf.view_of())
+    let neg = false
+    let has_num = false
+    let num: i64 = 0
+    if i < data.len() && data[i] == '-' {
+        neg = true
+        i += 1
+    }
+    let digits = i
+    while i < data.len() && data[i] >= '0' && data[i] <= '9' {
+        has_num = true
+        num = num * 10 + (data[i] - '0').to_i64()
+        i += 1
+    }
+    if neg {
+        num = 0 - num
+    }
+    if !has_num && digits != i {
+        has_num = false
+    }
+    if i < data.len() && data[i] == ' ' {
+        i += 1
+    }
+    (word, num, has_num, i)
+}
+
+priv fn rtf_apply_word(mut st: RtfState, word: str, num: i64, has_num: bool) {
+    if word == "ansicpg" && has_num && num > 0 {
+        st.codepage = num.to_u64()
+        return
+    }
+    if word == "ansi" {
+        st.codepage = 1252
+        return
+    }
+    if word == "uc" && has_num && num >= 0 {
+        st.uc = num.to_u64()
+        return
+    }
+    if word == "u" && has_num {
+        rtf_emit_unicode(mut st, rtf_unicode_cp(num))
+        st.skip_chars = st.uc
+        return
+    }
+    if word == "bin" && has_num && num > 0 {
+        return
+    }
+    if st.in_info && st.capture.is_empty() {
+        return
+    }
+    if word == "par" || word == "line" || word == "page" || word == "sect" {
+        rtf_flush_para(mut st)
+        return
+    }
+    if word == "tab" {
+        rtf_emit_byte(mut st, '\t')
+        return
+    }
+    if word == "cell" {
+        rtf_end_cell(mut st)
+        return
+    }
+    if word == "row" {
+        rtf_end_row(mut st)
+        return
+    }
+    if word == "intbl" || word == "trowd" {
+        st.in_table = true
+        return
+    }
+    if word == "pard" {
+        if !st.in_table {
+            rtf_flush_para(mut st)
+        }
+        return
+    }
+    if word == "emdash" {
+        rtf_emit_cp(mut st, 8212)
+        return
+    }
+    if word == "endash" {
+        rtf_emit_cp(mut st, 8211)
+        return
+    }
+    if word == "bullet" {
+        rtf_emit_cp(mut st, 8226)
+        return
+    }
+    if word == "lquote" {
+        rtf_emit_byte(mut st, '\'')
+        return
+    }
+    if word == "rquote" {
+        rtf_emit_byte(mut st, '\'')
+        return
+    }
+    if word == "ldblquote" || word == "rdblquote" {
+        rtf_emit_byte(mut st, '"')
+    }
+}
+
+priv fn rtf_hex_escape(data: [u8], start: u64, mut st: RtfState) -> u64 {
+    if start + 3 >= data.len() {
+        return data.len()
+    }
+    let hi = rtf_hex(data[start + 2])
+    let lo = rtf_hex(data[start + 3])
+    if hi < 0 || lo < 0 {
+        return start + 2
+    }
+    let b = (hi * 16 + lo).to_u8()
+    if !st.in_info || !st.capture.is_empty() {
+        rtf_emit_byte(mut st, b)
+    }
+    start + 4
+}
+
+priv fn rtf_skip_replacement(data: [u8], i: u64, mut st: RtfState) -> u64 {
+    st.skip_chars -= 1
+    if data[i] == '\\' {
+        if i + 1 < data.len() && data[i + 1] == '\'' {
+            if i + 3 < data.len() {
+                return i + 4
+            }
+            return data.len()
+        }
+        if i + 1 < data.len() && rtf_is_alpha(data[i + 1]) {
+            let parsed = rtf_read_word(data, i + 1)
+            return parsed.3
+        }
+        if i + 1 < data.len() {
+            return i + 2
+        }
+        return data.len()
+    }
+    if data[i] == '{' || data[i] == '}' {
+        st.skip_chars += 1
+        return rtf_step_brace_only(data, i, mut st)
+    }
+    i + 1
+}
+
+priv fn rtf_step_brace_only(data: [u8], i: u64, mut st: RtfState) -> u64 {
+    let saved = st.skip_chars
+    st.skip_chars = 0
+    let next = rtf_step(data, i, mut st)
+    st.skip_chars = saved
+    next
+}
+
+priv fn rtf_unicode_cp(num: i64) -> u64 {
+    if num < 0 {
+        (num + 65536).to_u64()
+    } else {
+        num.to_u64()
+    }
+}
+
+priv fn rtf_emit_unicode(mut st: RtfState, cp: u64) {
+    if cp >= 55296 && cp <= 56319 {
+        if st.pending_high != 0 {
+            rtf_emit_cp(mut st, 0xfffd)
+        }
+        st.pending_high = cp
+        return
+    }
+    if cp >= 56320 && cp <= 57343 {
+        if st.pending_high != 0 {
+            let full = 65536 + (st.pending_high - 55296) * 1024 + (cp - 56320)
+            st.pending_high = 0
+            rtf_emit_cp(mut st, full)
+        } else {
+            rtf_emit_cp(mut st, 0xfffd)
+        }
+        return
+    }
+    if st.pending_high != 0 {
+        rtf_emit_cp(mut st, 0xfffd)
+        st.pending_high = 0
+    }
+    if cp >= 55296 && cp <= 57343 {
+        rtf_emit_cp(mut st, 0xfffd)
+        return
+    }
+    rtf_emit_cp(mut st, cp)
+}
+
+priv fn rtf_emit_byte(mut st: RtfState, b: u8) {
+    if st.pending_high != 0 {
+        rtf_emit_cp(mut st, 0xfffd)
+        st.pending_high = 0
+    }
+    if st.capture == "title" {
+        rtf_push_codepage(mut st.title, b, st.codepage)
+        return
+    }
+    if st.capture == "author" {
+        rtf_push_codepage(mut st.author, b, st.codepage)
+        return
+    }
+    if st.in_table {
+        rtf_push_codepage_bytes(mut st.cell, b, st.codepage)
+        return
+    }
+    rtf_push_codepage_bytes(mut st.para, b, st.codepage)
+}
+
+priv fn rtf_emit_cp(mut st: RtfState, cp: u64) {
+    let scalar = if cp > 0x10ffff || (cp >= 55296 && cp <= 57343) { 0xfffd } else { cp }
+    if st.capture == "title" {
+        st.title.push_scalar(scalar.to_u32())
+        return
+    }
+    if st.capture == "author" {
+        st.author.push_scalar(scalar.to_u32())
+        return
+    }
+    let tmp = ""
+    tmp.push_scalar(scalar.to_u32())
+    if st.in_table {
+        st.cell.push_str(tmp)
+        return
+    }
+    st.para.push_str(tmp)
+}
+
+priv fn rtf_push_codepage(mut s: str, b: u8, codepage: u64) {
+    if b < 128 {
+        s.push_byte(b)
+        return
+    }
+    if codepage == 1252 {
+        s.push_char(std.text.windows_1252_char(b))
+        return
+    }
+    s.push_scalar(b.to_u32())
+}
+
+priv fn rtf_push_codepage_bytes(mut buf: std.bytes.Bytes, b: u8, codepage: u64) {
+    if b < 128 {
+        buf.push_byte(b)
+        return
+    }
+    let tmp = ""
+    rtf_push_codepage(mut tmp, b, codepage)
+    buf.push_str(tmp)
+}
+
+priv fn rtf_flush_para(mut st: RtfState) {
+    if st.in_table {
+        return
+    }
+    let text = (st.para.to_str() ?? lossy(st.para.view_of())).trim()
+    st.para.clear()
+    if !text.is_empty() {
+        st.lines.push(text)
+    }
+}
+
+priv fn rtf_end_cell(mut st: RtfState) {
+    st.in_table = true
+    if st.cell.is_empty() && !st.para.is_empty() {
+        st.cell.push_bytes(st.para.view_of())
+        st.para.clear()
+    }
+    let text = (st.cell.to_str() ?? lossy(st.cell.view_of())).trim()
+    st.cell.clear()
+    st.row.push(text)
+}
+
+priv fn rtf_end_row(mut st: RtfState) {
+    if !st.cell.is_empty() {
+        rtf_end_cell(mut st)
+    }
+    if !st.row.is_empty() {
+        let line = std.text.join(st.row, " | ")
+        st.lines.push(line)
+    }
+    st.row = []
+    st.in_table = false
+    st.para.clear()
+}
+
+priv fn rtf_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn rtf_hex(b: u8) -> i64 {
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_i64()
+    }
+    if b >= 'a' && b <= 'f' {
+        return (b - 'a').to_i64() + 10
+    }
+    if b >= 'A' && b <= 'F' {
+        return (b - 'A').to_i64() + 10
+    }
+    0 - 1
+}

@@ -1,0 +1,102 @@
+namespace drishti
+
+pub struct GuiLayout {
+    pub win_w: u64
+    pub win_h: u64
+    pub sidebar_open: bool
+    pub sidebar_w: u64
+    pub viewer_x: u64
+    pub viewer_w: u64
+    pub body_h: u64
+    pub info_y: u64
+    pub info_h: u64
+    pub toggle_x: u64
+    pub toggle_y: u64
+    pub toggle_w: u64
+    pub toggle_h: u64
+    pub header_h: u64
+    pub toolbar_h: u64
+}
+
+pub fn gui_layout(win_w: u64, win_h: u64, sidebar_open: bool) -> GuiLayout {
+    let w = if win_w < 320 { 320 } else { win_w }
+    let h = if win_h < 240 { 240 } else { win_h }
+    let info_h = std.num.max(h * 5 / 100, 32)
+    let body_h = if h > info_h { h - info_h } else { h }
+    let sidebar_w = if sidebar_open { std.num.max(w * 15 / 100, 140) } else { 0 }
+    let viewer_x = sidebar_w
+    let viewer_w = if w > sidebar_w { w - sidebar_w } else { w }
+    GuiLayout {
+        win_w: w,
+        win_h: h,
+        sidebar_open,
+        sidebar_w,
+        viewer_x,
+        viewer_w,
+        body_h,
+        info_y: body_h,
+        info_h,
+        toggle_x: 10,
+        toggle_y: body_h + 6,
+        toggle_w: 28,
+        toggle_h: if info_h > 12 { info_h - 12 } else { 18 },
+        header_h: 44,
+        toolbar_h: 44,
+    }
+}
+
+pub fn gui_sidebar_row_h() -> u64 {
+    26
+}
+
+pub fn gui_line_h() -> u64 {
+    20
+}
+
+pub fn gui_hit_sidebar_row(layout: GuiLayout, y: u64, scroll: u64) -> Option<u64> {
+    if !layout.sidebar_open || y >= layout.body_h {
+        return .None
+    }
+    if y < layout.header_h {
+        return .None
+    }
+    let row = (y - layout.header_h) / gui_sidebar_row_h() + scroll
+    .Some(row)
+}
+
+pub fn gui_in_toggle(layout: GuiLayout, x: u64, y: u64) -> bool {
+    x >= layout.toggle_x && x < layout.toggle_x + layout.toggle_w && y >= layout.toggle_y && y < layout.toggle_y + layout.toggle_h
+}
+
+pub fn gui_in_sidebar_collapse(layout: GuiLayout, x: u64, y: u64) -> bool {
+    layout.sidebar_open && x + 36 >= layout.sidebar_w && x < layout.sidebar_w && y < layout.header_h
+}
+
+pub fn gui_in_sidebar(layout: GuiLayout, x: u64, y: u64) -> bool {
+    layout.sidebar_open && x < layout.sidebar_w && y < layout.body_h
+}
+
+pub fn gui_in_viewer(layout: GuiLayout, x: u64, y: u64) -> bool {
+    x >= layout.viewer_x && x < layout.win_w && y < layout.body_h
+}
+
+pub fn gui_pill_width(label: str) -> u64 {
+    display_width(label) * 8 + 20
+}
+
+pub fn gui_hit_pill(layout: GuiLayout, parts: Vec<str>, x: u64, y: u64) -> Option<u64> {
+    if parts.len() < 2 || y >= layout.toolbar_h || x < layout.viewer_x {
+        return .None
+    }
+    let px = layout.viewer_x + 168
+    let i: u64 = 0
+    while i < parts.len() {
+        let w = gui_pill_width(parts[i])
+        if x >= px && x < px + w {
+            return .Some(i)
+        }
+        px += w + 8
+        i += 1
+    }
+    .None
+}

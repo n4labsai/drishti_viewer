@@ -1,0 +1,1121 @@
+namespace drishti
+
+pub enum YamlNode {
+    Null
+    Bool(bool)
+    Num(str)
+    Text(str)
+    Seq(Vec<YamlNode>)
+    Map(Vec<YamlEntry>)
+}
+
+pub struct YamlEntry {
+    pub key: str
+    pub val: YamlNode
+}
+
+pub struct YamlDoc {
+    pub docs: Vec<YamlNode>
+}
+
+struct Yp {
+    src: str
+    i: u64
+    line: u64
+    depth: u64
+}
+
+pub fn render_yaml_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let src = decode_config_text(path, data, "yaml")?
+    let parsed = try {
+        parse_yaml(src)?
+    } catch {
+        ParseFail { line, detail } => {
+            render_config_fallback(path, data, .Yaml, opts, line, detail, mut out)
+            return
+        }
+    }
+    if !opts.plain {
+        let extra = human_size(data.len())
+        if parsed.docs.len() > 1 {
+            extra = ""
+            extra.push_u64(parsed.docs.len())
+            extra.push(" documents, ")
+            extra.push(human_size(data.len()))
+        }
+        header_line(mut out, path, .Yaml, extra, opts.color)
+    }
+    let cap = line_budget(opts)
+    let emitted: u64 = 0
+    for d in 0..parsed.docs.len() {
+        if parsed.docs.len() > 1 {
+            if !emit_ready(cap, mut emitted) {
+                write_truncated(cap, mut out)
+                return
+            }
+            ansi(mut out, "1;34", "---", opts.color && !opts.plain)
+            out.push_byte('\n')
+        }
+        render_yaml_node(parsed.docs[d], 0, opts, cap, mut emitted, mut out)
+        if cap > 0 && emitted >= cap {
+            write_truncated(emitted, mut out)
+            return
+        }
+    }
+}
+
+pub fn parse_yaml(src: str) -> YamlDoc fails { ParseFail } {
+    let p = Yp { src: src.clone(), i: skip_bom_at(src), line: 1, depth: 0 }
+    yp_skip_blank(mut p)
+    let docs = Vec.new()
+    while !yp_eof(p) {
+        if yp_at_doc_start(p) {
+            yp_consume_doc_mark(mut p)
+            yp_skip_blank(mut p)
+        }
+        if yp_eof(p) {
+            break
+        }
+        if yp_at_doc_end(p) {
+            yp_consume_doc_mark(mut p)
+            yp_skip_blank(mut p)
+            continue
+        }
+        let node = yp_parse_node(mut p, 0)?
+        docs.push(node)
+        yp_skip_blank(mut p)
+        if yp_at_doc_end(p) {
+            yp_consume_doc_mark(mut p)
+            yp_skip_blank(mut p)
+        }
+        if !yp_eof(p) && !yp_at_doc_start(p) && !yp_at_doc_end(p) {
+            fail ParseFail { line: p.line, detail: "unexpected content after document" }
+        }
+    }
+    if docs.is_empty() {
+        docs.push(.Null)
+    }
+    YamlDoc { docs }
+}
+
+priv fn render_yaml_node(node: YamlNode, indent: u64, opts: Options, cap: u64, mut emitted: u64, mut out: std.bytes.Bytes) {
+    let color = opts.color && !opts.plain
+    match node {
+        .Null => {
+            if !emit_ready(cap, mut emitted) {
+                return
+            }
+            write_indent_n(indent, mut out)
+            ansi(mut out, "33", "null", color)
+            out.push_byte('\n')
+        },
+        .Bool(v) => {
+            if !emit_ready(cap, mut emitted) {
+                return
+            }
+            write_indent_n(indent, mut out)
+            if v {
+                ansi(mut out, "33", "true", color)
+            } else {
+                ansi(mut out, "33", "false", color)
+            }
+            out.push_byte('\n')
+        },
+        .Num(text) => {
+            if !emit_ready(cap, mut emitted) {
+                return
+            }
+            write_indent_n(indent, mut out)
+            ansi(mut out, "33", text, color)
+            out.push_byte('\n')
+        },
+        .Text(text) => {
+            render_yaml_text(text, indent, color, cap, mut emitted, mut out)
+        },
+        .Seq(items) => {
+            if items.is_empty() {
+                if !emit_ready(cap, mut emitted) {
+                    return
+                }
+                write_indent_n(indent, mut out)
+                ansi(mut out, "37", "[]", color)
+                out.push_byte('\n')
+                return
+            }
+            if !emit_ready(cap, mut emitted) {
+                return
+            }
+            write_indent_n(indent, mut out)
+            ansi(mut out, "37", "[", color)
+            out.push_byte('\n')
+            for item in items {
+                render_yaml_node(item, indent + 1, opts, cap, mut emitted, mut out)
+                if cap > 0 && emitted >= cap {
+                    return
+                }
+            }
+            if !emit_ready(cap, mut emitted) {
+                return
+            }
+            write_indent_n(indent, mut out)
+            ansi(mut out, "37", "]", color)
+            out.push_byte('\n')
+        },
+        .Map(pairs) => {
+            if pairs.is_empty() {
+                if !emit_ready(cap, mut emitted) {
+                    return
+                }
+                write_indent_n(indent, mut out)
+                ansi(mut out, "37", "{}", color)
+                out.push_byte('\n')
+                return
+            }
+            if !emit_ready(cap, mut emitted) {
+                return
+            }
+            write_indent_n(indent, mut out)
+            ansi(mut out, "37", "{", color)
+            out.push_byte('\n')
+            for pair in pairs {
+                render_yaml_pair(pair, indent + 1, opts, cap, mut emitted, mut out)
+                if cap > 0 && emitted >= cap {
+                    return
+                }
+            }
+            if !emit_ready(cap, mut emitted) {
+                return
+            }
+            write_indent_n(indent, mut out)
+            ansi(mut out, "37", "}", color)
+            out.push_byte('\n')
+        },
+    }
+}
+
+priv fn render_yaml_pair(pair: YamlEntry, indent: u64, opts: Options, cap: u64, mut emitted: u64, mut out: std.bytes.Bytes) {
+    let color = opts.color && !opts.plain
+    match pair.val {
+        .Map(_) | .Seq(_) => {
+            if !emit_ready(cap, mut emitted) {
+                return
+            }
+            write_indent_n(indent, mut out)
+            ansi(mut out, "35", pair.key, color)
+            ansi(mut out, "37", ":", color)
+            out.push_byte('\n')
+            render_yaml_node(pair.val, indent + 1, opts, cap, mut emitted, mut out)
+        },
+        .Text(text) => {
+            if text.contains("\n") {
+                if !emit_ready(cap, mut emitted) {
+                    return
+                }
+                write_indent_n(indent, mut out)
+                ansi(mut out, "35", pair.key, color)
+                ansi(mut out, "37", ":", color)
+                out.push_byte('\n')
+                render_yaml_text(text, indent + 1, color, cap, mut emitted, mut out)
+            } else {
+                if !emit_ready(cap, mut emitted) {
+                    return
+                }
+                write_indent_n(indent, mut out)
+                ansi(mut out, "35", pair.key, color)
+                ansi(mut out, "37", ": ", color)
+                ansi(mut out, "32", yaml_quote(text), color)
+                out.push_byte('\n')
+            }
+        },
+        .Null => {
+            if !emit_ready(cap, mut emitted) {
+                return
+            }
+            write_indent_n(indent, mut out)
+            ansi(mut out, "35", pair.key, color)
+            ansi(mut out, "37", ": ", color)
+            ansi(mut out, "33", "null", color)
+            out.push_byte('\n')
+        },
+        .Bool(v) => {
+            if !emit_ready(cap, mut emitted) {
+                return
+            }
+            write_indent_n(indent, mut out)
+            ansi(mut out, "35", pair.key, color)
+            ansi(mut out, "37", ": ", color)
+            if v {
+                ansi(mut out, "33", "true", color)
+            } else {
+                ansi(mut out, "33", "false", color)
+            }
+            out.push_byte('\n')
+        },
+        .Num(text) => {
+            if !emit_ready(cap, mut emitted) {
+                return
+            }
+            write_indent_n(indent, mut out)
+            ansi(mut out, "35", pair.key, color)
+            ansi(mut out, "37", ": ", color)
+            ansi(mut out, "33", text, color)
+            out.push_byte('\n')
+        },
+    }
+}
+
+priv fn render_yaml_text(text: str, indent: u64, color: bool, cap: u64, mut emitted: u64, mut out: std.bytes.Bytes) {
+    if !text.contains("\n") {
+        if !emit_ready(cap, mut emitted) {
+            return
+        }
+        write_indent_n(indent, mut out)
+        ansi(mut out, "32", yaml_quote(text), color)
+        out.push_byte('\n')
+        return
+    }
+    let lines = text.split("\n")
+    let last = lines.len()
+    if last > 0 && lines[last - 1].is_empty() {
+        last -= 1
+    }
+    for i in 0..last {
+        if !emit_ready(cap, mut emitted) {
+            return
+        }
+        write_indent_n(indent, mut out)
+        ansi(mut out, "32", lines[i], color)
+        out.push_byte('\n')
+    }
+}
+
+priv fn yaml_quote(text: str) -> str {
+    let s = "\""
+    s.push(text)
+    s.push("\"")
+    s
+}
+
+priv fn emit_ready(cap: u64, mut emitted: u64) -> bool {
+    if cap > 0 && emitted >= cap {
+        return false
+    }
+    emitted += 1
+    true
+}
+
+priv fn write_truncated(n: u64, mut out: std.bytes.Bytes) {
+    out.push_str("... truncated at ")
+    out.push_str(push_u64_str(n))
+    out.push_str(" lines (pass --all)\n")
+}
+
+priv fn yp_eof(p: Yp) -> bool {
+    p.i >= p.src.len()
+}
+
+priv fn yp_peek(p: Yp) -> u8 {
+    if p.i >= p.src.len() {
+        0
+    } else {
+        p.src.byte(p.i)
+    }
+}
+
+priv fn yp_bump(mut p: Yp) {
+    if p.i >= p.src.len() {
+        return
+    }
+    if p.src.byte(p.i) == '\n' {
+        p.line += 1
+    }
+    p.i = utf8_advance(p.src, p.i)
+}
+
+priv fn yp_skip_inline(mut p: Yp) {
+    while !yp_eof(p) {
+        let b = yp_peek(p)
+        if b == ' ' || b == '\t' {
+            yp_bump(mut p)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn yp_skip_blank(mut p: Yp) {
+    loop {
+        yp_skip_inline(mut p)
+        if yp_eof(p) {
+            return
+        }
+        let b = yp_peek(p)
+        if b == '\n' || b == '\r' {
+            yp_bump(mut p)
+            continue
+        }
+        if b == '#' {
+            yp_skip_comment(mut p)
+            continue
+        }
+        return
+    }
+}
+
+priv fn yp_skip_comment(mut p: Yp) {
+    while !yp_eof(p) && yp_peek(p) != '\n' {
+        yp_bump(mut p)
+    }
+}
+
+priv fn yp_line_start(p: Yp) -> u64 {
+    let i = p.i
+    while i > 0 && p.src.byte(i - 1) != '\n' {
+        i -= 1
+    }
+    i
+}
+
+priv fn yp_indent(p: Yp) -> u64 fails { ParseFail } {
+    let start = yp_line_start(p)
+    let n: u64 = 0
+    let i = start
+    while i < p.src.len() {
+        let b = p.src.byte(i)
+        if b == ' ' {
+            n += 1
+            i += 1
+            continue
+        }
+        if b == '\t' {
+            fail ParseFail { line: line_of_offset(p.src, i), detail: "tab indentation is not allowed" }
+        }
+        break
+    }
+    n
+}
+
+priv fn yp_at_line_content(mut p: Yp) -> bool {
+    yp_skip_inline(mut p)
+    if yp_eof(p) {
+        return false
+    }
+    let b = yp_peek(p)
+    b != '\n' && b != '\r' && b != '#'
+}
+
+priv fn yp_at_doc_start(p: Yp) -> bool {
+    let start = yp_line_start(p)
+    if start + 3 > p.src.len() {
+        return false
+    }
+    if p.src.byte(start) != '-' || p.src.byte(start + 1) != '-' || p.src.byte(start + 2) != '-' {
+        return false
+    }
+    if start + 3 == p.src.len() {
+        return true
+    }
+    let b = p.src.byte(start + 3)
+    b == '\n' || b == '\r' || b == ' ' || b == '\t'
+}
+
+priv fn yp_at_doc_end(p: Yp) -> bool {
+    let start = yp_line_start(p)
+    if start + 3 > p.src.len() {
+        return false
+    }
+    p.src.byte(start) == '.' && p.src.byte(start + 1) == '.' && p.src.byte(start + 2) == '.'
+}
+
+priv fn yp_consume_doc_mark(mut p: Yp) {
+    p.i = yp_line_start(p)
+    while !yp_eof(p) && yp_peek(p) != '\n' {
+        yp_bump(mut p)
+    }
+}
+
+priv fn yp_parse_node(mut p: Yp, min_indent: u64) -> YamlNode fails { ParseFail } {
+    if p.depth > 64 {
+        fail ParseFail { line: p.line, detail: "nesting exceeds 64 levels" }
+    }
+    p.depth += 1
+    yp_skip_blank(mut p)
+    if yp_eof(p) || yp_at_doc_start(p) || yp_at_doc_end(p) {
+        p.depth -= 1
+        return .Null
+    }
+    let indent = yp_indent(p)?
+    if indent < min_indent {
+        p.depth -= 1
+        return .Null
+    }
+    yp_goto_content(mut p)?
+    let node = if yp_is_seq_entry(p) {
+        yp_parse_seq(mut p, indent)?
+    } else {
+        if yp_looks_map(p) {
+            yp_parse_map(mut p, indent)?
+        } else {
+            yp_parse_value(mut p, indent)?
+        }
+    }
+    p.depth -= 1
+    node
+}
+
+priv fn yp_goto_content(mut p: Yp) fails { ParseFail } {
+    let start = yp_line_start(p)
+    p.i = start
+    while !yp_eof(p) {
+        let b = yp_peek(p)
+        if b == ' ' {
+            yp_bump(mut p)
+            continue
+        }
+        if b == '\t' {
+            fail ParseFail { line: p.line, detail: "tab indentation is not allowed" }
+        }
+        break
+    }
+}
+
+priv fn yp_is_seq_entry(p: Yp) -> bool {
+    if yp_peek(p) != '-' {
+        return false
+    }
+    if p.i + 1 >= p.src.len() {
+        return true
+    }
+    let b = p.src.byte(p.i + 1)
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn yp_looks_map(p: Yp) -> bool {
+    let i = p.i
+    if i >= p.src.len() {
+        return false
+    }
+    let b = p.src.byte(i)
+    if b == '[' || b == '{' || b == '|' || b == '>' || b == '"' || b == '\'' {
+        return false
+    }
+    let quote: u8 = 0
+    while i < p.src.len() {
+        let c = p.src.byte(i)
+        if c == '\n' || c == '\r' {
+            return false
+        }
+        if quote != 0 {
+            if quote == '"' && c == '\\' && i + 1 < p.src.len() {
+                i += 2
+                continue
+            }
+            if c == quote {
+                quote = 0
+            }
+            i += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            quote = c
+            i += 1
+            continue
+        }
+        if c == '#' && i > p.i && (p.src.byte(i - 1) == ' ' || p.src.byte(i - 1) == '\t') {
+            return false
+        }
+        if c == ':' {
+            if i + 1 >= p.src.len() {
+                return true
+            }
+            let n = p.src.byte(i + 1)
+            if n == ' ' || n == '\t' || n == '\n' || n == '\r' {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn yp_parse_seq(mut p: Yp, indent: u64) -> YamlNode fails { ParseFail } {
+    let items = Vec.new()
+    loop {
+        yp_skip_blank(mut p)
+        if yp_eof(p) || yp_at_doc_start(p) || yp_at_doc_end(p) {
+            break
+        }
+        let here = yp_indent(p)?
+        if here < indent {
+            break
+        }
+        if here > indent {
+            fail ParseFail { line: p.line, detail: "unexpected indent in sequence" }
+        }
+        yp_goto_content(mut p)?
+        if !yp_is_seq_entry(p) {
+            break
+        }
+        yp_bump(mut p)
+        yp_skip_inline(mut p)
+        if !yp_at_line_content(mut p) {
+            yp_skip_comment(mut p)
+            yp_skip_blank(mut p)
+            if !yp_eof(p) && !yp_at_doc_start(p) && yp_indent(p)? > indent {
+                items.push(yp_parse_node(mut p, indent + 1)?)
+            } else {
+                items.push(.Null)
+            }
+            continue
+        }
+        if yp_looks_map(p) {
+            let key_indent = p.i - yp_line_start(p)
+            items.push(yp_parse_seq_map(mut p, key_indent)?)
+            continue
+        }
+        items.push(yp_parse_value(mut p, indent)?)
+    }
+    .Seq(items)
+}
+
+priv fn yp_parse_seq_map(mut p: Yp, key_indent: u64) -> YamlNode fails { ParseFail } {
+    let pairs = Vec.new()
+    let first = true
+    loop {
+        if !first {
+            yp_skip_blank(mut p)
+            if yp_eof(p) || yp_at_doc_start(p) || yp_at_doc_end(p) {
+                break
+            }
+            let here = yp_indent(p)?
+            if here != key_indent {
+                break
+            }
+            yp_goto_content(mut p)?
+            if yp_is_seq_entry(p) || !yp_looks_map(p) {
+                break
+            }
+        }
+        first = false
+        let key = yp_parse_key(mut p)?
+        yp_skip_inline(mut p)
+        if yp_peek(p) != ':' {
+            fail ParseFail { line: p.line, detail: "expected ':' after key" }
+        }
+        yp_bump(mut p)
+        yp_skip_inline(mut p)
+        let val = if !yp_at_line_content(mut p) {
+            yp_skip_comment(mut p)
+            yp_skip_blank(mut p)
+            if !yp_eof(p) && !yp_at_doc_start(p) && !yp_at_doc_end(p) && yp_indent(p)? > key_indent {
+                yp_parse_node(mut p, key_indent + 1)?
+            } else {
+                YamlNode.Null
+            }
+        } else {
+            yp_parse_value(mut p, key_indent)?
+        }
+        pairs.push(YamlEntry { key, val })
+    }
+    .Map(pairs)
+}
+
+priv fn yp_parse_map(mut p: Yp, indent: u64) -> YamlNode fails { ParseFail } {
+    let pairs = Vec.new()
+    loop {
+        yp_skip_blank(mut p)
+        if yp_eof(p) || yp_at_doc_start(p) || yp_at_doc_end(p) {
+            break
+        }
+        let here = yp_indent(p)?
+        if here < indent {
+            break
+        }
+        if here > indent {
+            fail ParseFail { line: p.line, detail: "unexpected indent in mapping" }
+        }
+        yp_goto_content(mut p)?
+        if yp_is_seq_entry(p) {
+            break
+        }
+        if !yp_looks_map(p) {
+            fail ParseFail { line: p.line, detail: "expected mapping key" }
+        }
+        let key = yp_parse_key(mut p)?
+        yp_skip_inline(mut p)
+        if yp_peek(p) != ':' {
+            fail ParseFail { line: p.line, detail: "expected ':' after key" }
+        }
+        yp_bump(mut p)
+        yp_skip_inline(mut p)
+        let val = if !yp_at_line_content(mut p) {
+            yp_skip_comment(mut p)
+            yp_skip_blank(mut p)
+            if !yp_eof(p) && !yp_at_doc_start(p) && !yp_at_doc_end(p) && yp_indent(p)? > indent {
+                yp_parse_node(mut p, indent + 1)?
+            } else {
+                YamlNode.Null
+            }
+        } else {
+            yp_parse_value(mut p, indent)?
+        }
+        pairs.push(YamlEntry { key, val })
+    }
+    .Map(pairs)
+}
+
+priv fn yp_parse_key(mut p: Yp) -> str fails { ParseFail } {
+    yp_skip_inline(mut p)
+    let b = yp_peek(p)
+    if b == '"' || b == '\'' {
+        return yp_parse_quoted(mut p)?
+    }
+    let start = p.i
+    while !yp_eof(p) {
+        let c = yp_peek(p)
+        if c == ':' {
+            if p.i + 1 >= p.src.len() {
+                break
+            }
+            let n = p.src.byte(p.i + 1)
+            if n == ' ' || n == '\t' || n == '\n' || n == '\r' {
+                break
+            }
+        }
+        if c == '\n' || c == '\r' || c == '#' {
+            break
+        }
+        yp_bump(mut p)
+    }
+    let key = slice_owned(p.src, start, p.i).trim()
+    if key.is_empty() {
+        fail ParseFail { line: p.line, detail: "empty mapping key" }
+    }
+    key
+}
+
+priv fn yp_parse_value(mut p: Yp, parent_indent: u64) -> YamlNode fails { ParseFail } {
+    yp_skip_tags(mut p)
+    yp_skip_inline(mut p)
+    let b = yp_peek(p)
+    if b == '|' || b == '>' {
+        return yp_parse_block_scalar(mut p, parent_indent)?
+    }
+    if b == '[' || b == '{' {
+        let node = yp_parse_flow(mut p)?
+        yp_finish_line(mut p)?
+        return node
+    }
+    if b == '"' || b == '\'' {
+        let text = yp_parse_quoted(mut p)?
+        yp_finish_line(mut p)?
+        return yaml_scalar(move text, true)
+    }
+    if b == '&' || b == '*' {
+        yp_skip_anchor(mut p)
+        yp_skip_inline(mut p)
+        if yp_at_line_content(mut p) {
+            return yp_parse_value(mut p, parent_indent)?
+        }
+        yp_finish_line(mut p)?
+        return .Null
+    }
+    let start = p.i
+    while !yp_eof(p) {
+        let c = yp_peek(p)
+        if c == '\n' || c == '\r' {
+            break
+        }
+        if c == '#' && p.i > start && (p.src.byte(p.i - 1) == ' ' || p.src.byte(p.i - 1) == '\t') {
+            break
+        }
+        yp_bump(mut p)
+    }
+    let text = slice_owned(p.src, start, p.i).trim()
+    yp_finish_line(mut p)?
+    yaml_scalar(move text, false)
+}
+
+priv fn yp_finish_line(mut p: Yp) fails { ParseFail } {
+    yp_skip_inline(mut p)
+    if yp_peek(p) == '#' {
+        yp_skip_comment(mut p)
+    }
+    if yp_eof(p) {
+        return
+    }
+    let b = yp_peek(p)
+    if b == '\n' || b == '\r' {
+        return
+    }
+    fail ParseFail { line: p.line, detail: "unexpected trailing content" }
+}
+
+priv fn yp_skip_tags(mut p: Yp) {
+    yp_skip_inline(mut p)
+    while yp_peek(p) == '!' {
+        while !yp_eof(p) {
+            let b = yp_peek(p)
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+                break
+            }
+            yp_bump(mut p)
+        }
+        yp_skip_inline(mut p)
+    }
+}
+
+priv fn yp_skip_anchor(mut p: Yp) {
+    yp_bump(mut p)
+    while !yp_eof(p) {
+        let b = yp_peek(p)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ',' || b == ']' || b == '}' {
+            break
+        }
+        yp_bump(mut p)
+    }
+}
+
+priv fn yp_parse_quoted(mut p: Yp) -> str fails { ParseFail } {
+    let q = yp_peek(p)
+    let start_line = p.line
+    yp_bump(mut p)
+    let out = ""
+    while !yp_eof(p) {
+        let b = yp_peek(p)
+        if q == '\'' {
+            if b == '\'' {
+                yp_bump(mut p)
+                if yp_peek(p) == '\'' {
+                    out.push("'")
+                    yp_bump(mut p)
+                    continue
+                }
+                return out
+            }
+            out.push(slice_owned(p.src, p.i, utf8_advance(p.src, p.i)))
+            yp_bump(mut p)
+            continue
+        }
+        if b == '\\' {
+            yp_bump(mut p)
+            if yp_eof(p) {
+                break
+            }
+            let e = yp_peek(p)
+            match e {
+                'n' => out.push("\n"),
+                't' => out.push("\t"),
+                'r' => out.push("\r"),
+                '"' => out.push("\""),
+                '\\' => out.push("\\"),
+                '/' => out.push("/"),
+                '0' => out.push(""),
+                _ => out.push(slice_owned(p.src, p.i, utf8_advance(p.src, p.i))),
+            }
+            yp_bump(mut p)
+            continue
+        }
+        if b == '"' {
+            yp_bump(mut p)
+            return out
+        }
+        if b == '\n' {
+            out.push(" ")
+            yp_bump(mut p)
+            yp_skip_inline(mut p)
+            continue
+        }
+        out.push(slice_owned(p.src, p.i, utf8_advance(p.src, p.i)))
+        yp_bump(mut p)
+    }
+    fail ParseFail { line: start_line, detail: "unclosed quoted scalar" }
+}
+
+priv fn yp_parse_block_scalar(mut p: Yp, parent_indent: u64) -> YamlNode fails { ParseFail } {
+    let folded = yp_peek(p) == '>'
+    yp_bump(mut p)
+    let chomp: u8 = 'c'
+    if yp_peek(p) == '-' {
+        chomp = '-'
+        yp_bump(mut p)
+    } else {
+        if yp_peek(p) == '+' {
+            chomp = '+'
+            yp_bump(mut p)
+        }
+    }
+    while is_ascii_digit(yp_peek(p)) {
+        yp_bump(mut p)
+    }
+    yp_skip_inline(mut p)
+    if yp_peek(p) == '#' {
+        yp_skip_comment(mut p)
+    }
+    if yp_peek(p) == '\r' {
+        yp_bump(mut p)
+    }
+    if yp_peek(p) == '\n' {
+        yp_bump(mut p)
+    }
+    let lines = Vec.new()
+    let content_indent: u64 = 0
+    loop {
+        if yp_eof(p) {
+            break
+        }
+        let start = p.i
+        let ind: u64 = 0
+        while p.i < p.src.len() && p.src.byte(p.i) == ' ' {
+            ind += 1
+            p.i += 1
+        }
+        if p.i < p.src.len() && p.src.byte(p.i) == '\t' {
+            fail ParseFail { line: p.line, detail: "tab indentation is not allowed" }
+        }
+        let blank = p.i >= p.src.len() || p.src.byte(p.i) == '\n' || p.src.byte(p.i) == '\r'
+        if !blank && ind <= parent_indent {
+            p.i = start
+            break
+        }
+        if content_indent == 0 && !blank {
+            content_indent = ind
+        }
+        let take = if content_indent > 0 && ind >= content_indent {
+            content_indent
+        } else {
+            ind
+        }
+        p.i = start + take
+        let line_from = p.i
+        while !yp_eof(p) && yp_peek(p) != '\n' && yp_peek(p) != '\r' {
+            yp_bump(mut p)
+        }
+        lines.push(slice_owned(p.src, line_from, p.i))
+        if yp_peek(p) == '\r' {
+            yp_bump(mut p)
+        }
+        if yp_peek(p) == '\n' {
+            yp_bump(mut p)
+        }
+    }
+    let text = fold_block(lines, folded, chomp)
+    .Text(text)
+}
+
+priv fn fold_block(lines: Vec<str>, folded: bool, chomp: u8) -> str {
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 {
+            if folded {
+                if lines[i].is_empty() || lines[i - 1].is_empty() {
+                    out.push("\n")
+                } else {
+                    out.push(" ")
+                }
+            } else {
+                out.push("\n")
+            }
+        }
+        out.push(lines[i])
+    }
+    if chomp == '+' {
+        out.push("\n")
+        return out
+    }
+    if chomp == '-' {
+        return trim_trailing_nl(out)
+    }
+    if out.is_empty() {
+        return out
+    }
+    let trimmed = trim_trailing_nl(out)
+    trimmed.push("\n")
+    trimmed
+}
+
+priv fn trim_trailing_nl(s: str) -> str {
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == '\n' || s.byte(end - 1) == '\r') {
+        end -= 1
+    }
+    slice_owned(s, 0, end)
+}
+
+priv fn yaml_scalar(move text: str, quoted: bool) -> YamlNode {
+    if quoted {
+        return .Text(move text)
+    }
+    if text.is_empty() || text == "~" || text == "null" || text == "Null" || text == "NULL" {
+        return .Null
+    }
+    if text == "true" || text == "True" || text == "TRUE" {
+        return .Bool(true)
+    }
+    if text == "false" || text == "False" || text == "FALSE" {
+        return .Bool(false)
+    }
+    if yaml_is_number(text) {
+        return .Num(move text)
+    }
+    .Text(move text)
+}
+
+priv fn yaml_is_number(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let as_int = try {
+        let _ = std.num.parse_i64(text)?
+        true
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => false,
+    }
+    if as_int {
+        return true
+    }
+    try {
+        let _ = std.num.parse_f64(text)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+priv fn yp_parse_flow(mut p: Yp) -> YamlNode fails { ParseFail } {
+    yp_skip_flow_ws(mut p)
+    let b = yp_peek(p)
+    if b == '[' {
+        return yp_parse_flow_seq(mut p)?
+    }
+    if b == '{' {
+        return yp_parse_flow_map(mut p)?
+    }
+    yp_parse_flow_scalar(mut p)?
+}
+
+priv fn yp_skip_flow_ws(mut p: Yp) {
+    loop {
+        if yp_eof(p) {
+            return
+        }
+        let b = yp_peek(p)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            yp_bump(mut p)
+            continue
+        }
+        if b == '#' {
+            yp_skip_comment(mut p)
+            continue
+        }
+        return
+    }
+}
+
+priv fn yp_parse_flow_seq(mut p: Yp) -> YamlNode fails { ParseFail } {
+    yp_bump(mut p)
+    let items = Vec.new()
+    yp_skip_flow_ws(mut p)
+    if yp_peek(p) == ']' {
+        yp_bump(mut p)
+        return .Seq(items)
+    }
+    loop {
+        items.push(yp_parse_flow(mut p)?)
+        yp_skip_flow_ws(mut p)
+        if yp_peek(p) == ',' {
+            yp_bump(mut p)
+            yp_skip_flow_ws(mut p)
+            if yp_peek(p) == ']' {
+                yp_bump(mut p)
+                return .Seq(items)
+            }
+            continue
+        }
+        if yp_peek(p) == ']' {
+            yp_bump(mut p)
+            return .Seq(items)
+        }
+        fail ParseFail { line: p.line, detail: "expected ',' or ']' in flow sequence" }
+    }
+}
+
+priv fn yp_parse_flow_map(mut p: Yp) -> YamlNode fails { ParseFail } {
+    yp_bump(mut p)
+    let pairs = Vec.new()
+    yp_skip_flow_ws(mut p)
+    if yp_peek(p) == '}' {
+        yp_bump(mut p)
+        return .Map(pairs)
+    }
+    loop {
+        let key = yp_parse_flow_key(mut p)?
+        yp_skip_flow_ws(mut p)
+        if yp_peek(p) != ':' {
+            fail ParseFail { line: p.line, detail: "expected ':' in flow mapping" }
+        }
+        yp_bump(mut p)
+        yp_skip_flow_ws(mut p)
+        let val = if yp_peek(p) == ',' || yp_peek(p) == '}' {
+            YamlNode.Null
+        } else {
+            yp_parse_flow(mut p)?
+        }
+        pairs.push(YamlEntry { key, val })
+        yp_skip_flow_ws(mut p)
+        if yp_peek(p) == ',' {
+            yp_bump(mut p)
+            yp_skip_flow_ws(mut p)
+            if yp_peek(p) == '}' {
+                yp_bump(mut p)
+                return .Map(pairs)
+            }
+            continue
+        }
+        if yp_peek(p) == '}' {
+            yp_bump(mut p)
+            return .Map(pairs)
+        }
+        fail ParseFail { line: p.line, detail: "expected ',' or '}' in flow mapping" }
+    }
+}
+
+priv fn yp_parse_flow_key(mut p: Yp) -> str fails { ParseFail } {
+    yp_skip_flow_ws(mut p)
+    if yp_peek(p) == '"' || yp_peek(p) == '\'' {
+        return yp_parse_quoted(mut p)?
+    }
+    let start = p.i
+    while !yp_eof(p) {
+        let b = yp_peek(p)
+        if b == ':' || b == ',' || b == '}' || b == ']' || b == '\n' {
+            break
+        }
+        yp_bump(mut p)
+    }
+    let key = slice_owned(p.src, start, p.i).trim()
+    if key.is_empty() {
+        fail ParseFail { line: p.line, detail: "empty flow key" }
+    }
+    key
+}
+
+priv fn yp_parse_flow_scalar(mut p: Yp) -> YamlNode fails { ParseFail } {
+    yp_skip_flow_ws(mut p)
+    if yp_peek(p) == '"' || yp_peek(p) == '\'' {
+        let text = yp_parse_quoted(mut p)?
+        return yaml_scalar(move text, true)
+    }
+    let start = p.i
+    while !yp_eof(p) {
+        let b = yp_peek(p)
+        if b == ',' || b == ']' || b == '}' || b == '\n' || b == '\r' {
+            break
+        }
+        if b == '#' && p.i > start && (p.src.byte(p.i - 1) == ' ' || p.src.byte(p.i - 1) == '\t') {
+            break
+        }
+        yp_bump(mut p)
+    }
+    yaml_scalar(slice_owned(p.src, start, p.i).trim(), false)
+}

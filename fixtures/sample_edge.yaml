@@ -1,0 +1,23 @@
+# edge-case YAML for Drishti
+---
+title: "Quoted: value"
+plain: hello world
+folded: >
+  folded line one
+  folded line two
+literal: |
+  keep
+  newlines
+empty: ~
+flag: false
+count: 12
+nested:
+  - name: Ada
+    role: math
+  - name: Grace
+    role: navy
+flow: [one, two, {k: v}]
+...
+---
+second: document
+unicode: दृष्टि

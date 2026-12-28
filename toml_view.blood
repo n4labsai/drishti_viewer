@@ -1,0 +1,689 @@
+namespace drishti
+
+pub enum TomlVal {
+    Str(str)
+    Num(str)
+    Bool(bool)
+    Time(str)
+    Array(Vec<TomlVal>)
+    Table(Vec<TomlEntry>)
+}
+
+pub struct TomlEntry {
+    pub key: str
+    pub val: TomlVal
+}
+
+pub struct TomlTable {
+    pub name: str
+    pub array: bool
+    pub entries: Vec<TomlEntry>
+}
+
+pub struct TomlDoc {
+    pub tables: Vec<TomlTable>
+}
+
+struct Tp {
+    src: str
+    i: u64
+    line: u64
+}
+
+pub fn render_toml_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let src = decode_config_text(path, data, "toml")?
+    let parsed = try {
+        parse_toml(src)?
+    } catch {
+        ParseFail { line, detail } => {
+            render_config_fallback(path, data, .Toml, opts, line, detail, mut out)
+            return
+        }
+    }
+    if !opts.plain {
+        let extra = ""
+        extra.push_u64(parsed.tables.len())
+        extra.push(" tables, ")
+        extra.push(human_size(data.len()))
+        header_line(mut out, path, .Toml, extra, opts.color)
+    }
+    let cap = line_budget(opts)
+    let emitted: u64 = 0
+    let color = opts.color && !opts.plain
+    for t in 0..parsed.tables.len() {
+        let table = parsed.tables[t]
+        if t > 0 || !table.name.is_empty() {
+            if cap > 0 && emitted >= cap {
+                write_toml_trunc(emitted, mut out)
+                return
+            }
+            if t > 0 {
+                out.push_byte('\n')
+                emitted += 1
+            }
+            if !table.name.is_empty() {
+                if cap > 0 && emitted >= cap {
+                    write_toml_trunc(emitted, mut out)
+                    return
+                }
+                if table.array {
+                    ansi(mut out, "1;34", "[[", color)
+                    ansi(mut out, "1;34", table.name, color)
+                    ansi(mut out, "1;34", "]]", color)
+                } else {
+                    ansi(mut out, "1;34", "[", color)
+                    ansi(mut out, "1;34", table.name, color)
+                    ansi(mut out, "1;34", "]", color)
+                }
+                out.push_byte('\n')
+                emitted += 1
+            }
+        }
+        render_toml_entries(table.entries, 0, opts, cap, mut emitted, mut out)
+        if cap > 0 && emitted >= cap {
+            write_toml_trunc(emitted, mut out)
+            return
+        }
+    }
+}
+
+pub fn parse_toml(src: str) -> TomlDoc fails { ParseFail } {
+    let p = Tp { src: src.clone(), i: skip_bom_at(src), line: 1 }
+    let tables = Vec.new()
+    tables.push(TomlTable { name: "", array: false, entries: [] })
+    let current: u64 = 0
+    loop {
+        tp_skip_ws_comments(mut p)
+        if tp_eof(p) {
+            break
+        }
+        if tp_peek(p) == '[' {
+            let table = tp_parse_table_header(mut p)?
+            tables.push(table)
+            current = tables.len() - 1
+            continue
+        }
+        let entry = tp_parse_entry(mut p)?
+        tables[current].entries.push(entry)
+    }
+    TomlDoc { tables }
+}
+
+priv fn render_toml_entries(entries: Vec<TomlEntry>, indent: u64, opts: Options, cap: u64, mut emitted: u64, mut out: std.bytes.Bytes) {
+    let color = opts.color && !opts.plain
+    for entry in entries {
+        match entry.val {
+            .Table(inner) => {
+                if cap > 0 && emitted >= cap {
+                    return
+                }
+                write_indent_n(indent, mut out)
+                ansi(mut out, "35", entry.key, color)
+                ansi(mut out, "37", " = ", color)
+                ansi(mut out, "37", "{", color)
+                out.push_byte('\n')
+                emitted += 1
+                render_toml_entries(inner, indent + 1, opts, cap, mut emitted, mut out)
+                if cap > 0 && emitted >= cap {
+                    return
+                }
+                write_indent_n(indent, mut out)
+                ansi(mut out, "37", "}", color)
+                out.push_byte('\n')
+                emitted += 1
+            },
+            .Array(items) => {
+                if toml_array_is_table(items) {
+                    if cap > 0 && emitted >= cap {
+                        return
+                    }
+                    write_indent_n(indent, mut out)
+                    ansi(mut out, "35", entry.key, color)
+                    ansi(mut out, "37", " = [", color)
+                    out.push_byte('\n')
+                    emitted += 1
+                    for item in items {
+                        render_toml_value(item, indent + 1, opts, cap, mut emitted, mut out)
+                    }
+                    if cap > 0 && emitted >= cap {
+                        return
+                    }
+                    write_indent_n(indent, mut out)
+                    ansi(mut out, "37", "]", color)
+                    out.push_byte('\n')
+                    emitted += 1
+                } else {
+                    if cap > 0 && emitted >= cap {
+                        return
+                    }
+                    write_indent_n(indent, mut out)
+                    ansi(mut out, "35", entry.key, color)
+                    ansi(mut out, "37", " = ", color)
+                    render_toml_inline(entry.val, color, mut out)
+                    out.push_byte('\n')
+                    emitted += 1
+                }
+            },
+            _ => {
+                if cap > 0 && emitted >= cap {
+                    return
+                }
+                write_indent_n(indent, mut out)
+                ansi(mut out, "35", entry.key, color)
+                ansi(mut out, "37", " = ", color)
+                render_toml_inline(entry.val, color, mut out)
+                out.push_byte('\n')
+                emitted += 1
+            },
+        }
+    }
+}
+
+priv fn render_toml_value(val: TomlVal, indent: u64, opts: Options, cap: u64, mut emitted: u64, mut out: std.bytes.Bytes) {
+    match val {
+        .Table(entries) => {
+            render_toml_entries(entries, indent, opts, cap, mut emitted, mut out)
+        },
+        _ => {
+            if cap > 0 && emitted >= cap {
+                return
+            }
+            write_indent_n(indent, mut out)
+            render_toml_inline(val, opts.color && !opts.plain, mut out)
+            out.push_byte('\n')
+            emitted += 1
+        },
+    }
+}
+
+priv fn render_toml_inline(val: TomlVal, color: bool, mut out: std.bytes.Bytes) {
+    match val {
+        .Str(text) => {
+            ansi(mut out, "32", toml_quote(text), color)
+        },
+        .Num(text) => {
+            ansi(mut out, "33", text, color)
+        },
+        .Bool(v) => {
+            if v {
+                ansi(mut out, "33", "true", color)
+            } else {
+                ansi(mut out, "33", "false", color)
+            }
+        },
+        .Time(text) => {
+            ansi(mut out, "33", text, color)
+        },
+        .Array(items) => {
+            ansi(mut out, "37", "[", color)
+            for i in 0..items.len() {
+                if i > 0 {
+                    ansi(mut out, "37", ", ", color)
+                }
+                render_toml_inline(items[i], color, mut out)
+            }
+            ansi(mut out, "37", "]", color)
+        },
+        .Table(entries) => {
+            ansi(mut out, "37", "{ ", color)
+            for i in 0..entries.len() {
+                if i > 0 {
+                    ansi(mut out, "37", ", ", color)
+                }
+                ansi(mut out, "35", entries[i].key, color)
+                ansi(mut out, "37", " = ", color)
+                render_toml_inline(entries[i].val, color, mut out)
+            }
+            ansi(mut out, "37", " }", color)
+        },
+    }
+}
+
+priv fn toml_array_is_table(items: Vec<TomlVal>) -> bool {
+    if items.is_empty() {
+        return false
+    }
+    match items[0] {
+        .Table(_) => true,
+        _ => false,
+    }
+}
+
+priv fn toml_quote(text: str) -> str {
+    let s = "\""
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '"' {
+            s.push("\\\"")
+            i += 1
+            continue
+        }
+        if b == '\\' {
+            s.push("\\\\")
+            i += 1
+            continue
+        }
+        if b == '\n' {
+            s.push("\\n")
+            i += 1
+            continue
+        }
+        let next = utf8_advance(text, i)
+        s.push(slice_owned(text, i, next))
+        i = next
+    }
+    s.push("\"")
+    s
+}
+
+priv fn write_toml_trunc(n: u64, mut out: std.bytes.Bytes) {
+    out.push_str("... truncated at ")
+    out.push_str(push_u64_str(n))
+    out.push_str(" lines (pass --all)\n")
+}
+
+priv fn tp_eof(p: Tp) -> bool {
+    p.i >= p.src.len()
+}
+
+priv fn tp_peek(p: Tp) -> u8 {
+    if p.i >= p.src.len() {
+        0
+    } else {
+        p.src.byte(p.i)
+    }
+}
+
+priv fn tp_bump(mut p: Tp) {
+    if p.i >= p.src.len() {
+        return
+    }
+    if p.src.byte(p.i) == '\n' {
+        p.line += 1
+    }
+    p.i = utf8_advance(p.src, p.i)
+}
+
+priv fn tp_skip_inline(mut p: Tp) {
+    while tp_peek(p) == ' ' || tp_peek(p) == '\t' {
+        tp_bump(mut p)
+    }
+}
+
+priv fn tp_skip_ws_comments(mut p: Tp) {
+    loop {
+        tp_skip_inline(mut p)
+        if tp_eof(p) {
+            return
+        }
+        let b = tp_peek(p)
+        if b == '\n' || b == '\r' {
+            tp_bump(mut p)
+            continue
+        }
+        if b == '#' {
+            while !tp_eof(p) && tp_peek(p) != '\n' {
+                tp_bump(mut p)
+            }
+            continue
+        }
+        return
+    }
+}
+
+priv fn tp_parse_table_header(mut p: Tp) -> TomlTable fails { ParseFail } {
+    tp_bump(mut p)
+    let array = false
+    if tp_peek(p) == '[' {
+        array = true
+        tp_bump(mut p)
+    }
+    tp_skip_inline(mut p)
+    let name = tp_parse_dotted_key(mut p)?
+    tp_skip_inline(mut p)
+    if tp_peek(p) != ']' {
+        fail ParseFail { line: p.line, detail: "expected ']' after table name" }
+    }
+    tp_bump(mut p)
+    if array {
+        if tp_peek(p) != ']' {
+            fail ParseFail { line: p.line, detail: "expected ']]' after array table name" }
+        }
+        tp_bump(mut p)
+    }
+    tp_skip_inline(mut p)
+    if tp_peek(p) == '#' {
+        while !tp_eof(p) && tp_peek(p) != '\n' {
+            tp_bump(mut p)
+        }
+    }
+    if !tp_eof(p) && tp_peek(p) != '\n' && tp_peek(p) != '\r' {
+        fail ParseFail { line: p.line, detail: "unexpected content after table header" }
+    }
+    TomlTable { name, array, entries: [] }
+}
+
+priv fn tp_parse_entry(mut p: Tp) -> TomlEntry fails { ParseFail } {
+    let key = tp_parse_dotted_key(mut p)?
+    tp_skip_inline(mut p)
+    if tp_peek(p) != '=' {
+        fail ParseFail { line: p.line, detail: "expected '=' after key" }
+    }
+    tp_bump(mut p)
+    tp_skip_inline(mut p)
+    let val = tp_parse_value(mut p)?
+    tp_skip_inline(mut p)
+    if tp_peek(p) == '#' {
+        while !tp_eof(p) && tp_peek(p) != '\n' {
+            tp_bump(mut p)
+        }
+    }
+    if !tp_eof(p) && tp_peek(p) != '\n' && tp_peek(p) != '\r' {
+        fail ParseFail { line: p.line, detail: "unexpected content after value" }
+    }
+    TomlEntry { key, val }
+}
+
+priv fn tp_parse_dotted_key(mut p: Tp) -> str fails { ParseFail } {
+    let key = tp_parse_key_part(mut p)?
+    loop {
+        tp_skip_inline(mut p)
+        if tp_peek(p) != '.' {
+            break
+        }
+        tp_bump(mut p)
+        tp_skip_inline(mut p)
+        key.push(".")
+        key.push(tp_parse_key_part(mut p)?)
+    }
+    key
+}
+
+priv fn tp_parse_key_part(mut p: Tp) -> str fails { ParseFail } {
+    if tp_peek(p) == '"' || tp_peek(p) == '\'' {
+        return tp_parse_string(mut p)?
+    }
+    let start = p.i
+    while !tp_eof(p) {
+        let b = tp_peek(p)
+        if is_ascii_alpha(b) || is_ascii_digit(b) || b == '_' || b == '-' {
+            tp_bump(mut p)
+        } else {
+            break
+        }
+    }
+    if p.i == start {
+        fail ParseFail { line: p.line, detail: "expected key" }
+    }
+    slice_owned(p.src, start, p.i)
+}
+
+priv fn tp_parse_value(mut p: Tp) -> TomlVal fails { ParseFail } {
+    tp_skip_inline(mut p)
+    let b = tp_peek(p)
+    if b == '"' || b == '\'' {
+        return .Str(tp_parse_string(mut p)?)
+    }
+    if b == '[' {
+        return tp_parse_array(mut p)?
+    }
+    if b == '{' {
+        return tp_parse_inline_table(mut p)?
+    }
+    if b == 't' || b == 'f' {
+        return tp_parse_bool(mut p)?
+    }
+    tp_parse_number_or_time(mut p)?
+}
+
+priv fn tp_parse_bool(mut p: Tp) -> TomlVal fails { ParseFail } {
+    if tp_starts(p, "true") {
+        tp_advance_n(mut p, 4)
+        return .Bool(true)
+    }
+    if tp_starts(p, "false") {
+        tp_advance_n(mut p, 5)
+        return .Bool(false)
+    }
+    fail ParseFail { line: p.line, detail: "expected boolean" }
+}
+
+priv fn tp_parse_array(mut p: Tp) -> TomlVal fails { ParseFail } {
+    tp_bump(mut p)
+    let items = Vec.new()
+    loop {
+        tp_skip_array_ws(mut p)
+        if tp_peek(p) == ']' {
+            tp_bump(mut p)
+            return .Array(items)
+        }
+        items.push(tp_parse_value(mut p)?)
+        tp_skip_array_ws(mut p)
+        if tp_peek(p) == ',' {
+            tp_bump(mut p)
+            continue
+        }
+        if tp_peek(p) == ']' {
+            tp_bump(mut p)
+            return .Array(items)
+        }
+        fail ParseFail { line: p.line, detail: "expected ',' or ']' in array" }
+    }
+}
+
+priv fn tp_parse_inline_table(mut p: Tp) -> TomlVal fails { ParseFail } {
+    tp_bump(mut p)
+    let entries = Vec.new()
+    tp_skip_inline(mut p)
+    if tp_peek(p) == '}' {
+        tp_bump(mut p)
+        return .Table(entries)
+    }
+    loop {
+        tp_skip_inline(mut p)
+        let key = tp_parse_dotted_key(mut p)?
+        tp_skip_inline(mut p)
+        if tp_peek(p) != '=' {
+            fail ParseFail { line: p.line, detail: "expected '=' in inline table" }
+        }
+        tp_bump(mut p)
+        let val = tp_parse_value(mut p)?
+        entries.push(TomlEntry { key, val })
+        tp_skip_inline(mut p)
+        if tp_peek(p) == ',' {
+            tp_bump(mut p)
+            tp_skip_inline(mut p)
+            if tp_peek(p) == '}' {
+                tp_bump(mut p)
+                return .Table(entries)
+            }
+            continue
+        }
+        if tp_peek(p) == '}' {
+            tp_bump(mut p)
+            return .Table(entries)
+        }
+        fail ParseFail { line: p.line, detail: "expected ',' or '}' in inline table" }
+    }
+}
+
+priv fn tp_skip_array_ws(mut p: Tp) {
+    loop {
+        if tp_eof(p) {
+            return
+        }
+        let b = tp_peek(p)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            tp_bump(mut p)
+            continue
+        }
+        if b == '#' {
+            while !tp_eof(p) && tp_peek(p) != '\n' {
+                tp_bump(mut p)
+            }
+            continue
+        }
+        return
+    }
+}
+
+priv fn tp_parse_string(mut p: Tp) -> str fails { ParseFail } {
+    let q = tp_peek(p)
+    let multi = p.i + 2 < p.src.len() && p.src.byte(p.i + 1) == q && p.src.byte(p.i + 2) == q
+    if multi {
+        tp_bump(mut p)
+        tp_bump(mut p)
+        tp_bump(mut p)
+        if tp_peek(p) == '\n' {
+            tp_bump(mut p)
+        } else {
+            if tp_peek(p) == '\r' {
+                tp_bump(mut p)
+                if tp_peek(p) == '\n' {
+                    tp_bump(mut p)
+                }
+            }
+        }
+        return tp_parse_string_body(mut p, q, true)?
+    }
+    tp_bump(mut p)
+    tp_parse_string_body(mut p, q, false)?
+}
+
+priv fn tp_parse_string_body(mut p: Tp, q: u8, multi: bool) -> str fails { ParseFail } {
+    let start_line = p.line
+    let out = ""
+    while !tp_eof(p) {
+        if multi && tp_peek(p) == q && p.i + 2 < p.src.len() && p.src.byte(p.i + 1) == q && p.src.byte(p.i + 2) == q {
+            tp_bump(mut p)
+            tp_bump(mut p)
+            tp_bump(mut p)
+            return out
+        }
+        let b = tp_peek(p)
+        if !multi && (b == '\n' || b == '\r') {
+            fail ParseFail { line: p.line, detail: "unclosed string" }
+        }
+        if !multi && b == q {
+            tp_bump(mut p)
+            return out
+        }
+        if q == '\'' {
+            out.push(slice_owned(p.src, p.i, utf8_advance(p.src, p.i)))
+            tp_bump(mut p)
+            continue
+        }
+        if b == '\\' {
+            tp_bump(mut p)
+            if multi && (tp_peek(p) == '\n' || tp_peek(p) == '\r') {
+                if tp_peek(p) == '\r' {
+                    tp_bump(mut p)
+                }
+                if tp_peek(p) == '\n' {
+                    tp_bump(mut p)
+                }
+                tp_skip_inline(mut p)
+                continue
+            }
+            if tp_eof(p) {
+                break
+            }
+            let e = tp_peek(p)
+            match e {
+                'n' => out.push("\n"),
+                't' => out.push("\t"),
+                'r' => out.push("\r"),
+                '"' => out.push("\""),
+                '\\' => out.push("\\"),
+                'b' => out.push(""),
+                'f' => out.push(""),
+                _ => out.push(slice_owned(p.src, p.i, utf8_advance(p.src, p.i))),
+            }
+            tp_bump(mut p)
+            continue
+        }
+        out.push(slice_owned(p.src, p.i, utf8_advance(p.src, p.i)))
+        tp_bump(mut p)
+    }
+    fail ParseFail { line: start_line, detail: "unclosed string" }
+}
+
+priv fn tp_parse_number_or_time(mut p: Tp) -> TomlVal fails { ParseFail } {
+    let start = p.i
+    while !tp_eof(p) {
+        let b = tp_peek(p)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '#' || b == ',' || b == ']' || b == '}' {
+            break
+        }
+        tp_bump(mut p)
+    }
+    let text = slice_owned(p.src, start, p.i)
+    if text.is_empty() {
+        fail ParseFail { line: p.line, detail: "expected value" }
+    }
+    if toml_is_time(text) {
+        return .Time(text)
+    }
+    if toml_is_number(text) {
+        return .Num(text)
+    }
+    fail ParseFail { line: p.line, detail: "invalid value" }
+}
+
+priv fn toml_is_time(text: str) -> bool {
+    if text.len() >= 8 && text.byte(2) == ':' {
+        return true
+    }
+    if text.len() >= 10 && text.byte(4) == '-' && text.byte(7) == '-' {
+        return true
+    }
+    false
+}
+
+priv fn toml_is_number(text: str) -> bool {
+    let t = text.replace("_", "")
+    if t.starts_with("0x") || t.starts_with("0o") || t.starts_with("0b") || t.starts_with("+0x") || t.starts_with("-0x") {
+        return t.len() > 2
+    }
+    if t == "inf" || t == "+inf" || t == "-inf" || t == "nan" || t == "+nan" || t == "-nan" {
+        return true
+    }
+    let as_int = try {
+        let _ = std.num.parse_i64(t)?
+        true
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => false,
+    }
+    if as_int {
+        return true
+    }
+    try {
+        let _ = std.num.parse_f64(t)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+priv fn tp_starts(p: Tp, word: str) -> bool {
+    if p.i + word.len() > p.src.len() {
+        return false
+    }
+    for k in 0..word.len() {
+        if p.src.byte(p.i + k) != word.byte(k) {
+            return false
+        }
+    }
+    if p.i + word.len() == p.src.len() {
+        return true
+    }
+    let b = p.src.byte(p.i + word.len())
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '#' || b == ',' || b == ']' || b == '}'
+}
+
+priv fn tp_advance_n(mut p: Tp, n: u64) {
+    for _ in 0..n {
+        tp_bump(mut p)
+    }
+}

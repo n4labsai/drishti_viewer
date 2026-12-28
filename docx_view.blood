@@ -1,0 +1,277 @@
+namespace drishti
+
+pub fn render_docx_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let archive = open_ooxml(path, data, "docx")?
+    if zip.Archive.find(archive, "word/document.xml") is .None {
+        fail .Malformed { path: path.clone(), detail: "docx is missing word/document.xml" }
+    }
+    let core = ooxml_text_opt(path, archive, "docProps/core.xml")
+    let title = ooxml_core_prop(core, "title")
+    let author = ooxml_core_prop(core, "creator")
+    let body = ooxml_text(path, archive, "word/document.xml")?
+    let numbering = load_docx_numbering(ooxml_text_opt(path, archive, "word/numbering.xml"))
+    let rendered = render_docx_xml(path, body, numbering)?
+    let words = word_count(rendered.plain)
+    if !opts.plain {
+        let extra = ""
+        extra.push_u64(words)
+        extra.push(" words")
+        header_line(mut out, path, .Docx, extra, opts.color)
+        if !title.is_empty() {
+            out.push_str("title: ")
+            out.push_str(title)
+            out.push_byte('\n')
+        }
+        if !author.is_empty() {
+            out.push_str("author: ")
+            out.push_str(author)
+            out.push_byte('\n')
+        }
+        out.push_str("words: ")
+        let n = ""
+        n.push_u64(words)
+        out.push_str(n)
+        out.push_byte('\n')
+        out.push_byte('\n')
+    }
+    emit_capped(rendered.lines, opts, mut out)
+}
+
+struct DocxRender {
+    lines: Vec<str>
+    plain: str
+}
+
+priv fn render_docx_xml(path: str, markup: str, numbering: Map<str, str>) -> DocxRender fails { Error } {
+    let lines = Vec.new()
+    let plain = ""
+    let para = ""
+    let style = ""
+    let in_t = false
+    let in_tbl = false
+    let row: Vec<str> = []
+    let cell = ""
+    let in_tc = false
+    let list_item = false
+    let num_id = ""
+    let counters = Map.new()
+    let table = Table.new()
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(markup))
+    scanner.finish()
+    try {
+        loop {
+            let step = scanner.next()?
+            match step {
+                .Token(tok) => {
+                    let buf = scanner.buffer()
+                    match tok.kind {
+                        .StartTag | .EmptyTag => {
+                            if ooxml_local_is(tok, buf, "p") {
+                                para = ""
+                                style = ""
+                                list_item = false
+                                num_id = ""
+                            }
+                            if ooxml_local_is(tok, buf, "pStyle") {
+                                style = ooxml_attr(tok, buf, "val") ?? ""
+                            }
+                            if ooxml_local_is(tok, buf, "numPr") {
+                                list_item = true
+                            }
+                            if ooxml_local_is(tok, buf, "numId") {
+                                num_id = ooxml_attr(tok, buf, "val") ?? ""
+                                if !num_id.is_empty() {
+                                    list_item = true
+                                }
+                            }
+                            if ooxml_local_is(tok, buf, "tbl") {
+                                in_tbl = true
+                                table = Table.new()
+                            }
+                            if ooxml_local_is(tok, buf, "tr") {
+                                row = []
+                            }
+                            if ooxml_local_is(tok, buf, "tc") {
+                                in_tc = true
+                                cell = ""
+                            }
+                            if ooxml_local_is(tok, buf, "t") {
+                                in_t = true
+                            }
+                            if ooxml_local_is(tok, buf, "tab") {
+                                para.push("\t")
+                            }
+                            if ooxml_local_is(tok, buf, "br") {
+                                para.push("\n")
+                            }
+                        },
+                        .EndTag => {
+                            if ooxml_local_is(tok, buf, "t") {
+                                in_t = false
+                            }
+                            if ooxml_local_is(tok, buf, "tc") {
+                                row.push(cell.clone())
+                                in_tc = false
+                            }
+                            if ooxml_local_is(tok, buf, "tr") {
+                                if table.headers.is_empty() {
+                                    table.headers = row.clone()
+                                } else {
+                                    table.rows.push(row.clone())
+                                }
+                            }
+                            if ooxml_local_is(tok, buf, "tbl") {
+                                let tmp = std.bytes.Bytes.new()
+                                render_table(table, 0, mut tmp)
+                                let block = tmp.to_str() ?? lossy(tmp.view_of())
+                                for line in block.lines() {
+                                    lines.push(line.clone())
+                                    plain.push(line)
+                                    plain.push("\n")
+                                }
+                                in_tbl = false
+                            }
+                            if ooxml_local_is(tok, buf, "p") && !in_tbl {
+                                let line = format_docx_para(style, list_item, num_id, numbering, mut counters, para)
+                                if !line.is_empty() {
+                                    lines.push(line.clone())
+                                    plain.push(line)
+                                    plain.push("\n")
+                                } else {
+                                    lines.push("")
+                                }
+                            }
+                            if ooxml_local_is(tok, buf, "p") && in_tc {
+                                if !cell.is_empty() && !para.is_empty() {
+                                    cell.push(" ")
+                                }
+                                cell.push(para)
+                            }
+                        },
+                        .Text | .Cdata => {
+                            if in_t {
+                                para.push(xml.decode(tok.content(buf)))
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                .NeedMore => break,
+                .Eof => break,
+            }
+        }
+    } catch {
+        xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => fail .Malformed { path: path.clone(), detail: "docx document xml failed" }
+    }
+    DocxRender { lines, plain }
+}
+
+priv fn format_docx_para(style: str, list_item: bool, num_id: str, numbering: Map<str, str>, mut counters: Map<str, u64>, para: str) -> str {
+    let text = para.trim()
+    if text.is_empty() {
+        return ""
+    }
+    if style.starts_with("Heading") || style.starts_with("heading") {
+        let s = "# "
+        s.push(text)
+        return s
+    }
+    if list_item {
+        let kind = numbering.lookup(num_id) ?? "bullet"
+        if kind == "decimal" {
+            let n = (counters.lookup(num_id) ?? 0) + 1
+            counters.insert(num_id.clone(), n)
+            let s = ""
+            s.push_u64(n)
+            s.push(". ")
+            s.push(text)
+            return s
+        }
+        let s = "- "
+        s.push(text)
+        return s
+    }
+    text.clone()
+}
+
+priv fn load_docx_numbering(markup: str) -> Map<str, str> {
+    let abstract_fmt = Map.new()
+    let num_to_abs = Map.new()
+    if markup.is_empty() {
+        return Map.new()
+    }
+    let current_abs = ""
+    let current_num = ""
+    try {
+        let scanner = xml.Scanner.new()
+        scanner.push(std.bytes.of_str(markup))
+        scanner.finish()
+        loop {
+            let step = scanner.next()?
+            match step {
+                .Token(tok) => {
+                    let buf = scanner.buffer()
+                    if tok.kind is .StartTag || tok.kind is .EmptyTag {
+                        if ooxml_local_is(tok, buf, "abstractNum") {
+                            current_abs = ooxml_attr(tok, buf, "abstractNumId") ?? ""
+                        }
+                        if ooxml_local_is(tok, buf, "numFmt") && !current_abs.is_empty() {
+                            let fmt = ooxml_attr(tok, buf, "val") ?? "bullet"
+                            if fmt == "bullet" {
+                                abstract_fmt.insert(current_abs.clone(), "bullet")
+                            } else {
+                                abstract_fmt.insert(current_abs.clone(), "decimal")
+                            }
+                        }
+                        if ooxml_local_is(tok, buf, "num") {
+                            current_num = ooxml_attr(tok, buf, "numId") ?? ""
+                        }
+                        if ooxml_local_is(tok, buf, "abstractNumId") && !current_num.is_empty() {
+                            let abs = ooxml_attr(tok, buf, "val") ?? ""
+                            if !abs.is_empty() {
+                                num_to_abs.insert(current_num.clone(), abs)
+                            }
+                        }
+                    }
+                    if tok.kind is .EndTag {
+                        if ooxml_local_is(tok, buf, "abstractNum") {
+                            current_abs = ""
+                        }
+                        if ooxml_local_is(tok, buf, "num") {
+                            current_num = ""
+                        }
+                    }
+                },
+                .NeedMore => break,
+                .Eof => break,
+            }
+        }
+    } catch {
+        xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => {
+            return Map.new()
+        }
+    }
+    let numbering = Map.new()
+    let keys = num_to_abs.keys_view()
+    for k in keys {
+        let abs = num_to_abs.lookup(k) ?? ""
+        let fmt = abstract_fmt.lookup(abs) ?? "bullet"
+        numbering.insert(k.clone(), fmt)
+    }
+    numbering
+}
+
+pub fn emit_capped(lines: Vec<str>, opts: Options, mut out: std.bytes.Bytes) {
+    let budget = line_budget(opts)
+    let emitted = 0
+    for line in lines {
+        if budget > 0 && emitted >= budget {
+            out.push_str("... truncated (pass --all)\n")
+            return
+        }
+        out.push_str(line)
+        out.push_byte('\n')
+        emitted += 1
+    }
+}

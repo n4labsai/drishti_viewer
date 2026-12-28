@@ -1,0 +1,180 @@
+namespace drishti
+
+fn render_wave4(path: str, opts: Options) -> str needs { std.sys.Fs } fails { Error, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    render_path(path, opts, mut out)?
+    out.to_str()?
+}
+
+test "detects yaml toml and xml by extension and sniff" {
+    assert detect("notes.yaml", b"name: x\n", false) == .Yaml
+    assert detect("notes.yml", b"name: x\n", false) == .Yaml
+    assert detect("Cargo.toml", b"name = \"x\"\n", false) == .Toml
+    assert detect("data.xml", b"<root/>", false) == .Xml
+    assert detect("schema.xsd", b"<xs:schema/>", false) == .Xml
+    assert detect("style.xsl", b"<xsl:stylesheet/>", false) == .Xml
+    assert detect("Info.plist", b"<plist/>", false) == .Xml
+    assert detect("app.csproj", b"<Project/>", false) == .Xml
+    assert detect("blob", b"<?xml version=\"1.0\"?><r/>", false) == .Xml
+    assert detect("blob", b"---\nname: x\n", false) == .Yaml
+    assert detect("data.json", b"{\"a\":1}", false) == .Json
+    assert detect("readme.md", b"---\ntitle: x\n", false) == .Markdown
+    assert detect("notes.txt", b"<?xml version=\"1.0\"?>", false) == .Text
+}
+
+test "detects wave 4 fixtures from disk" {
+    provide { std.sys.Host } {
+        assert detect_path("fixtures/sample.yaml")? == .Yaml
+        assert detect_path("fixtures/sample.toml")? == .Toml
+        assert detect_path("fixtures/sample.xml")? == .Xml
+        assert detect_path("fixtures/sample.plist")? == .Xml
+    }
+}
+
+test "yaml parser reads mappings sequences flow and scalars" {
+    let doc = parse_yaml("name: Drishti\nreadonly: true\nformats:\n  - yaml\n  - xml\nmeta: { lang: blood }\n")?
+    assert doc.docs.len() == 1
+    match doc.docs[0] {
+        .Map(pairs) => {
+            assert pairs.len() >= 3
+            assert pairs[0].key == "name"
+            match pairs[0].val {
+                .Text(v) => assert v == "Drishti",
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "yaml parser handles block scalars quotes and documents" {
+    let src = "---\nliteral: |\n  keep\n  newlines\nfolded: >\n  one\n  two\n---\nsecond: yes\n"
+    let doc = parse_yaml(src)?
+    assert doc.docs.len() == 2
+    match doc.docs[0] {
+        .Map(pairs) => {
+            assert pairs[0].key == "literal"
+            match pairs[0].val {
+                .Text(v) => assert v.contains("keep"),
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "yaml viewer renders a structured tree" {
+    provide { std.sys.Host } {
+        let text = render_wave4("fixtures/sample.yaml", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("[yaml]")
+        assert text.contains("name:")
+        assert text.contains("Drishti")
+        assert text.contains("formats:")
+        assert text.contains("yaml")
+        assert text.contains("limits:")
+    }
+}
+
+test "yaml edge fixture shows block scalars and second document" {
+    provide { std.sys.Host } {
+        let text = render_wave4("fixtures/sample_edge.yaml", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("Quoted: value")
+        assert text.contains("keep")
+        assert text.contains("newlines")
+        assert text.contains("Ada")
+        assert text.contains("second:")
+        assert text.contains("दृष्टि")
+    }
+}
+
+test "malformed yaml falls back with a line number" {
+    provide { std.sys.Host } {
+        let text = render_wave4("fixtures/malformed.yaml", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("parse error")
+        assert text.contains("line")
+        assert text.contains("broken indent")
+    }
+}
+
+test "toml parser reads tables arrays dotted keys and datetimes" {
+    let src = "title = \"Drishti\"\n[package]\nname = \"drishti\"\nmeta.lang = \"blood\"\nwhen = 1979-05-27T07:32:00Z\n[[plugin]]\nname = \"yaml\"\n"
+    let doc = parse_toml(src)?
+    assert doc.tables.len() >= 3
+    assert doc.tables[0].entries[0].key == "title"
+    assert doc.tables[1].name == "package"
+}
+
+test "toml viewer groups tables" {
+    provide { std.sys.Host } {
+        let text = render_wave4("fixtures/sample.toml", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("[toml]")
+        assert text.contains("title =")
+        assert text.contains("Drishti")
+        assert text.contains("[limits]")
+        assert text.contains("ram =")
+        assert text.contains("[owner]")
+    }
+}
+
+test "toml edge fixture shows arrays of tables and inline tables" {
+    provide { std.sys.Host } {
+        let text = render_wave4("fixtures/sample_edge.toml", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("[[plugin]]")
+        assert text.contains("1979-05-27T07:32:00Z")
+        assert text.contains("line one")
+        assert text.contains("city")
+        assert text.contains("Pune")
+        assert text.contains("meta.lang")
+    }
+}
+
+test "malformed toml falls back with a line number" {
+    provide { std.sys.Host } {
+        let text = render_wave4("fixtures/malformed.toml", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("parse error")
+        assert text.contains("broken")
+    }
+}
+
+test "xml parser reads elements attributes cdata and comments" {
+    let nodes = parse_xml_nodes("<?xml version=\"1.0\"?><root id=\"1\"><!--c--><item>hi &amp; there</item><raw><![CDATA[a<b]]></raw></root>")?
+    assert nodes.len() >= 1
+}
+
+test "xml viewer pretty prints and honors depth" {
+    provide { std.sys.Host } {
+        let text = render_wave4("fixtures/sample.xml", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("[xml]")
+        assert text.contains("<catalog")
+        assert text.contains("Wave 4")
+        assert text.contains("id=")
+        let deep = render_wave4("fixtures/sample_edge.xml", Options { color: false, all: true, depth: 2, ..Options.defaults() })?
+        assert deep.contains("CDATA")
+        assert deep.contains("a&b") || deep.contains("a&amp;b")
+        assert deep.contains("…")
+        assert !deep.contains("hidden-by-depth")
+    }
+}
+
+test "xml plist fixture is detected and rendered" {
+    provide { std.sys.Host } {
+        let text = render_wave4("fixtures/sample.plist", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("plist")
+        assert text.contains("Drishti")
+    }
+}
+
+test "malformed xml falls back with a line number" {
+    provide { std.sys.Host } {
+        let text = render_wave4("fixtures/malformed.xml", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("parse error")
+        assert text.contains("unclosed")
+    }
+}
+
+test "wave 4 viewers respect the line cap" {
+    provide { std.sys.Host } {
+        let text = render_wave4("fixtures/sample.yaml", Options { color: false, lines: 3, all: false, ..Options.defaults() })?
+        assert text.contains("truncated")
+    }
+}

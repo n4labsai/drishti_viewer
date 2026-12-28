@@ -1,0 +1,44 @@
+namespace drishti
+
+pub const GUI_EV_NONE: i32 = 0
+pub const GUI_EV_QUIT: i32 = 1
+pub const GUI_EV_KEY: i32 = 2
+pub const GUI_EV_CLICK: i32 = 3
+pub const GUI_EV_SCROLL: i32 = 4
+pub const GUI_EV_RESIZE: i32 = 5
+pub const GUI_EV_MOVE: i32 = 6
+
+pub const GUI_KEY_UP: i32 = 0x101
+pub const GUI_KEY_DOWN: i32 = 0x102
+pub const GUI_KEY_LEFT: i32 = 0x103
+pub const GUI_KEY_RIGHT: i32 = 0x104
+pub const GUI_KEY_ENTER: i32 = 0x105
+pub const GUI_KEY_BACKSPACE: i32 = 0x106
+pub const GUI_KEY_TAB: i32 = 0x107
+pub const GUI_KEY_ESCAPE: i32 = 0x108
+pub const GUI_KEY_PAGE_UP: i32 = 0x109
+pub const GUI_KEY_PAGE_DOWN: i32 = 0x10a
+pub const GUI_KEY_HOME: i32 = 0x10b
+pub const GUI_KEY_END: i32 = 0x10c
+
+pub extern service GuiHost {
+    fn open(title: [u8], w: i32, h: i32) -> i32 = "drishti_gui_open"
+    fn close() = "drishti_gui_close"
+    fn width() -> i32 = "drishti_gui_width"
+    fn height() -> i32 = "drishti_gui_height"
+    fn poll(timeout_ms: i32) -> i32 = "drishti_gui_poll"
+    fn event_a() -> i32 = "drishti_gui_event_a"
+    fn event_b() -> i32 = "drishti_gui_event_b"
+    fn event_c() -> i32 = "drishti_gui_event_c"
+    fn begin() = "drishti_gui_begin"
+    fn fill(x: i32, y: i32, w: i32, h: i32, rgb: u32) = "drishti_gui_fill"
+    fn round_fill(x: i32, y: i32, w: i32, h: i32, r: i32, rgb: u32) = "drishti_gui_round_fill"
+    fn clip(x: i32, y: i32, w: i32, h: i32) = "drishti_gui_clip"
+    fn unclip() = "drishti_gui_unclip"
+    fn text(x: i32, y: i32, s: [u8], rgb: u32, size: i32, mono: i32) = "drishti_gui_text"
+    fn text_width(s: [u8], size: i32, mono: i32) -> i32 = "drishti_gui_text_width"
+    fn image(x: i32, y: i32, dw: i32, dh: i32, rgba: [u8], sw: i32, sh: i32) = "drishti_gui_image"
+    fn present() = "drishti_gui_present"
+    fn rss_bytes() -> u64 = "drishti_gui_rss_bytes"
+    fn cpu_centi() -> u32 = "drishti_gui_cpu_centi"
+}

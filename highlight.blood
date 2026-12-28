@@ -1,0 +1,526 @@
+namespace drishti
+
+/// Languages the Blood `syntax` package does not lex: Go, HTML, and CSS.
+@derive(Copy, Eq)
+pub enum LiteMode {
+    Off
+    Go
+    Html
+    Css
+}
+
+@derive(Copy)
+pub struct LiteLexer {
+    pub mode: LiteMode
+    pub block: bool
+    pub quote: u8
+    pub in_tag: bool
+}
+
+pub struct Paint {
+    pub pkg: syntax.Lexer
+    pub lite: LiteLexer
+    pub use_lite: bool
+    pub on: bool
+}
+
+pub fn lite_mode_for_path(path: str) -> LiteMode {
+    match extension_lower(path) {
+        "go" => .Go,
+        "html" => .Html,
+        "htm" => .Html,
+        "css" => .Css,
+        _ => .Off,
+    }
+}
+
+pub fn Paint.start(path: str, on: bool) -> Paint {
+    let lite = lite_mode_for_path(path)
+    let lang = lang_for_path(path)
+    Paint {
+        pkg: syntax.start(lang),
+        lite: LiteLexer { mode: lite, block: false, quote: 0, in_tag: false },
+        use_lite: lite != .Off,
+        on: on && (lite != .Off || lang != "plain"),
+    }
+}
+
+pub fn paint_line(mut p: Paint, line: str, color: bool, mut out: std.bytes.Bytes) {
+    if !p.on {
+        out.push_str(line)
+        return
+    }
+    let spans = Vec.new()
+    if p.use_lite {
+        let lx = p.lite
+        lite_lex_line(mut lx, line, mut spans)
+        p.lite = lx
+    } else {
+        let lx = p.pkg
+        syntax.lex_line(mut lx, line, mut spans)
+        p.pkg = lx
+    }
+    if spans.is_empty() {
+        out.push_str(line)
+        return
+    }
+    for sp in spans {
+        let piece = line[sp.start..sp.end]
+        ansi(mut out, tone_code(sp.tone), piece, color)
+    }
+}
+
+priv fn tone_code(t: syntax.Tone) -> str {
+    match t {
+        .Keyword => "1;34",
+        .StringLit => "32",
+        .Comment => "90",
+        .Number => "33",
+        .Type => "36",
+        .Function => "1;36",
+        .Property => "35",
+        .Constant => "33",
+        .Operator => "37",
+        _ => "0",
+    }
+}
+
+pub fn lite_lex_line(mut lx: LiteLexer, line: str, mut out: Vec<syntax.Span>) {
+    out.clear()
+    match lx.mode {
+        .Go => lex_go(mut lx, line, mut out),
+        .Html => lex_html(mut lx, line, mut out),
+        .Css => lex_css(mut lx, line, mut out),
+        .Off => {
+            if !line.is_empty() {
+                push_span(mut out, 0, line.len(), .Plain)
+            }
+        },
+    }
+}
+
+priv fn push_span(mut out: Vec<syntax.Span>, start: u64, end: u64, tone: syntax.Tone) {
+    if end > start {
+        out.push(syntax.Span { start, end, tone })
+    }
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b >= 128
+}
+
+priv fn is_ident(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9') || b == '-'
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_hex(b: u8) -> bool {
+    is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn scan_ident(line: str, start: u64) -> u64 {
+    let i = start
+    while i < line.len() && is_ident(line.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn scan_number(line: str, start: u64) -> u64 {
+    let i = start
+    if i + 1 < line.len() && line.byte(i) == '0' && (line.byte(i + 1) == 'x' || line.byte(i + 1) == 'X') {
+        i += 2
+        while i < line.len() && is_hex(line.byte(i)) {
+            i += 1
+        }
+        return i
+    }
+    while i < line.len() && (is_digit(line.byte(i)) || line.byte(i) == '.' || line.byte(i) == '_') {
+        i += 1
+    }
+    i
+}
+
+priv fn go_keyword(w: str) -> bool {
+    match w {
+        "break" | "case" | "chan" | "const" | "continue" | "default" | "defer" | "else" | "fallthrough" | "for" | "func" | "go" | "goto" | "if" | "import" | "interface" | "map" | "package" | "range" | "return" | "select" | "struct" | "switch" | "type" | "var" => true,
+        _ => false,
+    }
+}
+
+priv fn go_constant(w: str) -> bool {
+    match w {
+        "true" | "false" | "nil" | "iota" => true,
+        _ => false,
+    }
+}
+
+priv fn lex_go(mut lx: LiteLexer, line: str, mut out: Vec<syntax.Span>) {
+    let i = 0
+    let n = line.len()
+    if lx.block {
+        let end = find_pair(line, 0)
+        if end.closed {
+            push_span(mut out, 0, end.at, .Comment)
+            lx.block = false
+            i = end.at
+        } else {
+            push_span(mut out, 0, n, .Comment)
+            return
+        }
+    }
+    if lx.quote != 0 {
+        let end = scan_quoted(line, 0, lx.quote, lx.quote != '`')
+        push_span(mut out, 0, end.at, .StringLit)
+        if end.closed {
+            lx.quote = 0
+            i = end.at
+        } else {
+            return
+        }
+    }
+    while i < n {
+        let b = line.byte(i)
+        if b == ' ' || b == '\t' {
+            let start = i
+            while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+                i += 1
+            }
+            push_span(mut out, start, i, .Space)
+            continue
+        }
+        if b == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+            push_span(mut out, i, n, .Comment)
+            return
+        }
+        if b == '/' && i + 1 < n && line.byte(i + 1) == '*' {
+            let end = find_pair(line, i + 2)
+            if end.closed {
+                push_span(mut out, i, end.at, .Comment)
+                i = end.at
+            } else {
+                push_span(mut out, i, n, .Comment)
+                lx.block = true
+                return
+            }
+            continue
+        }
+        if b == '"' || b == '\'' || b == '`' {
+            let end = scan_quoted(line, i + 1, b, b != '`')
+            push_span(mut out, i, end.at, .StringLit)
+            if !end.closed {
+                lx.quote = b
+                return
+            }
+            i = end.at
+            continue
+        }
+        if is_digit(b) {
+            let end = scan_number(line, i)
+            push_span(mut out, i, end, .Number)
+            i = end
+            continue
+        }
+        if is_ident_start(b) {
+            let end = scan_ident(line, i)
+            let word = line[i..end]
+            let tone: syntax.Tone = if go_keyword(word) {
+                .Keyword
+            } else {
+                if go_constant(word) {
+                    .Constant
+                } else {
+                    .Plain
+                }
+            }
+            push_span(mut out, i, end, tone)
+            i = end
+            continue
+        }
+        push_span(mut out, i, i + 1, .Operator)
+        i += 1
+    }
+}
+
+priv fn lex_html(mut lx: LiteLexer, line: str, mut out: Vec<syntax.Span>) {
+    let i = 0
+    let n = line.len()
+    if lx.block {
+        let end = find_html_comment_end(line, 0)
+        if end.closed {
+            push_span(mut out, 0, end.at, .Comment)
+            lx.block = false
+            i = end.at
+        } else {
+            push_span(mut out, 0, n, .Comment)
+            return
+        }
+    }
+    if lx.quote != 0 {
+        let end = scan_quoted(line, 0, lx.quote, false)
+        push_span(mut out, 0, end.at, .StringLit)
+        if end.closed {
+            lx.quote = 0
+            i = end.at
+        } else {
+            return
+        }
+    }
+    while i < n {
+        if !lx.in_tag {
+            if starts_at(line, i, "<!--") {
+                let end = find_html_comment_end(line, i + 4)
+                if end.closed {
+                    push_span(mut out, i, end.at, .Comment)
+                    i = end.at
+                } else {
+                    push_span(mut out, i, n, .Comment)
+                    lx.block = true
+                    return
+                }
+                continue
+            }
+            if line.byte(i) == '<' {
+                push_span(mut out, i, i + 1, .Operator)
+                lx.in_tag = true
+                i += 1
+                if i < n && (line.byte(i) == '/' || line.byte(i) == '!' || line.byte(i) == '?') {
+                    push_span(mut out, i, i + 1, .Operator)
+                    i += 1
+                }
+                if i < n && is_ident_start(line.byte(i)) {
+                    let end = scan_ident(line, i)
+                    push_span(mut out, i, end, .Keyword)
+                    i = end
+                }
+                continue
+            }
+            let start = i
+            while i < n && line.byte(i) != '<' {
+                i += 1
+            }
+            paint_html_text(line, start, i, mut out)
+            continue
+        }
+        let b = line.byte(i)
+        if b == ' ' || b == '\t' {
+            let start = i
+            while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+                i += 1
+            }
+            push_span(mut out, start, i, .Space)
+            continue
+        }
+        if b == '"' || b == '\'' {
+            let end = scan_quoted(line, i + 1, b, false)
+            push_span(mut out, i, end.at, .StringLit)
+            if !end.closed {
+                lx.quote = b
+                return
+            }
+            i = end.at
+            continue
+        }
+        if b == '>' {
+            push_span(mut out, i, i + 1, .Operator)
+            lx.in_tag = false
+            i += 1
+            continue
+        }
+        if is_ident_start(b) {
+            let end = scan_ident(line, i)
+            push_span(mut out, i, end, .Property)
+            i = end
+            continue
+        }
+        if is_digit(b) {
+            let end = scan_number(line, i)
+            push_span(mut out, i, end, .Number)
+            i = end
+            continue
+        }
+        push_span(mut out, i, i + 1, .Operator)
+        i += 1
+    }
+}
+
+priv fn paint_html_text(line: str, start: u64, end: u64, mut out: Vec<syntax.Span>) {
+    let i = start
+    while i < end {
+        if is_digit(line.byte(i)) {
+            let nend = std.num.min(scan_number(line, i), end)
+            push_span(mut out, i, nend, .Number)
+            i = nend
+        } else {
+            let s = i
+            while i < end && !is_digit(line.byte(i)) {
+                i += 1
+            }
+            push_span(mut out, s, i, .Plain)
+        }
+    }
+}
+
+priv fn lex_css(mut lx: LiteLexer, line: str, mut out: Vec<syntax.Span>) {
+    let i = 0
+    let n = line.len()
+    if lx.block {
+        let end = find_pair(line, 0)
+        if end.closed {
+            push_span(mut out, 0, end.at, .Comment)
+            lx.block = false
+            i = end.at
+        } else {
+            push_span(mut out, 0, n, .Comment)
+            return
+        }
+    }
+    if lx.quote != 0 {
+        let end = scan_quoted(line, 0, lx.quote, true)
+        push_span(mut out, 0, end.at, .StringLit)
+        if end.closed {
+            lx.quote = 0
+            i = end.at
+        } else {
+            return
+        }
+    }
+    while i < n {
+        let b = line.byte(i)
+        if b == ' ' || b == '\t' {
+            let start = i
+            while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+                i += 1
+            }
+            push_span(mut out, start, i, .Space)
+            continue
+        }
+        if b == '/' && i + 1 < n && line.byte(i + 1) == '*' {
+            let end = find_pair(line, i + 2)
+            if end.closed {
+                push_span(mut out, i, end.at, .Comment)
+                i = end.at
+            } else {
+                push_span(mut out, i, n, .Comment)
+                lx.block = true
+                return
+            }
+            continue
+        }
+        if b == '"' || b == '\'' {
+            let end = scan_quoted(line, i + 1, b, true)
+            push_span(mut out, i, end.at, .StringLit)
+            if !end.closed {
+                lx.quote = b
+                return
+            }
+            i = end.at
+            continue
+        }
+        if b == '#' && i + 1 < n && is_hex(line.byte(i + 1)) {
+            let start = i
+            i += 1
+            while i < n && is_hex(line.byte(i)) {
+                i += 1
+            }
+            push_span(mut out, start, i, .Number)
+            continue
+        }
+        if is_digit(b) || (b == '.' && i + 1 < n && is_digit(line.byte(i + 1))) {
+            let end = scan_number(line, i)
+            while end < n && is_ident_start(line.byte(end)) {
+                end += 1
+            }
+            push_span(mut out, i, end, .Number)
+            i = end
+            continue
+        }
+        if b == '@' {
+            let end = scan_ident(line, i + 1)
+            push_span(mut out, i, end, .Keyword)
+            i = end
+            continue
+        }
+        if is_ident_start(b) || b == '-' {
+            let end = scan_ident(line, i)
+            let tone: syntax.Tone = if css_property_ahead(line, end) {
+                .Property
+            } else {
+                .Plain
+            }
+            push_span(mut out, i, end, tone)
+            i = end
+            continue
+        }
+        push_span(mut out, i, i + 1, .Operator)
+        i += 1
+    }
+}
+
+priv fn css_property_ahead(line: str, at: u64) -> bool {
+    let i = at
+    while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i += 1
+    }
+    i < line.len() && line.byte(i) == ':'
+}
+
+@derive(Copy)
+priv struct ScanEnd {
+    at: u64
+    closed: bool
+}
+
+priv fn scan_quoted(line: str, start: u64, quote: u8, escapes: bool) -> ScanEnd {
+    let i = start
+    while i < line.len() {
+        let b = line.byte(i)
+        if escapes && b == '\\' && i + 1 < line.len() {
+            i += 2
+            continue
+        }
+        if b == quote {
+            return ScanEnd { at: i + 1, closed: true }
+        }
+        i += 1
+    }
+    ScanEnd { at: line.len(), closed: false }
+}
+
+/// Find `*/` starting at `from`. `closed` is true when the closer is on this line.
+priv fn find_pair(line: str, from: u64) -> ScanEnd {
+    let i = from
+    while i + 1 < line.len() {
+        if line.byte(i) == '*' && line.byte(i + 1) == '/' {
+            return ScanEnd { at: i + 2, closed: true }
+        }
+        i += 1
+    }
+    ScanEnd { at: line.len(), closed: false }
+}
+
+priv fn find_html_comment_end(line: str, from: u64) -> ScanEnd {
+    let i = from
+    while i + 2 < line.len() {
+        if line.byte(i) == '-' && line.byte(i + 1) == '-' && line.byte(i + 2) == '>' {
+            return ScanEnd { at: i + 3, closed: true }
+        }
+        i += 1
+    }
+    ScanEnd { at: line.len(), closed: false }
+}
+
+priv fn starts_at(line: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > line.len() {
+        return false
+    }
+    for i in 0..needle.len() {
+        if line.byte(at + i) != needle.byte(i) {
+            return false
+        }
+    }
+    true
+}

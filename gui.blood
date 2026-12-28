@@ -1,0 +1,587 @@
+namespace drishti
+
+const COL_BG: u32 = 0x0d1117
+const COL_SIDE: u32 = 0x161b22
+const COL_BORDER: u32 = 0x262c36
+const COL_TEXT: u32 = 0xe6edf3
+const COL_MUTED: u32 = 0x8b949e
+const COL_ACCENT: u32 = 0xe11d48
+const COL_HOVER: u32 = 0x21262d
+const COL_SELECT: u32 = 0x1c2128
+const COL_HEADER: u32 = 0x161b22
+const COL_GUTTER: u32 = 0x11161d
+const COL_ROW: u32 = 0x12171e
+const COL_PILL: u32 = 0x21262d
+
+pub fn gui_run(path: str, ready_path: str, frames: u64) needs { std.sys.Host, GuiHost } fails { Error } {
+    let state = gui_start(path, ready_path, frames)?
+    let title = std.bytes.of_str("Drishti")
+    let opened = GuiHost.open(title, 1280, 800)
+    if opened == 0 {
+        fail .Io { path: path.clone(), detail: "could not open a native window" }
+    }
+    defer GuiHost.close()
+    state.win_w = GuiHost.width().to_u64()
+    state.win_h = GuiHost.height().to_u64()
+    let running = true
+    let dirty = true
+    let last_telem = std.perf.now_ns()
+    while running {
+        if dirty {
+            gui_draw(state)
+            GuiHost.present()
+            dirty = false
+            if !state.ready_path.is_empty() {
+                try {
+                    std.sys.write_text(state.ready_path, "ready\n")?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        state.doc.error = "could not write gui-ready stamp"
+                    }
+                }
+                state.ready_path = ""
+            }
+            if state.frames_limit {
+                if state.frames_left == 0 {
+                    running = false
+                    continue
+                }
+                state.frames_left -= 1
+            }
+        }
+        let ev = GuiHost.poll(50)
+        if ev == GUI_EV_QUIT {
+            running = false
+        } else {
+            if ev == GUI_EV_RESIZE {
+                state.win_w = GuiHost.width().to_u64()
+                state.win_h = GuiHost.height().to_u64()
+                dirty = true
+            } else {
+                if ev == GUI_EV_KEY {
+                    let key = GuiHost.event_a()
+                    try {
+                        if gui_on_key(mut state, key)? {
+                            running = false
+                        }
+                    } catch {
+                        e => {
+                            state.doc.error = e.message()
+                        }
+                    }
+                    dirty = true
+                } else {
+                    if ev == GUI_EV_CLICK {
+                        let x = GuiHost.event_a().to_u64()
+                        let y = GuiHost.event_b().to_u64()
+                        try {
+                            gui_on_click(mut state, x, y)?
+                        } catch {
+                            e => {
+                                state.doc.error = e.message()
+                            }
+                        }
+                        dirty = true
+                    } else {
+                        if ev == GUI_EV_SCROLL {
+                            let x = GuiHost.event_a().to_u64()
+                            let y = GuiHost.event_b().to_u64()
+                            let delta = GuiHost.event_c()
+                            gui_on_scroll(mut state, x, y, delta)
+                            dirty = true
+                        } else {
+                            if ev == GUI_EV_MOVE {
+                                gui_on_move(mut state, GuiHost.event_a(), GuiHost.event_b())
+                                dirty = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let now = std.perf.now_ns()
+        if now > last_telem + 400_000_000 {
+            state.telemetry = gui_read_telemetry(state.telemetry)
+            last_telem = now
+            dirty = true
+        }
+    }
+}
+
+priv fn gui_on_key(mut s: GuiState, key: i32) -> bool needs { std.sys.Fs } fails { Error } {
+    if key == GUI_KEY_ESCAPE || key == 113 {
+        return true
+    }
+    if key == GUI_KEY_TAB || key == 98 {
+        gui_toggle_sidebar(mut s)
+        return false
+    }
+    if key == GUI_KEY_UP || key == 107 {
+        if s.sidebar_open && (key == GUI_KEY_UP) {
+            gui_move_cursor(mut s, false)?
+        } else {
+            gui_scroll_y(mut s, false, 1)
+        }
+        return false
+    }
+    if key == GUI_KEY_DOWN || key == 106 {
+        if s.sidebar_open && (key == GUI_KEY_DOWN) {
+            gui_move_cursor(mut s, true)?
+        } else {
+            gui_scroll_y(mut s, true, 1)
+        }
+        return false
+    }
+    if key == GUI_KEY_ENTER {
+        gui_enter(mut s)?
+        return false
+    }
+    if key == GUI_KEY_BACKSPACE || key == 104 {
+        gui_parent(mut s)?
+        return false
+    }
+    if key == GUI_KEY_LEFT {
+        gui_scroll_x(mut s, false, 4)
+        return false
+    }
+    if key == GUI_KEY_RIGHT || key == 108 {
+        gui_scroll_x(mut s, true, 4)
+        return false
+    }
+    if key == GUI_KEY_PAGE_DOWN || key == 32 {
+        gui_scroll_y(mut s, true, 16)
+        return false
+    }
+    if key == GUI_KEY_PAGE_UP {
+        gui_scroll_y(mut s, false, 16)
+        return false
+    }
+    if key == GUI_KEY_HOME || key == 103 {
+        s.scroll_y = 0
+        s.scroll_x = 0
+        return false
+    }
+    if key == GUI_KEY_END || key == 71 {
+        s.scroll_y = s.doc.lines.len()
+        return false
+    }
+    if key == 91 || key == 112 {
+        gui_shift_part(mut s, false)?
+        return false
+    }
+    if key == 93 || key == 110 {
+        gui_shift_part(mut s, true)?
+        return false
+    }
+    false
+}
+
+priv fn gui_on_click(mut s: GuiState, x: u64, y: u64) needs { std.sys.Fs } fails { Error } {
+    let layout = gui_layout(s.win_w, s.win_h, s.sidebar_open)
+    if gui_in_toggle(layout, x, y) || gui_in_sidebar_collapse(layout, x, y) {
+        gui_toggle_sidebar(mut s)
+        return
+    }
+    if gui_in_sidebar(layout, x, y) {
+        let row = gui_hit_sidebar_row(layout, y, s.sidebar_scroll)
+        if row is .Some(i) {
+            gui_click_row(mut s, i)?
+        }
+        return
+    }
+    let pill = gui_hit_pill(layout, s.doc.parts, x, y)
+    if pill is .Some(i) {
+        gui_set_part(mut s, i)?
+    }
+}
+
+priv fn gui_on_move(mut s: GuiState, x: i32, y: i32) {
+    if x < 0 || y < 0 {
+        s.hover_on = false
+        return
+    }
+    let layout = gui_layout(s.win_w, s.win_h, s.sidebar_open)
+    let row = gui_hit_sidebar_row(layout, y.to_u64(), s.sidebar_scroll)
+    if gui_in_sidebar(layout, x.to_u64(), y.to_u64()) && row is .Some(i) {
+        s.hover_on = true
+        s.hover_row = i
+    } else {
+        s.hover_on = false
+    }
+}
+
+priv fn gui_on_scroll(mut s: GuiState, x: u64, y: u64, delta: i32) {
+    let layout = gui_layout(s.win_w, s.win_h, s.sidebar_open)
+    let horiz = delta == 30 || delta == -30
+    let down = delta > 0
+    let steps = if horiz { 4 } else { 3 }
+    if gui_in_sidebar(layout, x, y) && !horiz {
+        if down {
+            if s.sidebar_scroll + 1 < s.entries.len() {
+                s.sidebar_scroll += 1
+            }
+        } else {
+            if s.sidebar_scroll > 0 {
+                s.sidebar_scroll -= 1
+            }
+        }
+        return
+    }
+    if horiz {
+        gui_scroll_x(mut s, down, steps)
+    } else {
+        gui_scroll_y(mut s, down, steps)
+    }
+}
+
+priv fn gui_scroll_y(mut s: GuiState, down: bool, n: u64) {
+    if down {
+        s.scroll_y += n
+        if s.doc.lines.len() > 0 && s.scroll_y > s.doc.lines.len() - 1 {
+            s.scroll_y = s.doc.lines.len() - 1
+        }
+    } else {
+        if s.scroll_y > n {
+            s.scroll_y -= n
+        } else {
+            s.scroll_y = 0
+        }
+    }
+}
+
+priv fn gui_scroll_x(mut s: GuiState, right: bool, n: u64) {
+    if right {
+        s.scroll_x += n
+    } else {
+        if s.scroll_x > n {
+            s.scroll_x -= n
+        } else {
+            s.scroll_x = 0
+        }
+    }
+}
+
+priv fn gui_draw(s: GuiState) needs { GuiHost } {
+    let layout = gui_layout(s.win_w, s.win_h, s.sidebar_open)
+    GuiHost.begin()
+    if layout.sidebar_open {
+        gui_draw_sidebar(s, layout)
+    }
+    gui_draw_viewer(s, layout)
+    gui_draw_info(s, layout)
+}
+
+priv fn gui_draw_sidebar(s: GuiState, layout: GuiLayout) needs { GuiHost } {
+    GuiHost.fill(0, 0, layout.sidebar_w.to_i32(), layout.body_h.to_i32(), COL_SIDE)
+    GuiHost.fill(layout.sidebar_w.to_i32() - 1, 0, 1, layout.body_h.to_i32(), COL_BORDER)
+    gui_text(12, 14, "Files", COL_TEXT, 14, 0)
+    let dir_label = clip_display(file_name(s.dir), 16)
+    gui_text(58, 15, dir_label, COL_MUTED, 12, 0)
+    GuiHost.round_fill((layout.sidebar_w - 34).to_i32(), 10, 24, 24, 6, COL_HOVER)
+    gui_text(layout.sidebar_w - 27, 14, "<", COL_TEXT, 13, 0)
+    GuiHost.clip(0, layout.header_h.to_i32(), layout.sidebar_w.to_i32(), (layout.body_h - layout.header_h).to_i32())
+    let row_h = gui_sidebar_row_h()
+    let visible = if layout.body_h > layout.header_h { (layout.body_h - layout.header_h) / row_h + 1 } else { 1 }
+    let i = s.sidebar_scroll
+    while i < s.entries.len() && i < s.sidebar_scroll + visible {
+        let y = layout.header_h + (i - s.sidebar_scroll) * row_h
+        if i == s.cursor {
+            GuiHost.fill(0, y.to_i32(), layout.sidebar_w.to_i32(), row_h.to_i32(), COL_SELECT)
+            GuiHost.fill(0, y.to_i32(), 3, row_h.to_i32(), COL_ACCENT)
+        } else {
+            if s.hover_on && s.hover_row == i {
+                GuiHost.fill(0, y.to_i32(), layout.sidebar_w.to_i32(), row_h.to_i32(), COL_HOVER)
+            }
+        }
+        let e = s.entries[i].clone()
+        let badge_rgb = gui_badge_color(e.kind, e.is_dir, e.badge)
+        GuiHost.round_fill(10, (y + 5).to_i32(), 42, 16, 4, badge_rgb)
+        gui_text(14, y + 6, clip_display(e.badge, 4), 0xffffff, 11, 0)
+        let name = clip_display(e.name, (layout.sidebar_w - 68) / 7)
+        gui_text(58, y + 5, name, COL_TEXT, 13, 0)
+        i += 1
+    }
+    GuiHost.unclip()
+}
+
+priv fn gui_draw_viewer(s: GuiState, layout: GuiLayout) needs { GuiHost } {
+    GuiHost.fill(layout.viewer_x.to_i32(), 0, layout.viewer_w.to_i32(), layout.body_h.to_i32(), COL_BG)
+    GuiHost.fill(layout.viewer_x.to_i32(), 0, layout.viewer_w.to_i32(), layout.toolbar_h.to_i32(), COL_HEADER)
+    GuiHost.fill(layout.viewer_x.to_i32(), layout.toolbar_h.to_i32() - 1, layout.viewer_w.to_i32(), 1, COL_BORDER)
+    let fname = if s.doc.path.is_empty() { "No file" } else { file_name(s.doc.path) }
+    gui_text(layout.viewer_x + 14, 14, fname, COL_TEXT, 14, 0)
+    let badge = gui_badge_for_path(s.doc.path, s.doc.kind, s.doc.kind is .Directory)
+    let badge_w = if badge.len() > 3 { 42 } else { 36 }
+    GuiHost.round_fill((layout.viewer_x + 14 + display_width(fname) * 8 + 10).to_i32(), 12, badge_w, 18, 5, gui_badge_color(s.doc.kind, s.doc.kind is .Directory, badge))
+    gui_text(layout.viewer_x + 20 + display_width(fname) * 8 + 10, 14, badge, 0xffffff, 11, 0)
+    if s.doc.parts.len() > 1 {
+        let px = layout.viewer_x + 168
+        let i: u64 = 0
+        while i < s.doc.parts.len() {
+            let label = s.doc.parts[i].clone()
+            let w = gui_pill_width(label)
+            let active = i == s.doc.part
+            GuiHost.round_fill(px.to_i32(), 10, w.to_i32(), 24, 12, if active { COL_ACCENT } else { COL_PILL })
+            gui_text(px + 10, 14, label, if active { 0xffffff } else { COL_TEXT }, 12, 0)
+            px += w + 8
+            i += 1
+        }
+    }
+    let view_y = layout.toolbar_h
+    let view_h = if layout.body_h > view_y { layout.body_h - view_y } else { 1 }
+    GuiHost.clip(layout.viewer_x.to_i32(), view_y.to_i32(), layout.viewer_w.to_i32(), view_h.to_i32())
+    if s.doc.kind.is_image() && s.doc.image_w > 0 && s.doc.image_h > 0 {
+        gui_draw_image(s, layout, view_y, view_h)
+    } else {
+        gui_draw_lines(s, layout, view_y, view_h)
+    }
+    GuiHost.unclip()
+}
+
+priv fn gui_draw_image(s: GuiState, layout: GuiLayout, view_y: u64, view_h: u64) needs { GuiHost } {
+    let pad = 24
+    let max_w = if layout.viewer_w > pad * 2 { layout.viewer_w - pad * 2 } else { 1 }
+    let max_h = if view_h > pad * 2 { view_h - pad * 2 } else { 1 }
+    let sw = s.doc.image_w.to_u64()
+    let sh = s.doc.image_h.to_u64()
+    let scale_h = if sw == 0 { max_h } else { sh * max_w / sw }
+    let dw = if scale_h <= max_h { max_w } else { if sh == 0 { max_w } else { sw * max_h / sh } }
+    let dh = if scale_h <= max_h { scale_h } else { max_h }
+    let x = layout.viewer_x + (layout.viewer_w - dw) / 2
+    let y = view_y + (view_h - dh) / 2
+    gui_draw_checker(x - 8, y - 8, dw + 16, dh + 16)
+    GuiHost.fill((x - 8).to_i32(), (y - 8).to_i32(), (dw + 16).to_i32(), 1, COL_BORDER)
+    GuiHost.fill((x - 8).to_i32(), (y + dh + 7).to_i32(), (dw + 16).to_i32(), 1, COL_BORDER)
+    GuiHost.image(x.to_i32(), y.to_i32(), dw.to_i32(), dh.to_i32(), s.doc.pixels.view_of(), s.doc.image_w.to_i32(), s.doc.image_h.to_i32())
+}
+
+priv fn gui_draw_checker(x: u64, y: u64, w: u64, h: u64) needs { GuiHost } {
+    let cell = 10
+    let yy = 0
+    while yy < h {
+        let xx = 0
+        while xx < w {
+            let dark = ((xx / cell) + (yy / cell)) % 2 == 0
+            let cw = if xx + cell > w { w - xx } else { cell }
+            let ch = if yy + cell > h { h - yy } else { cell }
+            GuiHost.fill((x + xx).to_i32(), (y + yy).to_i32(), cw.to_i32(), ch.to_i32(), if dark { 0x161b22 } else { 0x21262d })
+            xx += cell
+        }
+        yy += cell
+    }
+}
+
+priv fn gui_draw_lines(s: GuiState, layout: GuiLayout, view_y: u64, view_h: u64) needs { GuiHost } {
+    let line_h = gui_line_h()
+    let visible = view_h / line_h + 1
+    let code = s.doc.kind is .Text
+    let table = s.doc.kind is .Csv || s.doc.kind is .Tsv || s.doc.kind is .Xlsx || s.doc.kind is .Ods
+    if code {
+        GuiHost.fill(layout.viewer_x.to_i32(), view_y.to_i32(), 48, view_h.to_i32(), COL_GUTTER)
+    }
+    let i = s.scroll_y
+    while i < s.doc.lines.len() && i < s.scroll_y + visible {
+        let y = view_y + 8 + (i - s.scroll_y) * line_h
+        let line = s.doc.lines[i].clone()
+        let plain = gui_line_text(line)
+        if table && gui_is_table_header(s.doc.lines, i) {
+            GuiHost.fill(layout.viewer_x.to_i32(), (y - 2).to_i32(), layout.viewer_w.to_i32(), line_h.to_i32(), 0x21262d)
+        }
+        if table && gui_is_table_rule(plain) {
+            GuiHost.fill((layout.viewer_x + 12).to_i32(), (y + 8).to_i32(), (layout.viewer_w - 24).to_i32(), 1, COL_BORDER)
+            i += 1
+            continue
+        }
+        if gui_is_heading(s.doc.kind, plain) {
+            GuiHost.fill((layout.viewer_x + 8).to_i32(), (y - 1).to_i32(), 3, (line_h - 2).to_i32(), COL_ACCENT)
+        }
+        if gui_is_quote(plain) {
+            GuiHost.fill((layout.viewer_x + 10).to_i32(), y.to_i32(), 3, (line_h - 4).to_i32(), COL_BORDER)
+        }
+        let mut_x = layout.viewer_x + if code { 56 } else { 14 }
+        let skip = s.scroll_x
+        let seen: u64 = 0
+        let j: u64 = 0
+        while j < line.spans.len() {
+            let span = line.spans[j].clone()
+            let w = display_width(span.text)
+            if seen + w <= skip {
+                seen += w
+                j += 1
+                continue
+            }
+            let text = if seen < skip {
+                skip_cols(span.text, skip - seen)
+            } else {
+                span.text.clone()
+            }
+            let rgb = if gui_is_heading(s.doc.kind, plain) { COL_TEXT } else { span.rgb }
+            gui_text(mut_x, y, text, rgb, if gui_is_heading(s.doc.kind, plain) { 15 } else { 13 }, 1)
+            mut_x += display_width(text) * 8
+            seen += w
+            j += 1
+        }
+        i += 1
+    }
+}
+
+priv fn gui_draw_info(s: GuiState, layout: GuiLayout) needs { GuiHost } {
+    GuiHost.fill(0, layout.info_y.to_i32(), layout.win_w.to_i32(), layout.info_h.to_i32(), COL_SIDE)
+    GuiHost.fill(0, layout.info_y.to_i32(), layout.win_w.to_i32(), 1, COL_BORDER)
+    GuiHost.round_fill(layout.toggle_x.to_i32(), layout.toggle_y.to_i32(), layout.toggle_w.to_i32(), layout.toggle_h.to_i32(), 6, COL_HOVER)
+    let mark = if s.sidebar_open { "<" } else { ">" }
+    gui_text(layout.toggle_x + 9, layout.info_y + 10, mark, COL_TEXT, 13, 0)
+    let size = human_size(s.doc.size)
+    gui_text(layout.toggle_x + layout.toggle_w + 12, layout.info_y + 10, size, COL_TEXT, 13, 0)
+    let kind = s.doc.kind.label()
+    let pill_x = layout.toggle_x + layout.toggle_w + 12 + display_width(size) * 8 + 12
+    GuiHost.round_fill(pill_x.to_i32(), (layout.info_y + 8).to_i32(), (display_width(kind) * 8 + 16).to_i32(), 20, 10, COL_ACCENT)
+    gui_text(pill_x + 8, layout.info_y + 10, kind, 0xffffff, 12, 0)
+    let path_x = pill_x + display_width(kind) * 8 + 28
+    gui_text(path_x, layout.info_y + 10, s.doc.path, COL_MUTED, 12, 0)
+    let hud = gui_hud_text(s)
+    let hud_w = display_width(hud) * 7 + 20
+    let hud_x = if layout.win_w > hud_w + 12 { layout.win_w - hud_w - 12 } else { 12 }
+    GuiHost.round_fill(hud_x.to_i32(), (layout.info_y + 7).to_i32(), hud_w.to_i32(), 22, 11, 0x1c2128)
+    gui_text(hud_x + 10, layout.info_y + 10, hud, COL_TEXT, 12, 0)
+}
+
+priv fn gui_info_text(s: GuiState) -> str {
+    let out = ""
+    out.push(human_size(s.doc.size))
+    out.push("   ")
+    out.push(s.doc.kind.label())
+    out.push("   ")
+    out.push(s.doc.path)
+    out.push("   ")
+    out.push(gui_hud_text(s))
+    out
+}
+
+pub fn gui_hud_text(s: GuiState) -> str {
+    let out = gui_format_ms(s.doc.render_ns)
+    out.push(" · ")
+    out.push(gui_format_rss(s.telemetry.rss_bytes))
+    out.push(" RSS · ")
+    out.push(gui_format_cpu(s.telemetry.cpu_centi))
+    out.push(" CPU")
+    out
+}
+
+pub fn gui_format_ms(ns: u64) -> str {
+    let tenths = ns / 100_000
+    let whole = tenths / 10
+    let frac = tenths % 10
+    let s = ""
+    s.push_u64(whole)
+    s.push_byte('.')
+    s.push_u64(frac)
+    s.push(" ms")
+    s
+}
+
+priv fn gui_text(x: u64, y: u64, text: str, rgb: u32, size: i32, mono: i32) needs { GuiHost } {
+    if text.is_empty() {
+        return
+    }
+    GuiHost.text(x.to_i32(), y.to_i32(), std.bytes.of_str(text), rgb, size, mono)
+}
+
+priv fn gui_badge_color(kind: Kind, is_dir: bool, badge: str) -> u32 {
+    if is_dir {
+        return 0x9a6700
+    }
+    if badge == "PY" {
+        return 0x3572a5
+    }
+    if badge == "BL" {
+        return COL_ACCENT
+    }
+    match kind {
+        .Pdf => 0xc43e1c,
+        .Xlsx | .Ods | .Csv | .Tsv => 0x217346,
+        .Docx | .Odt | .Rtf | .Markdown | .Epub => 0x2b579a,
+        .Pptx | .Odp => 0xc43e1c,
+        .Png | .Jpeg | .Gif | .Webp => 0x6b3fa0,
+        .Zip => 0x6d6d6d,
+        .Json => 0xb58900,
+        .Yaml => 0xcb4b16,
+        .Toml => 0x9c4221,
+        .Xml => 0x0e7490,
+        _ => 0x3d444d,
+    }
+}
+
+priv fn gui_is_table_rule(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let dashes: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '-' {
+            dashes += 1
+        } else {
+            if b != ' ' {
+                return false
+            }
+        }
+        i += 1
+    }
+    dashes >= 3
+}
+
+priv fn gui_is_table_header(lines: Vec<GuiLine>, i: u64) -> bool {
+    if i + 1 >= lines.len() {
+        return false
+    }
+    gui_is_table_rule(gui_line_text(lines[i + 1].clone()))
+}
+
+priv fn gui_is_heading(kind: Kind, text: str) -> bool {
+    let t = text.trim()
+    if t.starts_with("#") {
+        return true
+    }
+    (kind is .Markdown || kind is .Docx || kind is .Pdf || kind is .Odt) && t.starts_with("==")
+}
+
+priv fn gui_is_quote(text: str) -> bool {
+    let t = text.trim()
+    t.starts_with(">") || t.starts_with("|")
+}
+
+priv fn skip_cols(text: str, cols: u64) -> str {
+    let i: u64 = 0
+    let seen: u64 = 0
+    while i < text.len() && seen < cols {
+        let step = utf8_step(text, i)
+        seen += 1
+        i = step
+    }
+    if i >= text.len() {
+        ""
+    } else {
+        let out = ""
+        out.push(text[i..])
+        out
+    }
+}
+
+priv fn utf8_step(s: str, i: u64) -> u64 {
+    let b = s.byte(i)
+    if b < 128 {
+        return i + 1
+    }
+    if b >= 192 && b < 224 && i + 1 < s.len() {
+        return i + 2
+    }
+    if b >= 224 && b < 240 && i + 2 < s.len() {
+        return i + 3
+    }
+    if b >= 240 && i + 3 < s.len() {
+        return i + 4
+    }
+    i + 1
+}
