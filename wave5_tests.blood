@@ -1,0 +1,260 @@
+namespace drishti
+
+fn render_wave5(path: str, opts: Options) -> str needs { std.sys.Fs, std.sys.Host } fails { Error, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    render_path(path, opts, mut out)?
+    out.to_str()?
+}
+
+test "detects ini sqlite and parquet by extension magic and sniff" {
+    assert detect("app.ini", b"a=1\n", false) == .Ini
+    assert detect("app.desktop", b"[Desktop Entry]\n", false) == .Ini
+    assert detect(".editorconfig", b"root = true\n", false) == .Ini
+    assert detect(".gitconfig", b"[user]\n", false) == .Ini
+    assert detect("app.cfg", b"[server]\nhost=1\n", false) == .Ini
+    assert detect("app.conf", b"plain text without keys\n", false) == .Text
+    assert detect("notes.sqlite", b"not sqlite", false) == .Sqlite
+    assert detect("blob.bin", b"SQLite format 3\0rest", false) == .Sqlite
+    assert detect("data.db", b"xxxx", false) == .Sqlite
+    assert detect("table.parquet", b"PAR1xxxx", false) == .Parquet
+    assert detect("blob.bin", b"PAR1xxxx", false) == .Parquet
+}
+
+test "detects wave 5 fixtures from disk" {
+    provide { std.sys.Host } {
+        assert detect_path("fixtures/sample.ini")? == .Ini
+        assert detect_path("fixtures/sample.cfg")? == .Ini
+        assert detect_path("fixtures/sample.desktop")? == .Ini
+        assert detect_path("fixtures/sample.sqlite")? == .Sqlite
+        assert detect_path("fixtures/sample.parquet")? == .Parquet
+        assert detect_path("fixtures/sample_plain.parquet")? == .Parquet
+    }
+}
+
+test "ini parser reads sections keys quotes and duplicates" {
+    let src = "title = Drishti\n[owner]\nname = \"N4 Labs\"\ncity: Pune\ndup = first\ndup = second\n[owner]\nnote = again\n"
+    let doc = parse_ini(src)?
+    assert doc.sections.len() >= 3
+    assert doc.sections[0].entries[0].key == "title"
+    assert doc.sections[1].name == "owner"
+    assert doc.sections[1].entries[0].value == "N4 Labs"
+    assert doc.sections[1].entries[2].key == "dup"
+    assert doc.sections[1].entries[3].value == "second"
+    assert doc.sections[2].name == "owner"
+}
+
+test "ini viewer groups sections and honors continuation" {
+    provide { std.sys.Host } {
+        let text = render_wave5("fixtures/sample.ini", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("[ini]")
+        assert text.contains("[owner]")
+        assert text.contains("name = N4 Labs")
+        assert text.contains("city = Pune")
+        assert text.contains("dup = first")
+        assert text.contains("dup = second")
+        assert text.contains("first part")
+        assert text.contains("second part")
+        assert text.contains("[continue]")
+    }
+}
+
+test "malformed and truncated ini fall back with a line number" {
+    provide { std.sys.Host } {
+        let bad = render_wave5("fixtures/malformed.ini", Options { color: false, all: true, ..Options.defaults() })?
+        assert bad.contains("parse error")
+        assert bad.contains("line")
+        let cut = render_wave5("fixtures/truncated.ini", Options { color: false, all: true, ..Options.defaults() })?
+        assert cut.contains("parse error")
+        assert cut.contains("unclosed")
+    }
+}
+
+test "ini viewer respects the line cap" {
+    provide { std.sys.Host } {
+        let text = render_wave5("fixtures/sample.ini", Options { color: false, lines: 3, all: false, ..Options.defaults() })?
+        assert text.contains("truncated")
+    }
+}
+
+test "sqlite viewer shows header schema overflow and table preview" {
+    provide { std.sys.Host } {
+        let text = render_wave5("fixtures/sample.sqlite", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("[sqlite]")
+        assert text.contains("page size: 4096")
+        assert text.contains("UTF-8")
+        assert text.contains("user version: 7")
+        assert text.contains("table users")
+        assert text.contains("CREATE TABLE users")
+        assert text.contains("Ada")
+        assert text.contains("Grace")
+        assert text.contains("index users_name")
+        assert text.contains("view active_users")
+        assert text.contains("XXXXXXXXXX")
+        let one = render_wave5("fixtures/sample.sqlite", Options { color: false, table: "users", lines: 2, all: false, ..Options.defaults() })?
+        assert one.contains("Ada")
+        assert one.contains("more rows") || one.contains("Grace")
+        assert one.contains("table users")
+        assert !one.contains("short note")
+    }
+}
+
+test "sqlite btree fixture walks interior pages" {
+    provide { std.sys.Host } {
+        let text = render_wave5("fixtures/sample_btree.sqlite", Options { color: false, table: "items", lines: 5, all: false, ..Options.defaults() })?
+        assert text.contains("item-0000")
+        assert text.contains("rows=")
+        let all = render_wave5("fixtures/sample_btree.sqlite", Options { color: false, table: "items", all: true, ..Options.defaults() })?
+        assert all.contains("item-0399")
+    }
+}
+
+test "truncated and corrupt sqlite fail softly with a clear message" {
+    provide { std.sys.Host } {
+        let failed = false
+        let detail = ""
+        try {
+            let _ = render_wave5("fixtures/truncated.sqlite", Options { color: false, all: true, ..Options.defaults() })?
+        } catch {
+            Error.Malformed { detail: d, .. } | Error.Limit { detail: d, .. } | Error.Io { detail: d, .. } => {
+                failed = true
+                detail = d
+            },
+            Error.Missing { path } => {
+                failed = true
+                detail = path
+            },
+            std.Malformed { .. } => {
+                failed = true
+                detail = "malformed"
+            }
+        }
+        assert failed
+        assert detail.contains("truncated") || detail.contains("SQLite") || detail.contains("malformed")
+        let failed2 = false
+        let detail2 = ""
+        try {
+            let _ = render_wave5("fixtures/corrupt.sqlite", Options { color: false, all: true, ..Options.defaults() })?
+        } catch {
+            Error.Malformed { detail: d, .. } | Error.Limit { detail: d, .. } | Error.Io { detail: d, .. } => {
+                failed2 = true
+                detail2 = d
+            },
+            Error.Missing { path } => {
+                failed2 = true
+                detail2 = path
+            },
+            std.Malformed { .. } => {
+                failed2 = true
+                detail2 = "SQLite"
+            }
+        }
+        assert failed2
+        assert detail2.contains("SQLite") || detail2.contains("page")
+    }
+}
+
+test "parquet viewer shows metadata schema snappy dictionary and plain rows" {
+    provide { std.sys.Host } {
+        let text = render_wave5("fixtures/sample.parquet", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("[parquet]")
+        assert text.contains("rows: 4")
+        assert text.contains("created_by:")
+        assert text.contains("INT32")
+        assert text.contains("BYTE_ARRAY")
+        assert text.contains("SNAPPY")
+        assert text.contains("Ada")
+        assert text.contains("Grace")
+        let plain = render_wave5("fixtures/sample_plain.parquet", Options { color: false, all: true, ..Options.defaults() })?
+        assert plain.contains("UNCOMPRESSED")
+        assert plain.contains("Alan")
+        let gzip = render_wave5("fixtures/sample_gzip.parquet", Options { color: false, all: true, ..Options.defaults() })?
+        assert gzip.contains("GZIP")
+        assert gzip.contains("Ada")
+    }
+}
+
+test "unsupported parquet codec still shows metadata and a note" {
+    provide { std.sys.Host } {
+        let text = render_wave5("fixtures/sample_zstd.parquet", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("[parquet]")
+        assert text.contains("ZSTD")
+        assert text.contains("schema:")
+        assert text.contains("unsupported codec")
+        assert text.contains("row preview skipped") || text.contains("note:")
+    }
+}
+
+test "truncated and corrupt parquet fail softly with a clear message" {
+    provide { std.sys.Host } {
+        let failed = false
+        let detail = ""
+        try {
+            let _ = render_wave5("fixtures/truncated.parquet", Options { color: false, all: true, ..Options.defaults() })?
+        } catch {
+            Error.Malformed { detail: d, .. } | Error.Limit { detail: d, .. } | Error.Io { detail: d, .. } => {
+                failed = true
+                detail = d
+            },
+            Error.Missing { path } => {
+                failed = true
+                detail = path
+            },
+            std.Malformed { .. } => {
+                failed = true
+                detail = "Parquet"
+            }
+        }
+        assert failed
+        assert detail.contains("Parquet") || detail.contains("truncated")
+        let failed2 = false
+        let detail2 = ""
+        try {
+            let _ = render_wave5("fixtures/corrupt.parquet", Options { color: false, all: true, ..Options.defaults() })?
+        } catch {
+            Error.Malformed { detail: d, .. } | Error.Limit { detail: d, .. } | Error.Io { detail: d, .. } => {
+                failed2 = true
+                detail2 = d
+            },
+            Error.Missing { path } => {
+                failed2 = true
+                detail2 = path
+            },
+            std.Malformed { .. } => {
+                failed2 = true
+                detail2 = "Parquet"
+            }
+        }
+        assert failed2
+        assert detail2.contains("Parquet") || detail2.contains("footer")
+    }
+}
+
+test "snappy decompressor round trips a literal payload" {
+    let src = std.bytes.Bytes.new()
+    src.push_byte(5)
+    src.push_byte(16)
+    src.push_str("hello")
+    let out = snappy_decompress(src.view_of())?
+    let text = std.text.from_utf8_slice(out)?
+    assert text == "hello"
+}
+
+test "wave 5 preview budgets stop early" {
+    provide { std.sys.Host } {
+        let pq = render_wave5("fixtures/sample.parquet", Options { color: false, lines: 2, all: false, ..Options.defaults() })?
+        assert pq.contains("Ada")
+        assert !pq.contains("Alan") || pq.contains("more rows")
+        let db = render_wave5("fixtures/sample.sqlite", Options { color: false, table: "users", lines: 1, all: false, ..Options.defaults() })?
+        assert db.contains("Ada")
+        assert db.contains("more rows")
+    }
+}
+
+test "gui badges cover ini sqlite and parquet" {
+    assert gui_badge(.Ini, false) == "INI"
+    assert gui_badge(.Sqlite, false) == "SQLI"
+    assert gui_badge(.Parquet, false) == "PARQ"
+    assert gui_badge_for_path("fixtures/sample.ini", .Ini, false) == "INI"
+    assert gui_badge_for_path("fixtures/sample.sqlite", .Sqlite, false) == "SQLI"
+    assert gui_badge_for_path("fixtures/sample.parquet", .Parquet, false) == "PARQ"
+}

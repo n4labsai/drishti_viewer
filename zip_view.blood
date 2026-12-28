@@ -1,6 +1,6 @@
 namespace drishti
 
-pub fn render_zip_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+pub fn render_zip_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
     let archive = open_zip_listing(path, data)?
     if !opts.entry.is_empty() {
         let inner = try {
@@ -26,6 +26,7 @@ pub fn render_zip_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes
             chapter: opts.chapter,
             depth: opts.depth,
             stream: opts.stream,
+            table: opts.table.clone(),
         }
         render_bytes(inner_name, inner, kind, nested, mut out)?
         return

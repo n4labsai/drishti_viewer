@@ -1,0 +1,1347 @@
+namespace drishti
+
+const PQ_MAX_DEPTH: u64 = 32
+const PQ_MAX_COLS: u64 = 256
+const PQ_MAX_PAGE: u64 = 16_777_216
+const PQ_MAX_FOOTER: u64 = 16_777_216
+
+struct PqSrc {
+    path: str
+    mem: Vec<u8>
+    size: u64
+    use_mem: bool
+}
+
+struct PqSchema {
+    name: str
+    physical: i64
+    converted: i64
+    logical: str
+    repetition: i64
+    children: i64
+    type_len: i64
+}
+
+struct PqCol {
+    path: str
+    codec: i64
+    encodings: Vec<i64>
+    num_values: i64
+    uncompressed: i64
+    compressed: i64
+    data_off: u64
+    dict_off: u64
+    stats: str
+}
+
+struct PqGroup {
+    rows: i64
+    cols: Vec<PqCol>
+}
+
+struct PqMeta {
+    version: i64
+    rows: i64
+    created: str
+    kv: Vec<str>
+    schema: Vec<PqSchema>
+    groups: Vec<PqGroup>
+}
+
+struct Thrift {
+    data: Vec<u8>
+    i: u64
+    last: i64
+    depth: u64
+}
+
+pub fn render_parquet_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let st = stat_path(path)?
+    let src = PqSrc { path: path.clone(), mem: [], size: st.len, use_mem: false }
+    render_parquet_src(src, opts, mut out)?
+}
+
+pub fn render_parquet_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let mem = Vec.with_capacity(data.len())
+    for b in data {
+        mem.push(b)
+    }
+    let src = PqSrc { path: path.clone(), mem, size: data.len(), use_mem: true }
+    render_parquet_src(src, opts, mut out)?
+}
+
+priv fn render_parquet_src(src: PqSrc, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if src.size < 12 {
+        fail .Malformed { path: src.path.clone(), detail: "truncated Parquet file: shorter than header, footer length, and magic" }
+    }
+    let head = pq_read(src, 0, 4)?
+    let tail = pq_read(src, src.size - 8, 8)?
+    if !starts_with_bytes(head, b"PAR1") {
+        fail .Malformed { path: src.path.clone(), detail: "not a Parquet file: missing PAR1 header magic" }
+    }
+    if tail.len() < 8 || tail[4] != 'P' || tail[5] != 'A' || tail[6] != 'R' || tail[7] != '1' {
+        fail .Malformed { path: src.path.clone(), detail: "truncated Parquet file: missing PAR1 footer magic" }
+    }
+    let footer_len = le32_bytes(tail, 0)
+    if footer_len == 0 || footer_len > PQ_MAX_FOOTER || footer_len + 8 > src.size {
+        fail .Malformed { path: src.path.clone(), detail: "Parquet footer length is invalid or truncated" }
+    }
+    let footer_at = src.size - 8 - footer_len
+    let footer = pq_read(src, footer_at, footer_len)?
+    let meta = parse_pq_meta(src.path, footer)?
+    if meta.schema.len() > PQ_MAX_COLS + 1 {
+        fail .Limit { path: src.path.clone(), detail: "Parquet schema exceeds 256 column cap" }
+    }
+    if !opts.plain {
+        let extra = human_size(src.size)
+        extra.push("  ")
+        extra.push_u64(meta.rows.to_u64())
+        extra.push(" rows")
+        header_line(mut out, src.path, .Parquet, extra, opts.color)
+    }
+    out.push_str("rows: ")
+    out.push_str(pq_i64(meta.rows))
+    out.push_str("\nrow groups: ")
+    out.push_str(push_u64_str(meta.groups.len()))
+    out.push_str("\nversion: ")
+    out.push_str(pq_i64(meta.version))
+    out.push_byte('\n')
+    if !meta.created.is_empty() {
+        out.push_str("created_by: ")
+        out.push_str(meta.created)
+        out.push_byte('\n')
+    }
+    for kv in meta.kv {
+        if kv.starts_with("ARROW:schema=") {
+            out.push_str("meta: ARROW:schema=<embedded>\n")
+        } else {
+            out.push_str("meta: ")
+            out.push_str(clip_display(kv, 120))
+            out.push_byte('\n')
+        }
+    }
+    out.push_str("schema:\n")
+    pq_write_schema(meta.schema, mut out)
+    let g: u64 = 0
+    while g < meta.groups.len() {
+        let group = meta.groups[g]
+        out.push_str("row group ")
+        out.push_str(push_u64_str(g))
+        out.push_str(": ")
+        out.push_str(pq_i64(group.rows))
+        out.push_str(" rows, ")
+        out.push_str(push_u64_str(group.cols.len()))
+        out.push_str(" columns\n")
+        for col in group.cols {
+            out.push_str("  ")
+            out.push_str(col.path)
+            out.push_str("  codec=")
+            out.push_str(pq_codec_name(col.codec))
+            out.push_str("  values=")
+            out.push_str(pq_i64(col.num_values))
+            out.push_str("  compressed=")
+            out.push_str(pq_i64(col.compressed))
+            out.push_str("  uncompressed=")
+            out.push_str(pq_i64(col.uncompressed))
+            if !col.stats.is_empty() {
+                out.push_str("  ")
+                out.push_str(col.stats)
+            }
+            out.push_byte('\n')
+        }
+        g += 1
+        if !opts.all && g >= 4 {
+            out.push_str("... more row groups (pass --all)\n")
+            break
+        }
+    }
+    pq_preview_rows(src, meta, opts, mut out)?
+}
+
+priv fn pq_preview_rows(src: PqSrc, meta: PqMeta, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if meta.groups.is_empty() {
+        out.push_str("(no row groups)\n")
+        return
+    }
+    let cap = if opts.all { 100_000 } else { if opts.lines == 0 { 200 } else { opts.lines } }
+    let group = meta.groups[0]
+    if group.cols.len() > PQ_MAX_COLS {
+        fail .Limit { path: src.path.clone(), detail: "Parquet row preview exceeds 256 column cap" }
+    }
+    let unsupported = ""
+    let columns = Vec.new()
+    let headers = Vec.new()
+    for col in group.cols {
+        headers.push(col.path.clone())
+        try {
+            columns.push(pq_decode_column(src, meta, col, cap)?)
+        } catch {
+            Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                if unsupported.is_empty() {
+                    unsupported = detail.clone()
+                } else {
+                    unsupported.push("; ")
+                    unsupported.push(detail)
+                }
+                columns.push([])
+            },
+            Error.Missing { path } => {
+                if unsupported.is_empty() {
+                    unsupported = path.clone()
+                } else {
+                    unsupported.push("; ")
+                    unsupported.push(path)
+                }
+                columns.push([])
+            }
+        }
+    }
+    if !unsupported.is_empty() {
+        out.push_str("note: ")
+        out.push_str(unsupported)
+        out.push_byte('\n')
+        let any = false
+        for c in columns {
+            if !c.is_empty() {
+                any = true
+            }
+        }
+        if !any {
+            out.push_str("row preview skipped; metadata and schema are shown above\n")
+            return
+        }
+    }
+    let rows_n = pq_preview_len(columns, cap, group.rows)
+    let table = Table.new()
+    table.headers = headers
+    let r: u64 = 0
+    while r < rows_n {
+        let row = Vec.new()
+        for c in columns {
+            if r < c.len() {
+                row.push(c[r].clone())
+            } else {
+                row.push("")
+            }
+        }
+        table.rows.push(row)
+        r += 1
+    }
+    table.more = group.rows.to_u64() > rows_n
+    out.push_byte('\n')
+    render_table(table, 0, mut out)
+}
+
+priv fn pq_preview_len(columns: Vec<Vec<str>>, cap: u64, group_rows: i64) -> u64 {
+    let n = group_rows.to_u64()
+    for c in columns {
+        if c.len() > 0 && c.len() < n {
+            n = c.len()
+        }
+    }
+    if cap > 0 && n > cap {
+        cap
+    } else {
+        n
+    }
+}
+
+priv fn parse_pq_meta(path: str, footer: [u8]) -> PqMeta fails { Error } {
+    let data = Vec.with_capacity(footer.len())
+    for b in footer {
+        data.push(b)
+    }
+    let t = Thrift { data, i: 0, last: 0, depth: 0 }
+    let root = thrift_struct(mut t)?
+    let version = thrift_i64(root, 1)
+    let rows = thrift_i64(root, 3)
+    let created = thrift_str(root, 6)
+    let kv = Vec.new()
+    match root.lookup(5) {
+        .Some(.List(items)) => {
+            for item in items {
+                match item {
+                    .Struct(s) => {
+                        let k = thrift_str(s, 1)
+                        let v = thrift_str(s, 2)
+                        let line = k
+                        line.push("=")
+                        line.push(v)
+                        kv.push(line)
+                    },
+                    _ => {}
+                }
+            }
+        },
+        _ => {}
+    }
+    let schema = Vec.new()
+    match root.lookup(2) {
+        .Some(.List(items)) => {
+            for item in items {
+                match item {
+                    .Struct(s) => schema.push(pq_schema_el(s)),
+                    _ => {}
+                }
+            }
+        },
+        _ => {}
+    }
+    let groups = Vec.new()
+    match root.lookup(4) {
+        .Some(.List(items)) => {
+            for item in items {
+                match item {
+                    .Struct(s) => groups.push(pq_row_group(path, s)?),
+                    _ => {}
+                }
+            }
+        },
+        _ => {}
+    }
+    if schema.is_empty() {
+        fail .Malformed { path: path.clone(), detail: "Parquet footer is missing a schema" }
+    }
+    PqMeta { version, rows, created, kv, schema, groups }
+}
+
+priv fn pq_schema_el(s: Map<i64, Tv>) -> PqSchema {
+    PqSchema {
+        name: thrift_str(s, 4),
+        physical: thrift_i64(s, 1),
+        converted: thrift_i64(s, 6),
+        logical: pq_logical(s),
+        repetition: thrift_i64(s, 3),
+        children: thrift_i64(s, 5),
+        type_len: thrift_i64(s, 2),
+    }
+}
+
+priv fn pq_logical(s: Map<i64, Tv>) -> str {
+    match s.lookup(10) {
+        .Some(.Struct(inner)) => {
+                if inner.contains(1) {
+                    return "STRING"
+                }
+                if inner.contains(2) {
+                    return "MAP"
+                }
+                if inner.contains(3) {
+                    return "LIST"
+                }
+                if inner.contains(5) {
+                    return "DECIMAL"
+                }
+                if inner.contains(6) {
+                    return "DATE"
+                }
+                if inner.contains(8) {
+                    return "TIMESTAMP"
+                }
+                "LOGICAL"
+        },
+        _ => "",
+    }
+}
+
+priv fn pq_row_group(path: str, s: Map<i64, Tv>) -> PqGroup fails { Error } {
+    let rows = thrift_i64(s, 3)
+    let cols = Vec.new()
+    match s.lookup(1) {
+        .Some(.List(items)) => {
+            if items.len() > PQ_MAX_COLS {
+                fail .Limit { path: path.clone(), detail: "Parquet row group exceeds 256 column cap" }
+            }
+            for item in items {
+                match item {
+                    .Struct(chunk) => cols.push(pq_col_chunk(chunk)),
+                    _ => {}
+                }
+            }
+        },
+        _ => {}
+    }
+    PqGroup { rows, cols }
+}
+
+priv fn pq_col_chunk(chunk: Map<i64, Tv>) -> PqCol {
+    let md = match chunk.lookup(3) {
+        .Some(.Struct(s)) => s,
+        _ => Map.new(),
+    }
+    let path = pq_path_in_schema(md)
+    let encodings = Vec.new()
+    match md.lookup(2) {
+        .Some(.List(items)) => {
+            for item in items {
+                match item {
+                    .Int(n) => encodings.push(n),
+                    _ => {}
+                }
+            }
+        },
+        _ => {}
+    }
+    PqCol {
+        path,
+        codec: thrift_i64(md, 4),
+        encodings,
+        num_values: thrift_i64(md, 5),
+        uncompressed: thrift_i64(md, 6),
+        compressed: thrift_i64(md, 7),
+        data_off: thrift_i64(md, 9).to_u64(),
+        dict_off: if md.contains(11) { thrift_i64(md, 11).to_u64() } else { 0 },
+        stats: pq_stats(md),
+    }
+}
+
+priv fn pq_path_in_schema(md: Map<i64, Tv>) -> str {
+    let path = ""
+    match md.lookup(3) {
+        .Some(.List(items)) => {
+            for i in 0..items.len() {
+                if i > 0 {
+                    path.push(".")
+                }
+                match items[i] {
+                    .Bin(b) => path.push(pq_bin_str(b)),
+                    _ => {}
+                }
+            }
+        },
+        _ => {}
+    }
+    path
+}
+
+priv fn pq_stats(md: Map<i64, Tv>) -> str {
+    match md.lookup(12) {
+        .Some(.Struct(s)) => {
+            let out = ""
+            if s.contains(3) {
+                out.push("nulls=")
+                out.push(pq_i64(thrift_i64(s, 3)))
+            }
+            if s.contains(6) {
+                if !out.is_empty() {
+                    out.push(" ")
+                }
+                out.push("min=")
+                out.push(pq_stat_bytes(thrift_bin(s, 6)))
+            }
+            if s.contains(5) {
+                if !out.is_empty() {
+                    out.push(" ")
+                }
+                out.push("max=")
+                out.push(pq_stat_bytes(thrift_bin(s, 5)))
+            }
+            out
+        },
+        _ => "",
+    }
+}
+
+priv fn pq_stat_bytes(b: Vec<u8>) -> str {
+    if b.len() == 4 {
+        let n = (b[0].to_u64()) | (b[1].to_u64() << 8) | (b[2].to_u64() << 16) | (b[3].to_u64() << 24)
+        return push_u64_str(n)
+    }
+    if b.len() <= 24 && pq_printable(b) {
+        let s = pq_bin_str(b)
+        if !s.is_empty() {
+            return s
+        }
+    }
+    let s = "bytes:"
+    s.push_u64(b.len())
+    s
+}
+
+enum Tv {
+    Int(i64)
+    Bin(Vec<u8>)
+    List(Vec<Tv>)
+    Struct(Map<i64, Tv>)
+    Bool(bool)
+    Other
+}
+
+priv fn thrift_struct(mut t: Thrift) -> Map<i64, Tv> fails { Error } {
+    if t.depth >= PQ_MAX_DEPTH {
+        fail .Limit { path: "", detail: "Parquet Thrift nesting depth exceeded 32" }
+    }
+    t.depth += 1
+    let saved = t.last
+    t.last = 0
+    let m = Map.new()
+    loop {
+        if t.i >= t.data.len() {
+            break
+        }
+        let field = thrift_field(mut t)?
+        if field.1 == 0 {
+            break
+        }
+        let v = thrift_value(mut t, field.1)?
+        m.insert(field.0, v)
+    }
+    t.last = saved
+    t.depth -= 1
+    m
+}
+
+priv fn thrift_field(mut t: Thrift) -> (i64, u8) fails { Error } {
+    if t.i >= t.data.len() {
+        fail .Malformed { path: "", detail: "truncated Parquet Thrift field" }
+    }
+    let h = t.data[t.i]
+    t.i += 1
+    let typ = h & 15
+    if typ == 0 {
+        return (0, 0)
+    }
+    let delta = (h >> 4).to_i64()
+    let fid = if delta == 0 {
+        zigzag64(thrift_uvarint(mut t)?)
+    } else {
+        t.last + delta
+    }
+    t.last = fid
+    (fid, typ)
+}
+
+priv fn thrift_value(mut t: Thrift, typ: u8) -> Tv fails { Error } {
+    if typ == 1 {
+        return .Bool(true)
+    }
+    if typ == 2 {
+        return .Bool(false)
+    }
+    if typ == 3 {
+        if t.i >= t.data.len() {
+            fail .Malformed { path: "", detail: "truncated Parquet Thrift byte" }
+        }
+        let v = t.data[t.i].to_i64()
+        t.i += 1
+        return .Int(v)
+    }
+    if typ == 4 || typ == 5 || typ == 6 {
+        return .Int(zigzag64(thrift_uvarint(mut t)?))
+    }
+    if typ == 7 {
+        if t.i + 8 > t.data.len() {
+            fail .Malformed { path: "", detail: "truncated Parquet Thrift double" }
+        }
+        t.i += 8
+        return .Other
+    }
+    if typ == 8 {
+        let n = thrift_uvarint(mut t)?
+        if n > PQ_MAX_PAGE || t.i + n > t.data.len() {
+            fail .Malformed { path: "", detail: "truncated Parquet Thrift binary" }
+        }
+        let b = Vec.with_capacity(n)
+        for _ in 0..n {
+            b.push(t.data[t.i])
+            t.i += 1
+        }
+        return .Bin(b)
+    }
+    if typ == 9 || typ == 10 {
+        if t.i >= t.data.len() {
+            fail .Malformed { path: "", detail: "truncated Parquet Thrift list" }
+        }
+        let h = t.data[t.i]
+        t.i += 1
+        let et = h & 15
+        let size = if (h >> 4) == 15 { thrift_uvarint(mut t)? } else { (h >> 4).to_u64() }
+        if size > 100_000 {
+            fail .Limit { path: "", detail: "Parquet Thrift list exceeds 100000 element cap" }
+        }
+        let items = Vec.new()
+        for _ in 0..size {
+            items.push(thrift_value(mut t, et)?)
+        }
+        return .List(items)
+    }
+    if typ == 12 {
+        return .Struct(thrift_struct(mut t)?)
+    }
+    if typ == 11 {
+        if t.i >= t.data.len() {
+            fail .Malformed { path: "", detail: "truncated Parquet Thrift map" }
+        }
+        let size = thrift_uvarint(mut t)?
+        if size == 0 {
+            return .Other
+        }
+        if t.i >= t.data.len() {
+            fail .Malformed { path: "", detail: "truncated Parquet Thrift map types" }
+        }
+        let kv = t.data[t.i]
+        t.i += 1
+        let kt = kv >> 4
+        let vt = kv & 15
+        for _ in 0..size {
+            let _k = thrift_value(mut t, kt)?
+            let _v = thrift_value(mut t, vt)?
+        }
+        return .Other
+    }
+    fail .Malformed { path: "", detail: "unsupported Parquet Thrift type" }
+}
+
+priv fn thrift_uvarint(mut t: Thrift) -> u64 fails { Error } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if t.i >= t.data.len() {
+            fail .Malformed { path: "", detail: "truncated Parquet Thrift varint" }
+        }
+        let b = t.data[t.i]
+        t.i += 1
+        v = v | ((b & 127).to_u64() << shift)
+        if b < 128 {
+            return v
+        }
+        shift += 7
+        if shift > 63 {
+            fail .Malformed { path: "", detail: "Parquet Thrift varint is too long" }
+        }
+    }
+}
+
+priv fn zigzag64(n: u64) -> i64 {
+    ((n >> 1).to_i64()) ^ (-((n & 1).to_i64()))
+}
+
+priv fn thrift_i64(m: Map<i64, Tv>, k: i64) -> i64 {
+    match m.lookup(k) {
+        .Some(.Int(n)) => n,
+        .Some(.Bool(b)) => if b { 1 } else { 0 },
+        _ => 0,
+    }
+}
+
+priv fn thrift_str(m: Map<i64, Tv>, k: i64) -> str {
+    pq_bin_str(thrift_bin(m, k))
+}
+
+priv fn thrift_bin(m: Map<i64, Tv>, k: i64) -> Vec<u8> {
+    match m.lookup(k) {
+        .Some(.Bin(b)) => b,
+        _ => [],
+    }
+}
+
+priv fn pq_decode_column(src: PqSrc, meta: PqMeta, col: PqCol, cap: u64) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    if col.codec != 0 && col.codec != 1 && col.codec != 2 {
+        let note = col.path.clone()
+        note.push(" uses unsupported codec ")
+        note.push(pq_codec_name(col.codec))
+        fail .Malformed { path: src.path.clone(), detail: note }
+    }
+    let physical = pq_physical_of(meta.schema, col.path)
+    let dict = if col.dict_off > 0 {
+        pq_read_dict(src, col, physical)?
+    } else {
+        []
+    }
+    pq_read_data_pages(src, col, physical, dict, cap)?
+}
+
+priv fn pq_physical_of(schema: Vec<PqSchema>, name: str) -> i64 {
+    for el in schema {
+        if el.name == name {
+            return el.physical
+        }
+    }
+    6
+}
+
+priv fn pq_read_dict(src: PqSrc, col: PqCol, physical: i64) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let page = pq_read_page(src, col.dict_off, col.codec)?
+    pq_plain_values(page.data, physical, page.num_values)?
+}
+
+priv fn pq_read_data_pages(src: PqSrc, col: PqCol, physical: i64, dict: Vec<str>, cap: u64) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let at = col.data_off
+    let values = Vec.new()
+    let pages: u64 = 0
+    while at < src.size && pages < 1024 {
+        if cap > 0 && values.len() >= cap {
+            break
+        }
+        if col.dict_off > 0 && at == col.dict_off {
+            break
+        }
+        let page = pq_read_page(src, at, col.codec)?
+        at = page.next
+        pages += 1
+        if page.kind == 2 {
+            continue
+        }
+        if page.kind != 0 && page.kind != 3 {
+            break
+        }
+        let decoded = pq_decode_data_page(page, physical, dict, col)?
+        for v in decoded {
+            values.push(v.clone())
+            if cap > 0 && values.len() >= cap {
+                break
+            }
+        }
+        if page.kind == 0 && values.len().to_i64() >= col.num_values && col.num_values > 0 {
+            break
+        }
+    }
+    values
+}
+
+struct PqPage {
+    kind: i64
+    encoding: i64
+    num_values: i64
+    def_enc: i64
+    data: Vec<u8>
+    next: u64
+    v2: bool
+    def_len: u64
+}
+
+priv fn pq_read_page(src: PqSrc, at: u64, codec: i64) -> PqPage needs { std.sys.Fs } fails { Error } {
+    if at >= src.size {
+        fail .Malformed { path: src.path.clone(), detail: "Parquet page offset is past EOF" }
+    }
+    let prefix_n = std.num.min(512, src.size - at)
+    let prefix = pq_read(src, at, prefix_n)?
+    let data = Vec.with_capacity(prefix.len())
+    for b in prefix {
+        data.push(b)
+    }
+    let t = Thrift { data, i: 0, last: 0, depth: 0 }
+    let hdr = thrift_struct(mut t)?
+    let header_len = t.i
+    if header_len == 0 || at + header_len > src.size {
+        fail .Malformed { path: src.path.clone(), detail: "truncated Parquet page header" }
+    }
+    let compressed = thrift_i64(hdr, 3)
+    let uncompressed = thrift_i64(hdr, 2)
+    if compressed < 0 || uncompressed < 0 || compressed.to_u64() > PQ_MAX_PAGE || uncompressed.to_u64() > PQ_MAX_PAGE {
+        fail .Limit { path: src.path.clone(), detail: "Parquet page exceeds 16 MiB cap" }
+    }
+    let payload = pq_read(src, at + header_len, compressed.to_u64())?
+    if payload.len() < compressed.to_u64() {
+        fail .Malformed { path: src.path.clone(), detail: "truncated Parquet page payload" }
+    }
+    let raw = pq_decompress(src.path, payload, codec, uncompressed.to_u64())?
+    let kind = thrift_i64(hdr, 1)
+    let encoding = match hdr.lookup(5) {
+        .Some(.Struct(s)) => thrift_i64(s, 2),
+        _ => match hdr.lookup(7) {
+            .Some(.Struct(s)) => thrift_i64(s, 2),
+            _ => match hdr.lookup(8) {
+                .Some(.Struct(s)) => thrift_i64(s, 4),
+                _ => 0,
+            },
+        },
+    }
+    let num_values = match hdr.lookup(5) {
+        .Some(.Struct(s)) => thrift_i64(s, 1),
+        _ => match hdr.lookup(7) {
+            .Some(.Struct(s)) => thrift_i64(s, 1),
+            _ => match hdr.lookup(8) {
+                .Some(.Struct(s)) => thrift_i64(s, 1),
+                _ => 0,
+            },
+        },
+    }
+    let def_enc = match hdr.lookup(5) {
+        .Some(.Struct(s)) => thrift_i64(s, 3),
+        _ => 3,
+    }
+    let v2 = kind == 3
+    let def_len = match hdr.lookup(8) {
+        .Some(.Struct(s)) => thrift_i64(s, 6).to_u64(),
+        _ => 0,
+    }
+    PqPage {
+        kind,
+        encoding,
+        num_values,
+        def_enc,
+        data: raw,
+        next: at + header_len + compressed.to_u64(),
+        v2,
+        def_len,
+    }
+}
+
+priv fn pq_decode_data_page(page: PqPage, physical: i64, dict: Vec<str>, col: PqCol) -> Vec<str> fails { Error } {
+    let data = page.data
+    let at: u64 = 0
+    let max_def = pq_max_def(col)
+    let present = Vec.new()
+    if page.v2 {
+        at = page.def_len
+        if max_def > 0 {
+            present = pq_rle_levels(data, 0, page.def_len, page.num_values.to_u64(), 1)?
+        }
+    } else {
+        if max_def > 0 {
+            if data.len() < 4 {
+                fail .Malformed { path: "", detail: "truncated Parquet definition levels" }
+            }
+            let n = le32_vec(data, 0)
+            at = 4 + n
+            if at > data.len() {
+                fail .Malformed { path: "", detail: "truncated Parquet definition levels" }
+            }
+            present = pq_rle_levels(data, 4, n, page.num_values.to_u64(), 1)?
+        }
+    }
+    let body = pq_slice(data, at, data.len() - at)
+    let raw_vals = if page.encoding == 8 || page.encoding == 2 {
+        pq_dict_values(body, dict, pq_needed(present, page.num_values.to_u64(), max_def))?
+    } else {
+        if page.encoding == 0 {
+            pq_plain_values(body, physical, pq_needed(present, page.num_values.to_u64(), max_def).to_i64())?
+        } else {
+            fail .Malformed { path: "", detail: "unsupported Parquet encoding" }
+        }
+    }
+    if max_def == 0 {
+        return raw_vals
+    }
+    let out = Vec.new()
+    let vi: u64 = 0
+    let n = page.num_values.to_u64()
+    let i: u64 = 0
+    while i < n {
+        let def = if i < present.len() { present[i] } else { 0 }
+        if def >= max_def {
+            if vi < raw_vals.len() {
+                out.push(raw_vals[vi].clone())
+                vi += 1
+            } else {
+                out.push("")
+            }
+        } else {
+            out.push("NULL")
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn pq_max_def(col: PqCol) -> u64 {
+    let _ = col
+    1
+}
+
+priv fn pq_needed(present: Vec<u64>, n: u64, max_def: u64) -> u64 {
+    if max_def == 0 {
+        return n
+    }
+    let c: u64 = 0
+    for d in present {
+        if d >= max_def {
+            c += 1
+        }
+    }
+    c
+}
+
+priv fn pq_plain_values(data: [u8], physical: i64, n: i64) -> Vec<str> fails { Error } {
+    let out = Vec.new()
+    let at: u64 = 0
+    let i: i64 = 0
+    if physical == 0 {
+        let bit: u64 = 0
+        while i < n {
+            if at >= data.len() {
+                fail .Malformed { path: "", detail: "truncated Parquet boolean values" }
+            }
+            let set = (data[at] & (1 << bit).to_u8()) != 0
+            out.push(if set { "true" } else { "false" })
+            bit += 1
+            if bit == 8 {
+                bit = 0
+                at += 1
+            }
+            i += 1
+        }
+        return out
+    }
+    while i < n {
+        if physical == 1 {
+            if at + 4 > data.len() {
+                fail .Malformed { path: "", detail: "truncated Parquet INT32 values" }
+            }
+            out.push(pq_i64(le32_bytes_i(data, at)))
+            at += 4
+        } else {
+            if physical == 2 {
+                if at + 8 > data.len() {
+                    fail .Malformed { path: "", detail: "truncated Parquet INT64 values" }
+                }
+                out.push(pq_i64(le64_i(data, at)))
+                at += 8
+            } else {
+                if physical == 4 {
+                    if at + 4 > data.len() {
+                        fail .Malformed { path: "", detail: "truncated Parquet FLOAT values" }
+                    }
+                    out.push(pq_f32(data, at))
+                    at += 4
+                } else {
+                    if physical == 5 {
+                        if at + 8 > data.len() {
+                            fail .Malformed { path: "", detail: "truncated Parquet DOUBLE values" }
+                        }
+                        out.push(pq_f64(data, at))
+                        at += 8
+                    } else {
+                        if physical == 6 {
+                            if at + 4 > data.len() {
+                                fail .Malformed { path: "", detail: "truncated Parquet BYTE_ARRAY length" }
+                            }
+                            let ln = le32_vec(data, at)
+                            at += 4
+                            if at + ln > data.len() {
+                                fail .Malformed { path: "", detail: "truncated Parquet BYTE_ARRAY payload" }
+                            }
+                            out.push(pq_bin_str(pq_slice(data, at, ln)))
+                            at += ln
+                        } else {
+                            fail .Malformed { path: "", detail: "unsupported Parquet physical type" }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn pq_dict_values(data: [u8], dict: Vec<str>, n: u64) -> Vec<str> fails { Error } {
+    if data.is_empty() {
+        return []
+    }
+    let width = data[0].to_u64()
+    if width > 32 {
+        fail .Malformed { path: "", detail: "Parquet dictionary bit width is invalid" }
+    }
+    let idx = pq_rle_hybrid(data, 1, data.len() - 1, n, width)?
+    let out = Vec.new()
+    for i in idx {
+        if i >= dict.len() {
+            fail .Malformed { path: "", detail: "Parquet dictionary index is out of range" }
+        }
+        out.push(dict[i].clone())
+    }
+    out
+}
+
+priv fn pq_rle_levels(data: [u8], at: u64, n: u64, count: u64, width: u64) -> Vec<u64> fails { Error } {
+    pq_rle_hybrid(data, at, n, count, width)?
+}
+
+priv fn pq_rle_hybrid(data: [u8], start: u64, n: u64, count: u64, width: u64) -> Vec<u64> fails { Error } {
+    let out = Vec.new()
+    if width == 0 {
+        for _ in 0..count {
+            out.push(0)
+        }
+        return out
+    }
+    let at = start
+    let end = std.num.min(data.len(), start + n)
+    while out.len() < count && at < end {
+        let hdr = pq_uvarint_at(data, mut at, end)?
+        if (hdr & 1) == 0 {
+            let run = hdr >> 1
+            let bytes = (width + 7) / 8
+            if at + bytes > end {
+                fail .Malformed { path: "", detail: "truncated Parquet RLE run" }
+            }
+            let val = pq_le_width(data, at, bytes)
+            at += bytes
+            let k: u64 = 0
+            while k < run && out.len() < count {
+                out.push(val)
+                k += 1
+            }
+        } else {
+            let groups = hdr >> 1
+            let values = groups * 8
+            let bits = values * width
+            let bytes = (bits + 7) / 8
+            if at + bytes > end {
+                fail .Malformed { path: "", detail: "truncated Parquet bit-packed run" }
+            }
+            let k: u64 = 0
+            while k < values && out.len() < count {
+                out.push(pq_bitpack(data, at, k, width))
+                k += 1
+            }
+            at += bytes
+        }
+    }
+    out
+}
+
+priv fn pq_bitpack(data: [u8], at: u64, index: u64, width: u64) -> u64 {
+    let bit = index * width
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < width {
+        let b = bit + i
+        let byte = at + b / 8
+        if byte < data.len() {
+            let set = (data[byte] >> (b % 8).to_u8()) & 1
+            v = v | (set.to_u64() << i)
+        }
+        i += 1
+    }
+    v
+}
+
+priv fn pq_le_width(data: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < n && at + i < data.len() {
+        v = v | (data[at + i].to_u64() << (8 * i))
+        i += 1
+    }
+    v
+}
+
+priv fn pq_uvarint_at(data: [u8], mut at: u64, end: u64) -> u64 fails { Error } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if at >= end || at >= data.len() {
+            fail .Malformed { path: "", detail: "truncated Parquet RLE varint" }
+        }
+        let b = data[at]
+        at += 1
+        v = v | ((b & 127).to_u64() << shift)
+        if b < 128 {
+            return v
+        }
+        shift += 7
+        if shift > 63 {
+            fail .Malformed { path: "", detail: "Parquet RLE varint is too long" }
+        }
+    }
+}
+
+pub fn snappy_decompress(src: [u8]) -> Vec<u8> fails { Error } {
+    snappy_decompress_at(src)?
+}
+
+priv fn snappy_decompress_at(src: [u8]) -> Vec<u8> fails { Error } {
+    let at: u64 = 0
+    let ulen = pq_uvarint_at(src, mut at, src.len())?
+    if ulen > PQ_MAX_PAGE {
+        fail .Limit { path: "", detail: "Snappy output exceeds 16 MiB cap" }
+    }
+    let out = Vec.with_capacity(ulen)
+    while at < src.len() {
+        let tag = src[at]
+        at += 1
+        let kind = tag & 3
+        if kind == 0 {
+            let n = snappy_lit_len(src, mut at, tag)?
+            if at + n > src.len() || out.len() + n > ulen {
+                fail .Malformed { path: "", detail: "truncated Snappy literal" }
+            }
+            for _ in 0..n {
+                out.push(src[at])
+                at += 1
+            }
+        } else {
+            let copy = snappy_copy(src, mut at, tag)?
+            if copy.1 == 0 || copy.1 > out.len() {
+                fail .Malformed { path: "", detail: "Snappy copy offset is invalid" }
+            }
+            if out.len() + copy.0 > ulen {
+                fail .Malformed { path: "", detail: "Snappy copy exceeds declared length" }
+            }
+            let k: u64 = 0
+            while k < copy.0 {
+                let b = out[out.len() - copy.1]
+                out.push(b)
+                k += 1
+            }
+        }
+    }
+    if out.len() != ulen {
+        fail .Malformed { path: "", detail: "Snappy output length mismatch" }
+    }
+    out
+}
+
+priv fn snappy_lit_len(src: [u8], mut at: u64, tag: u8) -> u64 fails { Error } {
+    let n = (tag >> 2).to_u64()
+    if n < 60 {
+        return n + 1
+    }
+    let extra = n - 59
+    if at + extra > src.len() {
+        fail .Malformed { path: "", detail: "truncated Snappy literal length" }
+    }
+    let v = pq_le_width(src, at, extra)
+    at += extra
+    v + 1
+}
+
+priv fn snappy_copy(src: [u8], mut at: u64, tag: u8) -> (u64, u64) fails { Error } {
+    let kind = tag & 3
+    if kind == 1 {
+        if at >= src.len() {
+            fail .Malformed { path: "", detail: "truncated Snappy copy-1" }
+        }
+        let len = ((tag >> 2) & 7).to_u64() + 4
+        let off = (((tag >> 5).to_u64()) << 8) | src[at].to_u64()
+        at += 1
+        return (len, off)
+    }
+    if kind == 2 {
+        if at + 2 > src.len() {
+            fail .Malformed { path: "", detail: "truncated Snappy copy-2" }
+        }
+        let len = (tag >> 2).to_u64() + 1
+        let off = src[at].to_u64() | (src[at + 1].to_u64() << 8)
+        at += 2
+        return (len, off)
+    }
+    if at + 4 > src.len() {
+        fail .Malformed { path: "", detail: "truncated Snappy copy-4" }
+    }
+    let len = (tag >> 2).to_u64() + 1
+    let off = src[at].to_u64() | (src[at + 1].to_u64() << 8) | (src[at + 2].to_u64() << 16) | (src[at + 3].to_u64() << 24)
+    at += 4
+    (len, off)
+}
+
+priv fn pq_decompress(path: str, payload: [u8], codec: i64, uncompressed: u64) -> Vec<u8> fails { Error } {
+    if codec == 0 {
+        let out = Vec.with_capacity(payload.len())
+        for b in payload {
+            out.push(b)
+        }
+        return out
+    }
+    if codec == 1 {
+        return snappy_decompress(payload)?
+    }
+    if codec == 2 {
+        return pq_gunzip(path, payload, uncompressed)?
+    }
+    fail .Malformed { path: path.clone(), detail: "unsupported Parquet codec" }
+}
+
+priv fn pq_gunzip(path: str, payload: [u8], uncompressed: u64) -> Vec<u8> fails { Error } {
+    if payload.len() < 18 || payload[0] != 0x1f || payload[1] != 0x8b {
+        fail .Malformed { path: path.clone(), detail: "Parquet GZIP page is not a gzip stream" }
+    }
+    let flg = payload[3]
+    let i: u64 = 10
+    if (flg & 4) != 0 {
+        if i + 2 > payload.len() {
+            fail .Malformed { path: path.clone(), detail: "truncated Parquet GZIP extra field" }
+        }
+        let xlen = payload[i].to_u64() | (payload[i + 1].to_u64() << 8)
+        i += 2 + xlen
+    }
+    if (flg & 8) != 0 {
+        while i < payload.len() && payload[i] != 0 {
+            i += 1
+        }
+        i += 1
+    }
+    if (flg & 16) != 0 {
+        while i < payload.len() && payload[i] != 0 {
+            i += 1
+        }
+        i += 1
+    }
+    if (flg & 2) != 0 {
+        i += 2
+    }
+    if i + 8 > payload.len() {
+        fail .Malformed { path: path.clone(), detail: "truncated Parquet GZIP stream" }
+    }
+    let body = payload[i..(payload.len() - 8)]
+    let max_out = if uncompressed == 0 { PQ_MAX_PAGE } else { uncompressed + 16 }
+    try {
+        std.compress.deflate.inflate_raw(body, max_out)?
+    } catch {
+        std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => {
+            fail .Malformed { path: path.clone(), detail: "Parquet GZIP page could not be inflated" }
+        }
+    }
+}
+
+priv fn pq_write_schema(schema: Vec<PqSchema>, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < schema.len() {
+        let el = schema[i]
+        let indent = if i == 0 { 0 } else { 1 }
+        write_indent_n(indent, mut out)
+        out.push_str(el.name)
+        if el.children > 0 {
+            out.push_str("  group children=")
+            out.push_str(pq_i64(el.children))
+        } else {
+            out.push_str("  ")
+            out.push_str(pq_phys_name(el.physical))
+            if !el.logical.is_empty() {
+                out.push_str(" (")
+                out.push_str(el.logical)
+                out.push_str(")")
+            } else {
+                if el.converted == 0 && el.physical == 6 {
+                    out.push_str(" (UTF8)")
+                }
+            }
+            out.push_str("  ")
+            out.push_str(pq_rep_name(el.repetition))
+        }
+        out.push_byte('\n')
+        i += 1
+    }
+}
+
+priv fn pq_phys_name(n: i64) -> str {
+    match n {
+        0 => "BOOLEAN",
+        1 => "INT32",
+        2 => "INT64",
+        3 => "INT96",
+        4 => "FLOAT",
+        5 => "DOUBLE",
+        6 => "BYTE_ARRAY",
+        7 => "FIXED_LEN_BYTE_ARRAY",
+        _ => "UNKNOWN",
+    }
+}
+
+priv fn pq_rep_name(n: i64) -> str {
+    match n {
+        0 => "required",
+        1 => "optional",
+        2 => "repeated",
+        _ => "unknown",
+    }
+}
+
+priv fn pq_codec_name(n: i64) -> str {
+    match n {
+        0 => "UNCOMPRESSED",
+        1 => "SNAPPY",
+        2 => "GZIP",
+        3 => "LZO",
+        4 => "BROTLI",
+        5 => "LZ4",
+        6 => "ZSTD",
+        7 => "LZ4_RAW",
+        _ => "UNKNOWN",
+    }
+}
+
+priv fn pq_read(src: PqSrc, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if src.use_mem {
+        if at >= src.mem.len() {
+            return []
+        }
+        let end = std.num.min(src.mem.len(), at + n)
+        return pq_slice(src.mem, at, end - at)
+    }
+    read_span(src.path, at, n)?
+}
+
+priv fn pq_slice(data: [u8], at: u64, n: u64) -> Vec<u8> {
+    let out = Vec.new()
+    if at >= data.len() {
+        return out
+    }
+    let end = std.num.min(data.len(), at + n)
+    for i in at..end {
+        out.push(data[i])
+    }
+    out
+}
+
+priv fn pq_printable(b: [u8]) -> bool {
+    for x in b {
+        if x < 32 || x > 126 {
+            return false
+        }
+    }
+    !b.is_empty()
+}
+
+priv fn pq_bin_str(b: [u8]) -> str {
+    std.text.from_utf8_slice(b) ?? lossy(b)
+}
+
+priv fn pq_i64(n: i64) -> str {
+    let s = ""
+    std.text.push_i64(mut s, n)
+    s
+}
+
+priv fn le32_bytes(data: [u8], at: u64) -> u64 {
+    if at + 3 >= data.len() {
+        0
+    } else {
+        data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16) | (data[at + 3].to_u64() << 24)
+    }
+}
+
+priv fn le32_vec(data: [u8], at: u64) -> u64 {
+    le32_bytes(data, at)
+}
+
+priv fn le32_bytes_i(data: [u8], at: u64) -> i64 {
+    let u = le32_bytes(data, at)
+    if u >= 2147483648 {
+        (u.to_i64()) - 4294967296
+    } else {
+        u.to_i64()
+    }
+}
+
+priv fn le64_i(data: [u8], at: u64) -> i64 {
+    let u: u64 = 0
+    for i in 0..8 {
+        if at + i < data.len() {
+            u = u | (data[at + i].to_u64() << (8 * i))
+        }
+    }
+    u.to_i64()
+}
+
+priv fn pq_f32(data: [u8], at: u64) -> str {
+    let bits = le32_bytes(data, at).to_u32()
+    let f = std.f32.from_bits(bits)
+    let s = ""
+    std.text.push_f32_shortest(mut s, f)
+    s
+}
+
+priv fn pq_f64(data: [u8], at: u64) -> str {
+    let bits: u64 = 0
+    for i in 0..8 {
+        bits = bits | (data[at + i].to_u64() << (8 * i))
+    }
+    let f = std.f64.from_bits(bits)
+    let s = ""
+    std.text.push_f64_shortest(mut s, f)
+    s
+}

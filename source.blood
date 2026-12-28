@@ -50,11 +50,42 @@ pub fn read_prefix(path: str, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { Er
     std.bytes.Bytes.into_vec(move buf)
 }
 
+pub fn read_span(path: str, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        std.sys.IoError { kind, path: p } => {
+            if kind is .NotFound {
+                fail .Missing { path: p }
+            }
+            fail .Io { path: p, detail: "open failed" }
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    try {
+        let _ = std.sys.Fs.read_at(fd, at, n, mut buf)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail .Io { path: p, detail: "read failed" }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
 pub fn detect_path(path: str) -> Kind needs { std.sys.Fs } fails { Error } {
     let st = stat_path(path)?
     if st.kind is .Dir {
         return .Directory
     }
     let prefix = read_prefix(path, PREFIX_BYTES)?
-    detect(path, prefix, false)
+    let kind = detect(path, prefix, false)
+    if kind is .Parquet || starts_with_bytes(prefix, b"PAR1") {
+        if st.len >= 8 {
+            let tail = read_span(path, st.len - 4, 4)?
+            if starts_with_bytes(prefix, b"PAR1") && (tail.len() < 4 || !starts_with_bytes(tail, b"PAR1")) {
+                return .Parquet
+            }
+        }
+        return .Parquet
+    }
+    kind
 }

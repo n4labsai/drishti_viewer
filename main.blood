@@ -38,6 +38,8 @@ pub struct Args {
     chapter: u64 = 0,
     @cli.Command(long: "depth", help: "Collapse XML deeper than N levels")
     depth: u64 = 0,
+    @cli.Command(long: "table", help: "SQLite table name to preview")
+    table: str = "",
     @cli.Command(long: "gui", help: "Open the native desktop viewer")
     gui: bool = false,
     @cli.Command(long: "gui-ready", help: "Write a ready stamp after the first GUI frame")
@@ -64,6 +66,7 @@ pub fn options_from(a: Args, color: bool) -> Options {
         chapter: a.chapter,
         depth: a.depth,
         stream: true,
+        table: a.table.clone(),
     }
 }
 
@@ -81,7 +84,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
 }
 
 fn run() needs { std.sys.Host, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, GuiHost } fails { Error, std.sys.IoError, cli.Usage } {
-    let args = cli.try_parse_env_as<Args>("drishti", "0.2.0")?
+    let args = cli.try_parse_env_as<Args>("drishti", "0.3.0")?
     let fd: i32 = 1
     let tty = std.sys.Stdio.is_tty(fd)
     let opts = options_from(args, tty)

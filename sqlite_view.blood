@@ -1,0 +1,822 @@
+namespace drishti
+
+const SQLITE_MAX_DEPTH: u64 = 32
+const SQLITE_MAX_PAGES: u64 = 4096
+const SQLITE_MAX_COLS: u64 = 256
+const SQLITE_COUNT_PAGES: u64 = 64
+const SQLITE_MAX_PAYLOAD: u64 = 1_048_576
+
+struct SqlSrc {
+    path: str
+    mem: Vec<u8>
+    size: u64
+    use_mem: bool
+}
+
+struct SqlHeader {
+    page_size: u64
+    reserved: u64
+    usable: u64
+    write_ver: u8
+    read_ver: u8
+    pages: u64
+    encoding: u64
+    schema_ver: u64
+    user_ver: u64
+    change: u64
+}
+
+struct SqlObj {
+    kind: str
+    name: str
+    tbl: str
+    root: u64
+    sql: str
+}
+
+struct SqlWalk {
+    depth: u64
+    pages: u64
+    seen: Set<u64>
+}
+
+pub fn render_sqlite_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let st = stat_path(path)?
+    let src = SqlSrc { path: path.clone(), mem: [], size: st.len, use_mem: false }
+    render_sqlite_src(src, opts, mut out)?
+    sqlite_note_sidecars(path, mut out)
+}
+
+pub fn render_sqlite_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let mem = Vec.with_capacity(data.len())
+    for b in data {
+        mem.push(b)
+    }
+    let src = SqlSrc { path: path.clone(), mem, size: data.len(), use_mem: true }
+    render_sqlite_src(src, opts, mut out)?
+}
+
+priv fn render_sqlite_src(src: SqlSrc, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if src.size < 100 {
+        fail .Malformed { path: src.path.clone(), detail: "truncated SQLite file: header is shorter than 100 bytes" }
+    }
+    let header_bytes = sql_read(src, 0, 100)?
+    if !starts_with_bytes(header_bytes, b"SQLite format 3\0") {
+        fail .Malformed { path: src.path.clone(), detail: "not a SQLite database: missing 'SQLite format 3' header" }
+    }
+    let hdr = parse_sqlite_header(src.path, header_bytes, src.size)?
+    if !opts.plain {
+        let extra = sqlite_header_extra(hdr, src.size)
+        header_line(mut out, src.path, .Sqlite, extra, opts.color)
+    }
+    out.push_str("page size: ")
+    out.push_str(push_u64_str(hdr.page_size))
+    out.push_str("\nencoding: ")
+    out.push_str(sqlite_encoding_name(hdr.encoding))
+    out.push_str("\npages: ")
+    out.push_str(push_u64_str(hdr.pages))
+    out.push_str("\nschema version: ")
+    out.push_str(push_u64_str(hdr.schema_ver))
+    out.push_str("\nuser version: ")
+    out.push_str(push_u64_str(hdr.user_ver))
+    out.push_byte('\n')
+    let objs = sqlite_master(src, hdr)?
+    out.push_str("objects: ")
+    out.push_str(push_u64_str(objs.len()))
+    out.push_byte('\n')
+    for obj in objs {
+        out.push_str(obj.kind)
+        out.push_str(" ")
+        out.push_str(obj.name)
+        if obj.root > 0 {
+            out.push_str("  root=")
+            out.push_str(push_u64_str(obj.root))
+        }
+        if obj.kind == "table" && obj.root > 0 && !sqlite_without_rowid(obj.sql) {
+            let count = sqlite_count_rows(src, hdr, obj.root)
+            out.push_str("  rows=")
+            out.push_str(count)
+        }
+        out.push_byte('\n')
+        if !obj.sql.is_empty() {
+            out.push_str("  ")
+            out.push_str(obj.sql)
+            out.push_byte('\n')
+        }
+    }
+    let cap = sqlite_row_cap(opts)
+    let want = opts.table.clone()
+    let shown: u64 = 0
+    for obj in objs {
+        if obj.kind != "table" {
+            continue
+        }
+        if !want.is_empty() && obj.name != want {
+            continue
+        }
+        if sqlite_without_rowid(obj.sql) {
+            out.push_str("\ntable ")
+            out.push_str(obj.name)
+            out.push_str(": WITHOUT ROWID tables are listed from sqlite_master; row preview is not available yet\n")
+            continue
+        }
+        if obj.root == 0 {
+            continue
+        }
+        out.push_byte('\n')
+        out.push_str("table ")
+        out.push_str(obj.name)
+        out.push_byte('\n')
+        let cols = sqlite_columns(obj.sql)
+        if cols.len() > SQLITE_MAX_COLS {
+            fail .Limit { path: src.path.clone(), detail: "SQLite table exceeds 256 column preview cap" }
+        }
+        let rows = sqlite_preview_rows(src, hdr, obj.root, cap)?
+        let table = Table.new()
+        table.headers = cols
+        table.rows = rows.rows
+        table.more = rows.more
+        render_table(table, 0, mut out)
+        shown += 1
+        if !want.is_empty() {
+            break
+        }
+        if !opts.all && shown >= 8 && want.is_empty() {
+            out.push_str("... more tables (pass --table NAME or --all)\n")
+            break
+        }
+    }
+    if !want.is_empty() && shown == 0 {
+        fail .Missing { path: want }
+    }
+}
+
+priv fn sqlite_row_cap(opts: Options) -> u64 {
+    if opts.all {
+        100_000
+    } else {
+        if opts.lines == 0 {
+            200
+        } else {
+            opts.lines
+        }
+    }
+}
+
+priv fn sqlite_header_extra(hdr: SqlHeader, size: u64) -> str {
+    let s = human_size(size)
+    s.push("  ")
+    s.push_u64(hdr.page_size)
+    s.push(" B pages")
+    s
+}
+
+priv fn sqlite_note_sidecars(path: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    let wal = path.clone()
+    wal.push("-wal")
+    let journal = path.clone()
+    journal.push("-journal")
+    let wal_on = try {
+        std.sys.Fs.exists(wal)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let journal_on = try {
+        std.sys.Fs.exists(journal)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if wal_on {
+        out.push_str("note: WAL file is present; this read-only view uses the main database pages only\n")
+    }
+    if journal_on {
+        out.push_str("note: rollback journal is present; this read-only view does not apply it\n")
+    }
+}
+
+priv fn parse_sqlite_header(path: str, h: [u8], size: u64) -> SqlHeader fails { Error } {
+    if h.len() < 100 {
+        fail .Malformed { path: path.clone(), detail: "truncated SQLite header" }
+    }
+    let raw_ps = be16(h, 16)
+    let page_size = if raw_ps == 1 { 65536 } else { raw_ps }
+    if page_size < 512 || page_size > 65536 || (page_size & (page_size - 1)) != 0 {
+        fail .Malformed { path: path.clone(), detail: "SQLite page size is invalid" }
+    }
+    let reserved = h[20].to_u64()
+    if reserved >= page_size {
+        fail .Malformed { path: path.clone(), detail: "SQLite reserved page space is invalid" }
+    }
+    let usable = page_size - reserved
+    let pages_hdr = be32(h, 28)
+    let pages = if pages_hdr > 0 { pages_hdr } else { size / page_size }
+    if pages == 0 {
+        fail .Malformed { path: path.clone(), detail: "truncated SQLite file: no complete pages" }
+    }
+    if size < page_size {
+        fail .Malformed { path: path.clone(), detail: "truncated SQLite file: shorter than one page" }
+    }
+    SqlHeader {
+        page_size,
+        reserved,
+        usable,
+        write_ver: h[18],
+        read_ver: h[19],
+        pages,
+        encoding: be32(h, 56),
+        schema_ver: be32(h, 40),
+        user_ver: be32(h, 60),
+        change: be32(h, 24),
+    }
+}
+
+priv fn sqlite_encoding_name(enc: u64) -> str {
+    if enc == 2 {
+        "UTF-16le"
+    } else {
+        if enc == 3 {
+            "UTF-16be"
+        } else {
+            "UTF-8"
+        }
+    }
+}
+
+priv fn sqlite_master(src: SqlSrc, hdr: SqlHeader) -> Vec<SqlObj> needs { std.sys.Fs } fails { Error } {
+    let rows = sqlite_preview_rows(src, hdr, 1, 10_000)?
+    let objs = Vec.new()
+    for row in rows.rows {
+        if row.len() < 5 {
+            continue
+        }
+        objs.push(SqlObj {
+            kind: row[0].clone(),
+            name: row[1].clone(),
+            tbl: row[2].clone(),
+            root: std.num.parse_u64(row[3]) ?? 0,
+            sql: row[4].clone(),
+        })
+    }
+    objs
+}
+
+struct SqlRows {
+    rows: Vec<Vec<str>>
+    more: bool
+}
+
+priv fn sqlite_preview_rows(src: SqlSrc, hdr: SqlHeader, root: u64, cap: u64) -> SqlRows needs { std.sys.Fs } fails { Error } {
+    let walk = SqlWalk { depth: 0, pages: 0, seen: Set.new() }
+    let rows = Vec.new()
+    sqlite_walk_table(src, hdr, root, cap, mut walk, mut rows)?
+    let more = cap > 0 && rows.len() >= cap
+    SqlRows { rows, more }
+}
+
+priv fn sqlite_walk_table(src: SqlSrc, hdr: SqlHeader, page_no: u64, cap: u64, mut walk: SqlWalk, mut rows: Vec<Vec<str>>) needs { std.sys.Fs } fails { Error } {
+    if cap > 0 && rows.len() >= cap {
+        return
+    }
+    if walk.depth >= SQLITE_MAX_DEPTH {
+        fail .Limit { path: src.path.clone(), detail: "SQLite B-tree depth exceeded 32" }
+    }
+    if walk.pages >= SQLITE_MAX_PAGES {
+        fail .Limit { path: src.path.clone(), detail: "SQLite B-tree page visit cap exceeded" }
+    }
+    if page_no == 0 || page_no > hdr.pages + 1 {
+        fail .Malformed { path: src.path.clone(), detail: "SQLite B-tree page number is out of range" }
+    }
+    if walk.seen.contains(page_no) {
+        fail .Malformed { path: src.path.clone(), detail: "SQLite B-tree page cycle detected" }
+    }
+    walk.seen.insert(page_no)
+    walk.pages += 1
+    walk.depth += 1
+    let page = sql_page(src, hdr, page_no)?
+    let base = if page_no == 1 { 100 } else { 0 }
+    if base >= page.len() {
+        fail .Malformed { path: src.path.clone(), detail: "truncated SQLite page" }
+    }
+    let kind = page[base]
+    if kind == 0x0d {
+        sqlite_leaf_table(src, hdr, page, base, cap, mut rows)?
+    } else {
+        if kind == 0x05 {
+            sqlite_interior_table(src, hdr, page, base, cap, mut walk, mut rows)?
+        } else {
+            fail .Malformed { path: src.path.clone(), detail: "SQLite page is not a table B-tree page" }
+        }
+    }
+    walk.depth -= 1
+}
+
+priv fn sqlite_leaf_table(src: SqlSrc, hdr: SqlHeader, page: [u8], base: u64, cap: u64, mut rows: Vec<Vec<str>>) needs { std.sys.Fs } fails { Error } {
+    if base + 8 > page.len() {
+        fail .Malformed { path: src.path.clone(), detail: "truncated SQLite leaf header" }
+    }
+    let ncells = be16(page, base + 3)
+    let cell_ptr = base + 8
+    if cell_ptr + ncells * 2 > page.len() {
+        fail .Malformed { path: src.path.clone(), detail: "truncated SQLite cell pointer array" }
+    }
+    let i: u64 = 0
+    while i < ncells {
+        if cap > 0 && rows.len() >= cap {
+            return
+        }
+        let off = be16(page, cell_ptr + i * 2)
+        let cell = sqlite_leaf_payload(src, hdr, page, off)?
+        let cols = sqlite_decode_record(src.path, cell.payload, hdr.encoding)?
+        rows.push(sqlite_apply_rowid(cols, cell.rowid))
+        i += 1
+    }
+}
+
+priv fn sqlite_interior_table(src: SqlSrc, hdr: SqlHeader, page: [u8], base: u64, cap: u64, mut walk: SqlWalk, mut rows: Vec<Vec<str>>) needs { std.sys.Fs } fails { Error } {
+    if base + 12 > page.len() {
+        fail .Malformed { path: src.path.clone(), detail: "truncated SQLite interior header" }
+    }
+    let ncells = be16(page, base + 3)
+    let right = be32(page, base + 8)
+    let cell_ptr = base + 12
+    if cell_ptr + ncells * 2 > page.len() {
+        fail .Malformed { path: src.path.clone(), detail: "truncated SQLite interior cell pointers" }
+    }
+    let i: u64 = 0
+    while i < ncells {
+        if cap > 0 && rows.len() >= cap {
+            return
+        }
+        let off = be16(page, cell_ptr + i * 2)
+        if off + 4 > page.len() {
+            fail .Malformed { path: src.path.clone(), detail: "truncated SQLite interior cell" }
+        }
+        let child = be32(page, off)
+        sqlite_walk_table(src, hdr, child, cap, mut walk, mut rows)?
+        i += 1
+    }
+    if cap == 0 || rows.len() < cap {
+        sqlite_walk_table(src, hdr, right, cap, mut walk, mut rows)?
+    }
+}
+
+struct SqlCell {
+    rowid: u64
+    payload: Vec<u8>
+}
+
+priv fn sqlite_leaf_payload(src: SqlSrc, hdr: SqlHeader, page: [u8], off: u64) -> SqlCell needs { std.sys.Fs } fails { Error } {
+    let p = sql_varint(page, off)?
+    let payload_len = p.0
+    let after_rowid = sql_varint(page, p.1)?
+    let local = sqlite_local_payload(hdr.usable, payload_len)
+    let start = after_rowid.1
+    if payload_len > SQLITE_MAX_PAYLOAD {
+        fail .Limit { path: src.path.clone(), detail: "SQLite payload exceeds 1 MiB preview cap" }
+    }
+    let out = Vec.with_capacity(payload_len)
+    if local > payload_len {
+        fail .Malformed { path: src.path.clone(), detail: "SQLite local payload is invalid" }
+    }
+    if start + local > page.len() {
+        fail .Malformed { path: src.path.clone(), detail: "truncated SQLite cell payload" }
+    }
+    for i in 0..local {
+        out.push(page[start + i])
+    }
+    if local < payload_len {
+        if start + local + 4 > page.len() {
+            fail .Malformed { path: src.path.clone(), detail: "truncated SQLite overflow pointer" }
+        }
+        let ov = be32(page, start + local)
+        sqlite_read_overflow(src, hdr, ov, payload_len - local, mut out)?
+    }
+    SqlCell { rowid: after_rowid.0, payload: out }
+}
+
+priv fn sqlite_read_overflow(src: SqlSrc, hdr: SqlHeader, first: u64, need: u64, mut out: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    let page_no = first
+    let left = need
+    let hops: u64 = 0
+    let seen = Set.new()
+    while left > 0 {
+        if hops >= SQLITE_MAX_PAGES {
+            fail .Limit { path: src.path.clone(), detail: "SQLite overflow page chain exceeded visit cap" }
+        }
+        if page_no == 0 || seen.contains(page_no) {
+            fail .Malformed { path: src.path.clone(), detail: "SQLite overflow page cycle or missing page" }
+        }
+        seen.insert(page_no)
+        hops += 1
+        let page = sql_page(src, hdr, page_no)?
+        if page.len() < 4 {
+            fail .Malformed { path: src.path.clone(), detail: "truncated SQLite overflow page" }
+        }
+        let next = be32(page, 0)
+        let take = std.num.min(left, hdr.usable - 4)
+        if 4 + take > page.len() {
+            fail .Malformed { path: src.path.clone(), detail: "truncated SQLite overflow payload" }
+        }
+        for i in 0..take {
+            out.push(page[4 + i])
+        }
+        left -= take
+        page_no = next
+        if left > 0 && page_no == 0 {
+            fail .Malformed { path: src.path.clone(), detail: "SQLite overflow chain ended early" }
+        }
+    }
+}
+
+priv fn sqlite_apply_rowid(cols: Vec<str>, rowid: u64) -> Vec<str> {
+    if cols.is_empty() || cols[0] != "NULL" {
+        return cols.clone()
+    }
+    let out = Vec.new()
+    out.push(push_u64_str(rowid))
+    for i in 1..cols.len() {
+        out.push(cols[i].clone())
+    }
+    out
+}
+
+priv fn sqlite_local_payload(usable: u64, payload: u64) -> u64 {
+    let x = usable - 35
+    if payload <= x {
+        return payload
+    }
+    let m = ((usable - 12) * 32 / 255) - 23
+    let k = m + ((payload - m) % (usable - 4))
+    if k <= x {
+        k
+    } else {
+        m
+    }
+}
+
+priv fn sqlite_decode_record(path: str, rec: [u8], encoding: u64) -> Vec<str> fails { Error } {
+    if rec.is_empty() {
+        return []
+    }
+    let hs = sql_varint(rec, 0)?
+    let header_size = hs.0
+    if header_size > rec.len() {
+        fail .Malformed { path: path.clone(), detail: "SQLite record header is truncated" }
+    }
+    let types = Vec.new()
+    let at = hs.1
+    while at < header_size {
+        let v = sql_varint(rec, at)?
+        types.push(v.0)
+        at = v.1
+        if types.len() > SQLITE_MAX_COLS {
+            fail .Limit { path: path.clone(), detail: "SQLite record exceeds 256 column cap" }
+        }
+    }
+    let body = header_size
+    let cols = Vec.new()
+    for t in types {
+        let decoded = sqlite_serial(path, rec, body, t, encoding)?
+        cols.push(decoded.0)
+        body = decoded.1
+    }
+    cols
+}
+
+priv fn sqlite_serial(path: str, rec: [u8], at: u64, serial: u64, encoding: u64) -> (str, u64) fails { Error } {
+    if serial == 0 {
+        return ("NULL", at)
+    }
+    if serial == 8 {
+        return ("0", at)
+    }
+    if serial == 9 {
+        return ("1", at)
+    }
+    if serial >= 1 && serial <= 6 {
+        let n = sqlite_int_width(serial)
+        if at + n > rec.len() {
+            fail .Malformed { path: path.clone(), detail: "truncated SQLite integer" }
+        }
+        let v = sqlite_be_int(rec, at, n)
+        let s = ""
+        s.push_i64(v)
+        return (s, at + n)
+    }
+    if serial == 7 {
+        if at + 8 > rec.len() {
+            fail .Malformed { path: path.clone(), detail: "truncated SQLite float" }
+        }
+        return (sqlite_f64(rec, at), at + 8)
+    }
+    if serial >= 12 {
+        let n = if serial % 2 == 0 { (serial - 12) / 2 } else { (serial - 13) / 2 }
+        if at + n > rec.len() {
+            fail .Malformed { path: path.clone(), detail: "truncated SQLite text or blob" }
+        }
+        if serial % 2 == 0 {
+            let s = "blob:"
+            s.push_u64(n)
+            return (s, at + n)
+        }
+        return (sqlite_text(rec[at..(at + n)], encoding), at + n)
+    }
+    fail .Malformed { path: path.clone(), detail: "reserved SQLite serial type" }
+}
+
+priv fn sqlite_int_width(serial: u64) -> u64 {
+    match serial {
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        5 => 6,
+        _ => 8,
+    }
+}
+
+priv fn sqlite_be_int(rec: [u8], at: u64, n: u64) -> i64 {
+    let v: i64 = 0
+    if n > 0 && rec[at] >= 128 {
+        v = -1
+    }
+    for i in 0..n {
+        v = (v << 8) | rec[at + i].to_i64()
+    }
+    v
+}
+
+priv fn sqlite_f64(rec: [u8], at: u64) -> str {
+    let bits: u64 = 0
+    for i in 0..8 {
+        bits = (bits << 8) | rec[at + i].to_u64()
+    }
+    let f = std.f64.from_bits(bits)
+    let s = ""
+    std.text.push_f64_shortest(mut s, f)
+    s
+}
+
+priv fn sqlite_text(data: [u8], encoding: u64) -> str {
+    if encoding == 2 || encoding == 3 {
+        return sqlite_utf16(data, encoding == 3)
+    }
+    std.text.from_utf8_slice(data) ?? lossy(data)
+}
+
+priv fn sqlite_utf16(data: [u8], be: bool) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i + 1 < data.len() {
+        let unit = if be {
+            (data[i].to_u64() << 8) | data[i + 1].to_u64()
+        } else {
+            data[i].to_u64() | (data[i + 1].to_u64() << 8)
+        }
+        if unit < 128 {
+            out.push_byte(unit.to_u8())
+        } else {
+            out.push("?")
+        }
+        i += 2
+    }
+    out
+}
+
+priv fn sqlite_count_rows(src: SqlSrc, hdr: SqlHeader, root: u64) -> str needs { std.sys.Fs } {
+    let n = sqlite_count_walk(src, hdr, root, 0, mut Set.new(), mut 0)
+    n ?? "n/a"
+}
+
+priv fn sqlite_count_walk(src: SqlSrc, hdr: SqlHeader, page_no: u64, depth: u64, mut seen: Set<u64>, mut pages: u64) -> Option<str> needs { std.sys.Fs } {
+    if depth >= SQLITE_MAX_DEPTH || pages >= SQLITE_COUNT_PAGES {
+        return .None
+    }
+    if seen.contains(page_no) {
+        return .None
+    }
+    seen.insert(page_no)
+    pages += 1
+    let loaded = sql_page_opt(src, hdr, page_no)
+    if loaded is .None {
+        return .None
+    }
+    let .Some(page) = loaded else {
+        return .None
+    }
+    let bytes: [u8] = page
+    let base: u64 = if page_no == 1 { 100 } else { 0 }
+    if base + 8 > bytes.len() {
+        return .None
+    }
+    let kind = bytes[base]
+    let ncells = be16(bytes, base + 3)
+    if kind == 0x0d {
+        let s = ""
+        s.push_u64(ncells)
+        return .Some(s)
+    }
+    if kind != 0x05 || base + 12 > bytes.len() {
+        return .None
+    }
+    let right = be32(bytes, base + 8)
+    let cell_ptr = base + 12
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < ncells {
+        if cell_ptr + i * 2 + 2 > bytes.len() {
+            return .None
+        }
+        let off = be16(bytes, cell_ptr + i * 2)
+        if off + 4 > bytes.len() {
+            return .None
+        }
+        let child = be32(bytes, off)
+        let part = sqlite_count_walk(src, hdr, child, depth + 1, mut seen, mut pages)?
+        total += std.num.parse_u64(part) ?? 0
+        i += 1
+    }
+    let last = sqlite_count_walk(src, hdr, right, depth + 1, mut seen, mut pages)?
+    total += std.num.parse_u64(last) ?? 0
+    let s = ""
+    s.push_u64(total)
+    .Some(s)
+}
+
+priv fn sqlite_columns(sql: str) -> Vec<str> {
+    let cols = Vec.new()
+    let open = sql.find("(") ?? sql.len()
+    if open >= sql.len() {
+        cols.push("col0")
+        return cols
+    }
+    let i = open + 1
+    let start = i
+    let depth: u64 = 0
+    while i < sql.len() {
+        let b = sql.byte(i)
+        if b == '(' {
+            depth += 1
+        } else {
+            if b == ')' {
+                if depth == 0 {
+                    sqlite_push_col(mut cols, slice_owned(sql, start, i))
+                    break
+                }
+                depth -= 1
+            } else {
+                if b == ',' && depth == 0 {
+                    sqlite_push_col(mut cols, slice_owned(sql, start, i))
+                    start = i + 1
+                }
+            }
+        }
+        i += 1
+    }
+    if cols.is_empty() {
+        cols.push("col0")
+    }
+    cols
+}
+
+priv fn sqlite_push_col(mut cols: Vec<str>, raw: str) {
+    let t = raw.trim()
+    if t.is_empty() {
+        return
+    }
+    let up = std.text.ascii_upper_str(t)
+    if up.starts_with("PRIMARY ") || up.starts_with("UNIQUE ") || up.starts_with("CHECK ") || up.starts_with("FOREIGN ") || up.starts_with("CONSTRAINT ") {
+        return
+    }
+    let name = sqlite_ident(t)
+    if !name.is_empty() {
+        cols.push(name)
+    }
+}
+
+priv fn sqlite_ident(t: str) -> str {
+    if t.is_empty() {
+        return ""
+    }
+    let q = t.byte(0)
+    if q == '"' || q == '\'' || q == '`' || q == '[' {
+        let endq = if q == '[' { ']' } else { q }
+        let i: u64 = 1
+        while i < t.len() && t.byte(i) != endq {
+            i += 1
+        }
+        return slice_owned(t, 1, i)
+    }
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == ' ' || b == '\t' || b == '(' {
+            break
+        }
+        i += 1
+    }
+    slice_owned(t, 0, i)
+}
+
+priv fn sqlite_without_rowid(sql: str) -> bool {
+    std.text.ascii_upper_str(sql).contains("WITHOUT ROWID")
+}
+
+priv fn sql_page_opt(src: SqlSrc, hdr: SqlHeader, page_no: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(sql_page(src, hdr, page_no)?)
+    } catch {
+        Error.Malformed { .. } | Error.Limit { .. } | Error.Io { .. } | Error.Missing { .. } => .None
+    }
+}
+
+priv fn sql_page(src: SqlSrc, hdr: SqlHeader, page_no: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if page_no == 0 {
+        fail .Malformed { path: src.path.clone(), detail: "SQLite page 0 is invalid" }
+    }
+    let at = (page_no - 1) * hdr.page_size
+    if at >= src.size {
+        fail .Malformed { path: src.path.clone(), detail: "truncated SQLite file: page is past EOF" }
+    }
+    let want = std.num.min(hdr.page_size, src.size - at)
+    let page = sql_read(src, at, want)?
+    if page.len() < 8 {
+        fail .Malformed { path: src.path.clone(), detail: "truncated SQLite page" }
+    }
+    page
+}
+
+priv fn sql_read(src: SqlSrc, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if src.use_mem {
+        if at >= src.mem.len() {
+            return []
+        }
+        let end = std.num.min(src.mem.len(), at + n)
+        let out = Vec.with_capacity(end - at)
+        for i in at..end {
+            out.push(src.mem[i])
+        }
+        return out
+    }
+    read_span(src.path, at, n)?
+}
+
+priv fn sql_varint(data: [u8], at: u64) -> (u64, u64) fails { Error } {
+    let v: u64 = 0
+    let i = at
+    let n: u64 = 0
+    while n < 9 {
+        if i >= data.len() {
+            fail .Malformed { path: "", detail: "truncated SQLite varint" }
+        }
+        let b = data[i]
+        i += 1
+        if n == 8 {
+            v = (v << 8) | b.to_u64()
+            return (v, i)
+        }
+        v = (v << 7) | (b & 127).to_u64()
+        if b < 128 {
+            return (v, i)
+        }
+        n += 1
+    }
+    (v, i)
+}
+
+priv fn be16(data: [u8], at: u64) -> u64 {
+    if at + 1 >= data.len() {
+        0
+    } else {
+        (data[at].to_u64() << 8) | data[at + 1].to_u64()
+    }
+}
+
+priv fn be32(data: [u8], at: u64) -> u64 {
+    if at + 3 >= data.len() {
+        0
+    } else {
+        (data[at].to_u64() << 24) | (data[at + 1].to_u64() << 16) | (data[at + 2].to_u64() << 8) | data[at + 3].to_u64()
+    }
+}
+
+pub fn sqlite_table_labels(path: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let st = stat_path(path)?
+    let src = SqlSrc { path: path.clone(), mem: [], size: st.len, use_mem: false }
+    if src.size < 100 {
+        return []
+    }
+    let header_bytes = sql_read(src, 0, 100)?
+    if !starts_with_bytes(header_bytes, b"SQLite format 3\0") {
+        return []
+    }
+    let hdr = parse_sqlite_header(path, header_bytes, src.size)?
+    let objs = sqlite_master(src, hdr)?
+    let names = Vec.new()
+    for obj in objs {
+        if obj.kind == "table" {
+            names.push(obj.name.clone())
+        }
+    }
+    names
+}

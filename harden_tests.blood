@@ -1,6 +1,6 @@
 namespace drishti
 
-fn render_mem(path: str, data: [u8], kind: Kind, opts: Options) -> str fails { Error, std.Malformed } {
+fn render_mem(path: str, data: [u8], kind: Kind, opts: Options) -> str needs { std.sys.Fs } fails { Error, std.Malformed } {
     let out = std.bytes.Bytes.new()
     render_bytes(path, data, kind, opts, mut out)?
     out.to_str()?
@@ -56,7 +56,10 @@ test "json preview honors line budget bom and depth errors" {
         body.push("}")
     }
     body.push("]")
-    let text = render_mem("big.json", std.bytes.of_str(body), .Json, Options { color: false, lines: 5, all: false, ..Options.defaults() })?
+    let text = ""
+    provide { std.sys.Host } {
+        text = render_mem("big.json", std.bytes.of_str(body), .Json, Options { color: false, lines: 5, all: false, ..Options.defaults() })?
+    }
     assert text.contains("truncated")
     assert !text.contains("id: 39")
     assert text.contains("id: 0")
@@ -65,7 +68,10 @@ test "json preview honors line budget bom and depth errors" {
     bom.push_byte(0xbb)
     bom.push_byte(0xbf)
     bom.push_str("{\"ok\":true}")
-    let bom_text = render_mem("bom.json", bom.view_of(), .Json, Options { color: false, all: true, ..Options.defaults() })?
+    let bom_text = ""
+    provide { std.sys.Host } {
+        bom_text = render_mem("bom.json", bom.view_of(), .Json, Options { color: false, all: true, ..Options.defaults() })?
+    }
     assert bom_text.contains("ok")
     let deep = ""
     for _ in 0..129 {
@@ -78,7 +84,9 @@ test "json preview honors line budget bom and depth errors" {
     let failed = false
     let detail = ""
     try {
-        let _ = render_mem("deep.json", std.bytes.of_str(deep), .Json, Options { color: false, all: true, ..Options.defaults() })?
+        provide { std.sys.Host } {
+            let _ = render_mem("deep.json", std.bytes.of_str(deep), .Json, Options { color: false, all: true, ..Options.defaults() })?
+        }
     } catch {
         Error.Malformed { detail: d, .. } => {
             failed = true
@@ -101,7 +109,10 @@ test "csv parser stops after the preview budget" {
     let table = parse_table_budget("t.csv", std.bytes.of_str(body), csv.Options.rfc4180(), 5)?
     assert table.rows.len() == 6
     assert table.more
-    let text = render_mem("t.csv", std.bytes.of_str(body), .Csv, Options { color: false, lines: 5, all: false, ..Options.defaults() })?
+    let text = ""
+    provide { std.sys.Host } {
+        text = render_mem("t.csv", std.bytes.of_str(body), .Csv, Options { color: false, lines: 5, all: false, ..Options.defaults() })?
+    }
     assert text.contains("5+ rows") || text.contains("6+ rows") || text.contains("+ rows")
     assert text.contains("more rows")
 }
@@ -124,7 +135,10 @@ test "markdown honors the line budget" {
         src.push_u64(i)
         src.push("\n\n")
     }
-    let text = render_mem("n.md", std.bytes.of_str(src), .Markdown, Options { color: false, lines: 5, all: false, ..Options.defaults() })?
+    let text = ""
+    provide { std.sys.Host } {
+        text = render_mem("n.md", std.bytes.of_str(src), .Markdown, Options { color: false, lines: 5, all: false, ..Options.defaults() })?
+    }
     assert text.contains("truncated")
 }
 
@@ -273,7 +287,10 @@ test "zip listing accepts more than 16384 entries" {
         book.put(name, b"", .Stored)?
     }
     let data = zip.Archive.to_bytes(book)
-    let text = render_mem("many.zip", data, .Zip, Options { color: false, lines: 5, all: false, ..Options.defaults() })?
+    let text = ""
+    provide { std.sys.Host } {
+        text = render_mem("many.zip", data, .Zip, Options { color: false, lines: 5, all: false, ..Options.defaults() })?
+    }
     assert text.contains("16385 entries")
     assert !text.contains("invalid zip archive")
 }
