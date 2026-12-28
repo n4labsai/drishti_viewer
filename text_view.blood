@@ -16,6 +16,7 @@ pub struct Options {
     pub chapter: u64
     pub depth: u64
     pub stream: bool
+    pub table: str
 }
 
 pub fn Options.defaults() -> Options {
@@ -35,6 +36,7 @@ pub fn Options.defaults() -> Options {
         chapter: 0,
         depth: 0,
         stream: false,
+        table: "",
     }
 }
 

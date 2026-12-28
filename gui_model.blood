@@ -64,6 +64,14 @@ pub fn gui_badge_for_path(path: str, kind: Kind, is_dir: bool) -> str {
         "yml" => "YAML",
         "toml" => "TOML",
         "xml" => "XML",
+        "ini" => "INI",
+        "cfg" => "INI",
+        "conf" => "INI",
+        "desktop" => "INI",
+        "sqlite" => "SQLI",
+        "sqlite3" => "SQLI",
+        "db" => "SQLI",
+        "parquet" => "PARQ",
         "xsd" => "XML",
         "xsl" => "XML",
         "xslt" => "XML",
@@ -104,6 +112,9 @@ pub fn gui_badge(kind: Kind, is_dir: bool) -> str {
         .Yaml => "YAML",
         .Toml => "TOML",
         .Xml => "XML",
+        .Ini => "INI",
+        .Sqlite => "SQLI",
+        .Parquet => "PARQ",
     }
 }
 
@@ -425,11 +436,15 @@ priv fn gui_drop_cli_header(move lines: Vec<GuiLine>) -> Vec<GuiLine> {
 
 priv fn gui_view_opts(kind: Kind, parts: Vec<str>, part: u64) -> Options {
     let sheet = ""
+    let table = ""
     let page: u64 = 0
     let slide: u64 = 0
     let chapter: u64 = 0
     if (kind is .Xlsx || kind is .Ods) && part < parts.len() {
         sheet = parts[part].clone()
+    }
+    if kind is .Sqlite && part < parts.len() {
+        table = parts[part].clone()
     }
     if kind is .Pdf {
         page = part + 1
@@ -456,6 +471,7 @@ priv fn gui_view_opts(kind: Kind, parts: Vec<str>, part: u64) -> Options {
         chapter,
         depth: 0,
         stream: false,
+        table,
     }
 }
 
@@ -490,6 +506,7 @@ priv fn gui_part_labels(path: str, kind: Kind) -> Vec<str> needs { std.sys.Fs, s
             let data = read_all(path)?
             epub_chapter_labels(path, data)?
         },
+        .Sqlite => sqlite_table_labels(path)?,
         _ => [],
     }
 }

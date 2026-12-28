@@ -376,7 +376,7 @@ priv fn gui_draw_lines(s: GuiState, layout: GuiLayout, view_y: u64, view_h: u64)
     let line_h = gui_line_h()
     let visible = view_h / line_h + 1
     let code = s.doc.kind is .Text
-    let table = s.doc.kind is .Csv || s.doc.kind is .Tsv || s.doc.kind is .Xlsx || s.doc.kind is .Ods
+    let table = s.doc.kind is .Csv || s.doc.kind is .Tsv || s.doc.kind is .Xlsx || s.doc.kind is .Ods || s.doc.kind is .Sqlite || s.doc.kind is .Parquet
     if code {
         GuiHost.fill(layout.viewer_x.to_i32(), view_y.to_i32(), 48, view_h.to_i32(), COL_GUTTER)
     }
@@ -607,6 +607,9 @@ priv fn gui_badge_color(kind: Kind, is_dir: bool, badge: str) -> u32 {
         .Yaml => 0xcb4b16,
         .Toml => 0x9c4221,
         .Xml => 0x0e7490,
+        .Ini => 0x6f42c1,
+        .Sqlite => 0x0f766e,
+        .Parquet => 0x1d4ed8,
         _ => 0x3d444d,
     }
 }

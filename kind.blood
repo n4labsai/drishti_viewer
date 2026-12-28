@@ -30,6 +30,9 @@ pub enum Kind {
     Yaml
     Toml
     Xml
+    Ini
+    Sqlite
+    Parquet
 }
 
 pub fn Kind.label(k: Kind) -> str {
@@ -60,6 +63,9 @@ pub fn Kind.label(k: Kind) -> str {
         .Yaml => "yaml",
         .Toml => "toml",
         .Xml => "xml",
+        .Ini => "ini",
+        .Sqlite => "sqlite",
+        .Parquet => "parquet",
     }
 }
 
@@ -79,7 +85,7 @@ pub fn Kind.is_image(k: Kind) -> bool {
 
 pub fn Kind.is_textish(k: Kind) -> bool {
     match k {
-        .Text | .Markdown | .Csv | .Tsv | .Json | .Yaml | .Toml | .Xml => true,
+        .Text | .Markdown | .Csv | .Tsv | .Json | .Yaml | .Toml | .Xml | .Ini => true,
         _ => false,
     }
 }

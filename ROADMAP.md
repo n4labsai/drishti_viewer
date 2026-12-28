@@ -49,13 +49,22 @@ Wave 3 viewers are written in Blood. RTF is a pure control-word parser. ODT, ODS
 
 Wave 4 viewers are written in Blood. YAML and TOML use dedicated parsers. XML reuses the first-party `xml` scanner. Detection uses extension plus cheap `<?xml` and YAML `---` sniffing when the extension is unknown.
 
+### Wave 5
+
+| Format | Status |
+| --- | --- |
+| INI (`.ini`, `.cfg`, `.conf`, `.desktop`, `.editorconfig`, `.gitconfig`) | implemented: sections, `key=value` and `key: value`, comments, quoted values, continuation lines, duplicate keys/sections, structured view, soft parse-error fallback |
+| SQLite (`.db`, `.sqlite`, `.sqlite3`) | implemented: `SQLite format 3` magic, header fields, sqlite_master SQL, cheap row counts, B-tree preview, `--table`, `-n`, `--all`, overflow pages, WAL/journal notes |
+| Parquet (`.parquet`) | implemented: `PAR1` magic, Thrift footer metadata, schema tree, column chunk stats, Snappy/GZIP/uncompressed PLAIN and dictionary previews |
+
+Wave 5 viewers are written in Blood. INI uses a dedicated parser with text fallback. SQLite is a read-only B-tree page reader with depth and cycle guards. Parquet reads the Thrift compact footer and decompresses Snappy in Blood, with GZIP via the existing inflate path. Unsupported codecs still show metadata and schema.
+
 ## Upcoming waves
 
 ### Data / config
 
-- INI
-- SQLite
-- Parquet
+- Arrow
+- Avro
 
 ### Audio
 

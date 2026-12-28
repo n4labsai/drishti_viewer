@@ -126,6 +126,7 @@ pub fn paint_config_line(kind: Kind, line: str, color: bool, mut out: std.bytes.
     match kind {
         .Xml => paint_xml_line(line, color, mut out),
         .Toml => paint_toml_line(line, color, mut out),
+        .Ini => paint_ini_line(line, color, mut out),
         _ => paint_yaml_line(line, color, mut out),
     }
 }
@@ -226,6 +227,24 @@ priv fn paint_yaml_rest(line: str, start: u64, color: bool, mut out: std.bytes.B
         }
         i = end
     }
+}
+
+priv fn paint_ini_line(line: str, color: bool, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    let n = line.len()
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        out.push_byte(line.byte(i))
+        i += 1
+    }
+    if i < n && (line.byte(i) == ';' || line.byte(i) == '#') {
+        ansi(mut out, "90", slice_owned(line, i, n), color)
+        return
+    }
+    if i < n && line.byte(i) == '[' {
+        ansi(mut out, "1;34", slice_owned(line, i, n), color)
+        return
+    }
+    paint_toml_line(line, color, mut out)
 }
 
 priv fn paint_toml_line(line: str, color: bool, mut out: std.bytes.Bytes) {

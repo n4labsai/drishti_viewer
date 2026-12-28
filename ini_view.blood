@@ -1,0 +1,355 @@
+namespace drishti
+
+pub struct IniEntry {
+    pub key: str
+    pub value: str
+    pub line: u64
+}
+
+pub struct IniSection {
+    pub name: str
+    pub line: u64
+    pub entries: Vec<IniEntry>
+}
+
+pub struct IniDoc {
+    pub sections: Vec<IniSection>
+}
+
+priv fn parse_ini(src: str) -> IniDoc fails { ParseFail } {
+    parse_ini_budget(src, 0)?
+}
+
+pub fn parse_ini_budget(src: str, budget: u64) -> IniDoc fails { ParseFail } {
+    let sections = Vec.new()
+    sections.push(IniSection { name: "", line: 1, entries: [] })
+    let current: u64 = 0
+    let line_no: u64 = 1
+    let at: u64 = skip_bom_at(src)
+    let pending_key = ""
+    let pending_val = ""
+    let pending_line: u64 = 0
+    let have_pending = false
+    let nodes: u64 = 0
+    while at <= src.len() {
+        if at == src.len() {
+            if have_pending {
+                ini_push_entry(mut sections, current, pending_key, pending_val, pending_line)
+            }
+            break
+        }
+        let start = at
+        while at < src.len() && src.byte(at) != '\n' {
+            at += 1
+        }
+        let end = at
+        if at < src.len() && src.byte(at) == '\n' {
+            at += 1
+        }
+        let raw_end = if end > start && src.byte(end - 1) == '\r' { end - 1 } else { end }
+        let line = slice_owned(src, start, raw_end)
+        let trimmed = line.trim()
+        if have_pending && ini_is_continuation(line, trimmed) {
+            pending_val.push(" ")
+            pending_val.push(trimmed)
+            if pending_val.ends_with("\\") {
+                pending_val = slice_owned(pending_val, 0, pending_val.len() - 1).trim()
+                line_no += 1
+                continue
+            }
+            ini_push_entry(mut sections, current, pending_key, ini_unquote(pending_val.trim()), pending_line)
+            have_pending = false
+            pending_key = ""
+            pending_val = ""
+            nodes += 1
+            line_no += 1
+            if budget > 0 && nodes >= budget {
+                break
+            }
+            continue
+        }
+        if !have_pending && ini_is_continuation(line, trimmed) && !sections[current].entries.is_empty() {
+            let last = sections[current].entries.len() - 1
+            sections[current].entries[last].value.push(" ")
+            sections[current].entries[last].value.push(trimmed)
+            line_no += 1
+            continue
+        }
+        if have_pending {
+            ini_push_entry(mut sections, current, pending_key, ini_unquote(pending_val.trim()), pending_line)
+            have_pending = false
+            pending_key = ""
+            pending_val = ""
+            nodes += 1
+            if budget > 0 && nodes >= budget {
+                break
+            }
+        }
+        if trimmed.is_empty() || trimmed.byte(0) == ';' || trimmed.byte(0) == '#' {
+            line_no += 1
+            continue
+        }
+        if trimmed.byte(0) == '[' {
+            let close = try {
+                ini_find_section_end(trimmed)?
+            } catch {
+                ParseFail { .. } => fail ParseFail { line: line_no, detail: "unterminated INI section" }
+            }
+            let name = slice_owned(trimmed, 1, close).trim()
+            if name.is_empty() {
+                fail ParseFail { line: line_no, detail: "empty INI section name" }
+            }
+            sections.push(IniSection { name, line: line_no, entries: [] })
+            current = sections.len() - 1
+            line_no += 1
+            continue
+        }
+        let parsed = ini_parse_pair(trimmed, line_no)?
+        if parsed.value.ends_with("\\") {
+            pending_key = parsed.key
+            pending_val = slice_owned(parsed.value, 0, parsed.value.len() - 1).trim()
+            pending_line = line_no
+            have_pending = true
+            line_no += 1
+            continue
+        }
+        if ini_unclosed_quote(parsed.value) {
+            fail ParseFail { line: line_no, detail: "unclosed quoted INI value" }
+        }
+        ini_push_entry(mut sections, current, parsed.key, ini_unquote(parsed.value), line_no)
+        nodes += 1
+        line_no += 1
+        if budget > 0 && nodes >= budget {
+            break
+        }
+    }
+    IniDoc { sections }
+}
+
+priv fn ini_find_section_end(trimmed: str) -> u64 fails { ParseFail } {
+    if trimmed.len() < 2 {
+        fail ParseFail { line: 0, detail: "unterminated INI section" }
+    }
+    let i: u64 = 1
+    while i < trimmed.len() {
+        if trimmed.byte(i) == ']' {
+            return i
+        }
+        i += 1
+    }
+    fail ParseFail { line: 0, detail: "unterminated INI section" }
+}
+
+priv fn ini_parse_pair(trimmed: str, line: u64) -> IniEntry fails { ParseFail } {
+    let sep = ini_separator(trimmed)
+    if sep == 0 || sep >= trimmed.len() {
+        fail ParseFail { line, detail: "INI line is not a section, comment, or key/value pair" }
+    }
+    let key = slice_owned(trimmed, 0, sep).trim()
+    if key.is_empty() {
+        fail ParseFail { line, detail: "empty INI key" }
+    }
+    let value = slice_owned(trimmed, sep + 1, trimmed.len()).trim()
+    IniEntry { key, value, line }
+}
+
+priv fn ini_separator(trimmed: str) -> u64 {
+    let i: u64 = 0
+    let quote: u8 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if quote != 0 {
+            if b == quote {
+                quote = 0
+            }
+            i += 1
+            continue
+        }
+        if b == '"' || b == '\'' {
+            quote = b
+            i += 1
+            continue
+        }
+        if b == '=' || b == ':' {
+            return i
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn ini_is_continuation(line: str, trimmed: str) -> bool {
+    if trimmed.is_empty() {
+        return false
+    }
+    if line.len() > 0 && (line.byte(0) == ' ' || line.byte(0) == '\t') {
+        return true
+    }
+    false
+}
+
+priv fn ini_unclosed_quote(value: str) -> bool {
+    if value.is_empty() {
+        return false
+    }
+    let q = value.byte(0)
+    if q != '"' && q != '\'' {
+        return false
+    }
+    if value.len() < 2 {
+        return true
+    }
+    value.byte(value.len() - 1) != q
+}
+
+priv fn ini_unquote(value: str) -> str {
+    if value.len() >= 2 {
+        let q = value.byte(0)
+        if (q == '"' || q == '\'') && value.byte(value.len() - 1) == q {
+            return slice_owned(value, 1, value.len() - 1)
+        }
+    }
+    value.clone()
+}
+
+priv fn ini_push_entry(mut sections: Vec<IniSection>, current: u64, key: str, value: str, line: u64) {
+    sections[current].entries.push(IniEntry { key: key.clone(), value: value.clone(), line })
+}
+
+pub fn render_ini_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let st = stat_path(path)?
+    if !opts.plain {
+        header_line(mut out, path, .Ini, human_size(st.len), opts.color)
+    }
+    let cap = line_budget(opts)
+    let src = ini_read_preview(path, cap)?
+    try {
+        let doc = parse_ini_budget(src, if cap == 0 { 0 } else { cap + 8 })?
+        render_ini_doc(doc, opts, cap, mut out)
+    } catch {
+        ParseFail { line, detail } => {
+            let data = if st.len > MAX_LOAD_BYTES { std.bytes.of_str(src) } else { read_all(path)? }
+            if !opts.plain {
+                out.clear()
+            }
+            render_config_fallback(path, data, .Ini, opts, line, detail, mut out)
+        }
+    }
+}
+
+pub fn render_ini_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let src = decode_config_text(path, data, "ini")?
+    if !opts.plain {
+        header_line(mut out, path, .Ini, human_size(data.len()), opts.color)
+    }
+    let cap = line_budget(opts)
+    try {
+        let doc = parse_ini_budget(src, if cap == 0 { 0 } else { cap + 8 })?
+        render_ini_doc(doc, opts, cap, mut out)
+    } catch {
+        ParseFail { line, detail } => {
+            out.clear()
+            render_config_fallback(path, data, .Ini, opts, line, detail, mut out)
+        }
+    }
+}
+
+priv fn ini_read_preview(path: str, cap: u64) -> str needs { std.sys.Fs } fails { Error } {
+    if cap == 0 {
+        let data = read_all(path)?
+        return decode_config_text(path, data, "ini")?
+    }
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail .Io { path: p, detail: "open failed" }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let carry = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    let lines: u64 = 0
+    let want = cap + 16
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n = try {
+            std.sys.Fs.read_at(fd, offset, CHUNK_BYTES, mut chunk)?
+        } catch {
+            std.sys.IoError { path: p, .. } => fail .Io { path: p, detail: "read failed" }
+        }
+        if n == 0 {
+            break
+        }
+        offset += n
+        carry.push_bytes(chunk.view_of())
+        let data = carry.view_of()
+        let i: u64 = 0
+        while i < data.len() {
+            if data[i] == '\n' {
+                lines += 1
+                if lines >= want {
+                    let text = std.text.from_utf8_slice(data[0..(i + 1)]) ?? lossy(data[0..(i + 1)])
+                    return text
+                }
+            }
+            i += 1
+        }
+        if n < CHUNK_BYTES {
+            break
+        }
+        if carry.len() > 1_048_576 {
+            break
+        }
+    }
+    let text = std.text.from_utf8_slice(carry.view_of()) ?? lossy(carry.view_of())
+    text
+}
+
+priv fn render_ini_doc(doc: IniDoc, opts: Options, cap: u64, mut out: std.bytes.Bytes) {
+    let color = opts.color && !opts.plain
+    let emitted: u64 = 0
+    for s in 0..doc.sections.len() {
+        let section = doc.sections[s]
+        if section.name.is_empty() && section.entries.is_empty() {
+            continue
+        }
+        if !section.name.is_empty() {
+            if cap > 0 && emitted >= cap {
+                write_ini_trunc(emitted, mut out)
+                return
+            }
+            if emitted > 0 {
+                out.push_byte('\n')
+                emitted += 1
+                if cap > 0 && emitted >= cap {
+                    write_ini_trunc(emitted, mut out)
+                    return
+                }
+            }
+            ansi(mut out, "1;34", "[", color)
+            ansi(mut out, "1;34", section.name, color)
+            ansi(mut out, "1;34", "]", color)
+            out.push_byte('\n')
+            emitted += 1
+        }
+        for entry in section.entries {
+            if cap > 0 && emitted >= cap {
+                write_ini_trunc(emitted, mut out)
+                return
+            }
+            ansi(mut out, "35", entry.key, color)
+            ansi(mut out, "37", " = ", color)
+            ansi(mut out, "32", entry.value, color)
+            out.push_byte('\n')
+            emitted += 1
+        }
+    }
+    if cap > 0 && emitted >= cap {
+        write_ini_trunc(emitted, mut out)
+    }
+}
+
+priv fn write_ini_trunc(emitted: u64, mut out: std.bytes.Bytes) {
+    out.push_str("... truncated at ")
+    out.push_str(push_u64_str(emitted))
+    out.push_str(" lines (pass --all)\n")
+}

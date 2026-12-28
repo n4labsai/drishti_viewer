@@ -15,12 +15,24 @@ pub fn render_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { s
         render_xml_path(path, opts, mut out)?
         return
     }
+    if kind is .Ini {
+        render_ini_path(path, opts, mut out)?
+        return
+    }
+    if kind is .Sqlite {
+        render_sqlite_path(path, opts, mut out)?
+        return
+    }
+    if kind is .Parquet {
+        render_parquet_path(path, opts, mut out)?
+        return
+    }
     let data = read_all(path)?
     render_bytes(path, data, kind, opts, mut out)?
 }
 
 /// Adapter entry for in-memory payloads (zip entries, tests).
-pub fn render_bytes(path: str, data: [u8], kind: Kind, opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+pub fn render_bytes(path: str, data: [u8], kind: Kind, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
     match kind {
         .Text => render_text_bytes(path, data, opts, mut out),
         .Markdown => render_markdown_bytes(path, data, opts, mut out)?,
@@ -29,6 +41,9 @@ pub fn render_bytes(path: str, data: [u8], kind: Kind, opts: Options, mut out: s
         .Yaml => render_yaml_bytes(path, data, opts, mut out)?,
         .Toml => render_toml_bytes(path, data, opts, mut out)?,
         .Xml => render_xml_bytes(path, data, opts, mut out)?,
+        .Ini => render_ini_bytes(path, data, opts, mut out)?,
+        .Sqlite => render_sqlite_bytes(path, data, opts, mut out)?,
+        .Parquet => render_parquet_bytes(path, data, opts, mut out)?,
         .Xlsx => render_xlsx_bytes(path, data, opts, mut out)?,
         .Docx => render_docx_bytes(path, data, opts, mut out)?,
         .Pdf => render_pdf_bytes(path, data, opts, mut out)?,

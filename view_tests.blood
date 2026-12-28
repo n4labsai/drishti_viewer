@@ -128,9 +128,11 @@ test "streaming text respects line budget" {
 }
 
 test "planned audio and video formats are detected and reported" {
-    let out = std.bytes.Bytes.new()
-    render_bytes("song.mp3", b"ID3", .Audio, Options.defaults(), mut out)?
-    let text = out.to_str()?
-    assert text.contains("audio")
-    assert text.contains("planned")
+    provide { std.sys.Host } {
+        let out = std.bytes.Bytes.new()
+        render_bytes("song.mp3", b"ID3", .Audio, Options.defaults(), mut out)?
+        let text = out.to_str()?
+        assert text.contains("audio")
+        assert text.contains("planned")
+    }
 }

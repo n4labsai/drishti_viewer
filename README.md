@@ -1,8 +1,8 @@
 # Drishti
 
-**See any file, instantly.** Drishti v0.2.0 is a fast, low-RAM, read-only universal viewer for text, source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, Excel, Word, PowerPoint, PDF, RTF, OpenDocument, EPUB, images, directories, and zip archives.
+**See any file, instantly.** Drishti v0.3.0 is a fast, low-RAM, read-only universal viewer for text, source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, INI, SQLite, Parquet, Excel, Word, PowerPoint, PDF, RTF, OpenDocument, EPUB, images, directories, and zip archives.
 
-One native binary powers a CLI, a lean terminal TUI, and a studio-dark desktop GUI for **Linux X11**, **macOS AppKit**, and **experimental Windows Win32**. Waves 1–4 cover the formats above. Drishti is written in [Anomaly's Blood](https://github.com/anomalyco/blood).
+One native binary powers a CLI, a lean terminal TUI, and a studio-dark desktop GUI for **Linux X11**, **macOS AppKit**, and **experimental Windows Win32**. Waves 1–5 cover the formats above. Drishti is written in [Anomaly's Blood](https://github.com/anomalyco/blood).
 
 [MIT License](LICENSE) · [Benchmarks](BENCHMARKS.md) · [Roadmap](ROADMAP.md)
 
@@ -106,6 +106,9 @@ After a successful build, these commands work on every platform:
 ./drishti fixtures/sample.yaml
 ./drishti fixtures/sample.toml
 ./drishti fixtures/sample.xml
+./drishti fixtures/sample.ini
+./drishti fixtures/sample.sqlite --table users -n 20
+./drishti fixtures/sample.parquet --all
 ./drishti --gui fixtures/sample_art.png
 ```
 
@@ -116,7 +119,7 @@ After a successful build, these commands work on every platform:
 | CLI `drishti FILE` | Fast stdout render, `--detect`, sheet/page/slide/chapter flags |
 | TUI `drishti --interactive` | Keyboard browser, no sidebar, low RAM |
 | GUI `drishti --gui` | 15% collapsible folder sidebar, 85% viewer, 5% live telemetry HUD |
-| Formats | Text/source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, XLSX, ODS, PDF, DOCX, PPTX, ODT, ODP, RTF, EPUB, ZIP, PNG/JPEG/GIF/WebP |
+| Formats | Text/source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, INI, SQLite, Parquet, XLSX, ODS, PDF, DOCX, PPTX, ODT, ODP, RTF, EPUB, ZIP, PNG/JPEG/GIF/WebP |
 | Desktop | Linux `.desktop` + MIME types, macOS `Drishti.app`, Windows Explorer Open With |
 
 ## Usage
@@ -143,6 +146,7 @@ drishti [OPTIONS] [PATH]
 | `--notes` | Include PowerPoint or Impress speaker notes |
 | `--chapter N` | Show one EPUB chapter |
 | `--depth N` | Collapse XML deeper than N levels |
+| `--table NAME` | Preview one SQLite table |
 | `--detect` | Print the detected format and exit |
 | `--interactive` | Open the terminal browser |
 | `--gui` | Open the native desktop viewer |
@@ -240,6 +244,9 @@ powershell -File packaging\windows\install-windows.ps1
 | YAML (`.yaml`, `.yml`) | Wave 4 | Structured tree; parse errors fall back to highlighted text |
 | TOML (`.toml`) | Wave 4 | Table-grouped view; parse errors fall back to highlighted text |
 | XML (`.xml`, `.xsd`, `.xsl`, `.plist`, `.csproj`) | Wave 4 | Pretty-printed tree, `--depth N`; parse errors fall back to highlighted text |
+| INI (`.ini`, `.cfg`, `.conf`, `.desktop`, `.editorconfig`, `.gitconfig`) | Wave 5 | Section-grouped keys; parse errors fall back to highlighted text |
+| SQLite (`.db`, `.sqlite`, `.sqlite3`) | Wave 5 | Header, schema SQL, cheap row counts, `--table`, `-n`, `--all` |
+| Parquet (`.parquet`) | Wave 5 | Footer metadata, schema, column stats, row preview for Snappy/GZIP/uncompressed |
 | Audio | planned | Detected today |
 | Video | planned | Detected today |
 
@@ -249,9 +256,9 @@ PDF text extraction covers uncompressed, FlateDecode, ASCII85Decode, and ASCIIHe
 
 ## Architecture
 
-Detection runs first: magic bytes, then extension, then a text/binary sniff. RTF is recognized by the `{\rtf` header. Zip packages that carry an ODF or EPUB `mimetype` entry are classified from that content; `.xlsx`, `.docx`, `.pptx`, `.odt`, `.ods`, `.odp`, and `.epub` still fall back to extension. Files without a known extension that start with `<?xml` or a YAML `---` document marker are classified as XML or YAML. `.json`, `.md`, and `.txt` keep their existing kinds.
+Detection runs first: magic bytes, then extension, then a text/binary sniff. RTF is recognized by the `{\rtf` header. SQLite is recognized by the `SQLite format 3` header, and Parquet by `PAR1` at the start of the file. Zip packages that carry an ODF or EPUB `mimetype` entry are classified from that content; `.xlsx`, `.docx`, `.pptx`, `.odt`, `.ods`, `.odp`, and `.epub` still fall back to extension. Files without a known extension that start with `<?xml` or a YAML `---` document marker are classified as XML or YAML. `.cfg` and `.conf` become INI only when the prefix sniffs as INI. `.json`, `.md`, and `.txt` keep their existing kinds.
 
-A single `Kind` enum is the registry key. `render_path` dispatches directories and streamed text immediately; every other implemented format loads through `render_bytes`, the adapter entry used by zip members and tests. Audio and video already occupy `Kind` variants, so those viewers can plug in without rewriting detection or the CLI.
+A single `Kind` enum is the registry key. `render_path` dispatches directories, streamed text, XML, INI, SQLite, and Parquet immediately; every other implemented format loads through `render_bytes`, the adapter entry used by zip members and tests. Audio and video already occupy `Kind` variants, so those viewers can plug in without rewriting detection or the CLI.
 
 ```
 path ─► stat + 512-byte prefix ─► detect()
@@ -263,6 +270,7 @@ path ─► stat + 512-byte prefix ─► detect()
                                                       ├─ csv/tsv
                                                       ├─ json / yaml / toml
                                                       ├─ xml pretty tree
+                                                      ├─ ini / sqlite / parquet
                                                       ├─ xlsx / docx / pptx / odt / ods / odp / epub (zip + xml)
                                                       ├─ rtf control-word parse
                                                       ├─ pdf text extract
@@ -270,7 +278,7 @@ path ─► stat + 512-byte prefix ─► detect()
                                                       └─ zip listing / --entry
 ```
 
-Text files are read in 64 KiB chunks. The default line cap keeps huge logs from filling RAM; `--all` streams to stdout and flushes about every 64 KiB so peak RAM stays flat. Structured formats (JSON, YAML, TOML, XML, CSV, Office, PDF, images, zip) load at most 64 MiB. Preview mode stops parsers early for CSV, XLSX, JSON, YAML, TOML, XML, and Markdown. PDF defaults to page 1, PPTX and ODP default to slide 1, EPUB defaults to chapter 1, and DOCX, RTF, and ODT use the same line cap as other documents. ODS reuses the Excel sheet picker and row cap.
+Text files are read in 64 KiB chunks. The default line cap keeps huge logs from filling RAM; `--all` streams to stdout and flushes about every 64 KiB so peak RAM stays flat. Structured formats (JSON, YAML, TOML, XML, CSV, Office, PDF, images, zip) load at most 64 MiB. INI preview reads only enough lines for the default cap. SQLite and Parquet seek to headers, schema pages, and the first preview rows instead of loading the whole file. Preview mode stops parsers early for CSV, XLSX, JSON, YAML, TOML, XML, INI, SQLite, Parquet, and Markdown. PDF defaults to page 1, PPTX and ODP default to slide 1, EPUB defaults to chapter 1, and DOCX, RTF, and ODT use the same line cap as other documents. ODS reuses the Excel sheet picker and row cap.
 
 Blood packages used: `csv`, `md`, `zip`, `xml`, `image`, `syntax`, `tui`. PDF FlateDecode uses `std.compress.deflate`.
 
@@ -291,6 +299,9 @@ Full methodology and comparison tables are in [BENCHMARKS.md](BENCHMARKS.md). Nu
 | Wave 4 `large.yaml --all` | 7.17 ms (`yq` 300.98 ms) |
 | Wave 4 `large.toml --all` | 3.89 ms (`tomllib` 71.70 ms) |
 | Wave 4 `large.xml --all` | 8.52 ms (`xmllint --format` 10.73 ms) |
+| Wave 5 `large.ini` default cap | 3.52 ms, 5.93 MiB RSS |
+| Wave 5 `large.sqlite` default preview | 4.35 ms, 5.98 MiB RSS |
+| Wave 5 `large.parquet` default preview | 29.81 ms, 16.93 MiB RSS |
 
 The binary includes image decoding, zip/xlsx/docx/pptx, PDF text extraction, syntax highlighting, the TUI runtime, and the native GUI host. Startup stays in the low milliseconds because detection only reads a short prefix and text viewing never loads the whole file unless `--all` is set.
 
@@ -303,7 +314,7 @@ blood lint
 blood build -o ./drishti
 ```
 
-`detect_tests.blood`, `parse_tests.blood`, `view_tests.blood`, `nav_tests.blood`, `highlight_tests.blood`, `office_tests.blood`, `wave3_tests.blood`, `wave4_tests.blood`, and `gui_tests.blood` cover magic/extension detection, parsers, viewers, interactive listing navigation, source highlighting, Wave 2 PDF/DOCX/PPTX viewing, Wave 3 RTF/ODT/ODS/ODP/EPUB viewing, Wave 4 YAML/TOML/XML viewing, and the native GUI layout, launch highlighting, image decode, render timing, and `/proc` telemetry. Sample files live in `fixtures/`.
+`detect_tests.blood`, `parse_tests.blood`, `view_tests.blood`, `nav_tests.blood`, `highlight_tests.blood`, `office_tests.blood`, `wave3_tests.blood`, `wave4_tests.blood`, `wave5_tests.blood`, and `gui_tests.blood` cover magic/extension detection, parsers, viewers, interactive listing navigation, source highlighting, Wave 2 PDF/DOCX/PPTX viewing, Wave 3 RTF/ODT/ODS/ODP/EPUB viewing, Wave 4 YAML/TOML/XML viewing, Wave 5 INI/SQLite/Parquet viewing, and the native GUI layout, launch highlighting, image decode, render timing, and `/proc` telemetry. Sample files live in `fixtures/`. Wave 5 binaries are generated by `fixtures/generate_wave5.py`.
 
 ## License
 

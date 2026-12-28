@@ -432,6 +432,7 @@ priv fn clone_opts(o: Options) -> Options {
         chapter: o.chapter,
         depth: o.depth,
         stream: o.stream,
+        table: o.table.clone(),
     }
 }
 

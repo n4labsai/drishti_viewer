@@ -9,7 +9,17 @@ pub fn detect(path: str, prefix: [u8], is_dir: bool) -> Kind {
     if magic is .Some(k) {
         return refine_container(path, prefix, k)
     }
-    let ext = kind_from_ext(extension_lower(path))
+    let ext_name = extension_lower(path)
+    if ext_name == "cfg" || ext_name == "conf" {
+        if looks_ini_prefix(prefix) {
+            return .Ini
+        }
+    }
+    let base = file_name(path)
+    if base == ".gitconfig" || base == ".editorconfig" || base == "gitconfig" {
+        return .Ini
+    }
+    let ext = kind_from_ext(ext_name)
     if ext is .Some(k) {
         return k
     }
@@ -39,6 +49,12 @@ priv fn magic_kind(prefix: [u8]) -> Option<Kind> {
     }
     if starts_with_bytes(prefix, b"%PDF") {
         return .Some(.Pdf)
+    }
+    if starts_with_bytes(prefix, b"SQLite format 3\0") {
+        return .Some(.Sqlite)
+    }
+    if starts_with_bytes(prefix, b"PAR1") {
+        return .Some(.Parquet)
     }
     if looks_rtf(prefix) {
         return .Some(.Rtf)
@@ -207,6 +223,54 @@ priv fn looks_yaml_doc(prefix: [u8], i: u64) -> bool {
     b == '\n' || b == '\r' || b == ' ' || b == '\t'
 }
 
+priv fn looks_ini_prefix(prefix: [u8]) -> bool {
+    let src = lossy(prefix)
+    let lines = src.lines()
+    let hits: u64 = 0
+    for line in lines {
+        let t = line.trim()
+        if t.is_empty() {
+            continue
+        }
+        let b = t.byte(0)
+        if b == ';' || b == '#' {
+            continue
+        }
+        if b == '[' {
+            return true
+        }
+        if t.contains("=") || ini_colon_pair(t) {
+            hits += 1
+            if hits >= 1 {
+                return true
+            }
+        }
+        if hits == 0 && !t.contains("=") {
+            return false
+        }
+    }
+    hits > 0
+}
+
+priv fn ini_colon_pair(line: str) -> bool {
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == ':' {
+            return i > 0
+        }
+        if b == ' ' || b == '\t' {
+            i += 1
+            continue
+        }
+        if b == '=' {
+            return false
+        }
+        i += 1
+    }
+    false
+}
+
 priv fn kind_from_ext(ext: str) -> Option<Kind> {
     match ext {
         "txt" => .Some(.Text),
@@ -223,6 +287,14 @@ priv fn kind_from_ext(ext: str) -> Option<Kind> {
         "go" => .Some(.Text),
         "java" => .Some(.Text),
         "toml" => .Some(.Toml),
+        "ini" => .Some(.Ini),
+        "desktop" => .Some(.Ini),
+        "editorconfig" => .Some(.Ini),
+        "gitconfig" => .Some(.Ini),
+        "sqlite" => .Some(.Sqlite),
+        "sqlite3" => .Some(.Sqlite),
+        "db" => .Some(.Sqlite),
+        "parquet" => .Some(.Parquet),
         "yaml" => .Some(.Yaml),
         "yml" => .Some(.Yaml),
         "xml" => .Some(.Xml),
