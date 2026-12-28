@@ -114,6 +114,11 @@ priv fn parse_odp_xml(path: str, markup: str) -> Vec<OdpSlide> fails { Error } {
     let notes: Vec<str> = []
     let frame_class = ""
     let notes_chrome: u64 = 0
+    let in_tbl = false
+    let table = Table.new()
+    let row: Vec<str> = []
+    let cell = ""
+    let in_tc = false
     let scanner = xml.Scanner.new()
     scanner.push(std.bytes.of_str(markup))
     scanner.finish()
@@ -150,27 +155,65 @@ priv fn parse_odp_xml(path: str, markup: str) -> Vec<OdpSlide> fails { Error } {
                                 in_p = true
                                 para = ""
                             }
+                            if in_page && ooxml_local_is(tok, buf, "table") {
+                                in_tbl = true
+                                table = Table.new()
+                            }
+                            if in_tbl && ooxml_local_is(tok, buf, "table-row") {
+                                row = []
+                            }
+                            if in_tbl && ooxml_local_is(tok, buf, "table-cell") {
+                                in_tc = true
+                                cell = ""
+                            }
                         },
                         .EndTag => {
                             if in_p && (ooxml_local_is(tok, buf, "p") || ooxml_local_is(tok, buf, "h")) {
                                 let text = para.trim()
-                                if !text.is_empty() && notes_chrome == 0 {
-                                    if in_notes {
-                                        notes.push(text.clone())
-                                    } else {
-                                        if in_title && title.is_empty() {
-                                            title = text.clone()
-                                        }
-                                        if lines.is_empty() {
-                                            lines.push(text.clone())
+                                if in_tc {
+                                    if !cell.is_empty() && !text.is_empty() {
+                                        cell.push(" ")
+                                    }
+                                    cell.push(text)
+                                } else {
+                                    if !text.is_empty() && notes_chrome == 0 {
+                                        if in_notes {
+                                            notes.push(text.clone())
                                         } else {
-                                            let bullet = "- "
-                                            bullet.push(text)
-                                            lines.push(bullet)
+                                            if in_title && title.is_empty() {
+                                                title = text.clone()
+                                            }
+                                            if lines.is_empty() {
+                                                lines.push(text.clone())
+                                            } else {
+                                                let bullet = "- "
+                                                bullet.push(text)
+                                                lines.push(bullet)
+                                            }
                                         }
                                     }
                                 }
                                 in_p = false
+                            }
+                            if in_tc && ooxml_local_is(tok, buf, "table-cell") {
+                                row.push(cell.clone())
+                                in_tc = false
+                            }
+                            if in_tbl && ooxml_local_is(tok, buf, "table-row") {
+                                if table.headers.is_empty() {
+                                    table.headers = row.clone()
+                                } else {
+                                    table.rows.push(row.clone())
+                                }
+                            }
+                            if in_tbl && ooxml_local_is(tok, buf, "table") {
+                                let tmp = std.bytes.Bytes.new()
+                                render_table(table, 0, mut tmp)
+                                let block = tmp.to_str() ?? lossy(tmp.view_of())
+                                for line in block.lines() {
+                                    lines.push(line.clone())
+                                }
+                                in_tbl = false
                             }
                             if ooxml_local_is(tok, buf, "frame") {
                                 if in_notes && odp_notes_chrome(frame_class) && notes_chrome > 0 {

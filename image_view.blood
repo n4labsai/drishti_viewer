@@ -1,9 +1,12 @@
 namespace drishti
 
+pub fn image_header_caps() -> image.Caps {
+    image.Caps { max_pixels: 1_000_000_000 }
+}
+
 pub fn render_image_bytes(path: str, data: [u8], kind: Kind, opts: Options, mut out: std.bytes.Bytes) fails { Error } {
-    let caps = image.Caps.default()
     let header = try {
-        image.inspect(data, caps)?
+        image.inspect(data, image_header_caps())?
     } catch {
         image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail .Malformed { path: path.clone(), detail: "image decode failed" }
     }
@@ -28,10 +31,19 @@ pub fn render_image_bytes(path: str, data: [u8], kind: Kind, opts: Options, mut 
     if !opts.preview {
         return
     }
+    let pixels = header.w.to_u64() * header.h.to_u64()
+    if pixels > image.DEFAULT_MAX_PIXELS {
+        out.push_str("note: image exceeds preview pixel limit\n")
+        return
+    }
     let img = try {
-        image.decode(data, caps)?
+        image.decode(data, image.Caps.default())?
     } catch {
-        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail .Malformed { path: path.clone(), detail: "image pixels failed" }
+        image.Error.PixelLimit { .. } => {
+            out.push_str("note: image exceeds preview pixel limit\n")
+            return
+        },
+        image.Error.Malformed | image.Error.Unsupported => fail .Malformed { path: path.clone(), detail: "image pixels failed" },
     }
     render_preview(img, opts, mut out)
 }

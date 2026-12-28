@@ -99,6 +99,18 @@ priv fn rtf_start(data: [u8]) -> u64 {
 
 priv fn rtf_step(data: [u8], i: u64, mut st: RtfState) -> u64 {
     let b = data[i]
+    if st.skip_chars > 0 && !st.skipping {
+        return rtf_skip_replacement(data, i, mut st)
+    }
+    if b == '\\' {
+        if i + 1 >= data.len() {
+            return i + 1
+        }
+        if st.skipping {
+            return i + 2
+        }
+        return rtf_control(data, i, mut st)
+    }
     if b == '{' {
         st.depth += 1
         let next = i + 1
@@ -142,12 +154,6 @@ priv fn rtf_step(data: [u8], i: u64, mut st: RtfState) -> u64 {
     }
     if st.skipping {
         return i + 1
-    }
-    if st.skip_chars > 0 {
-        return rtf_skip_replacement(data, i, mut st)
-    }
-    if b == '\\' {
-        return rtf_control(data, i, mut st)
     }
     if b == '\r' || b == '\n' {
         return i + 1

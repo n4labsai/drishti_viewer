@@ -560,21 +560,9 @@ priv fn decode_content_object(data: [u8], objs: Map<u64, PdfObj>, id: u64, fonts
         return ""
     }
     let raw = data[stream.0..stream.1]
-    let filter = stream_filter(data, o)
-    let decoded = Vec.new()
-    if filter.is_empty() {
-        decoded = raw_to_vec(raw)
-    } else {
-        if filter == "FlateDecode" {
-            decoded = inflate_pdf(raw, mut notes)
-        } else {
-            let msg = "unsupported PDF filter /"
-            msg.push(filter)
-            msg.push(" on object ")
-            msg.push_u64(id)
-            push_unique(mut notes, msg)
-            return ""
-        }
+    let decoded = decode_filtered_stream(data, o, raw, id, mut notes)
+    if decoded.is_empty() && !stream_filters(data, o).is_empty() {
+        return ""
     }
     extract_text_ops(decoded, fonts)
 }
@@ -608,31 +596,201 @@ priv fn inflate_pdf(raw: [u8], mut notes: Vec<str>) -> Vec<u8> {
 }
 
 priv fn stream_filter(data: [u8], o: PdfObj) -> str {
+    let filters = stream_filters(data, o)
+    if filters.is_empty() {
+        ""
+    } else {
+        filters[0].clone()
+    }
+}
+
+priv fn stream_filters(data: [u8], o: PdfObj) -> Vec<str> {
+    let filters = Vec.new()
     let needle = std.bytes.of_str("/Filter")
     let hit = std.bytes.find(data, o.start, o.end, needle)
     if hit >= o.end {
-        return ""
+        return filters
     }
     let i = hit + 7
     while i < o.end && data[i] != '/' && data[i] != '[' {
         i += 1
     }
-    if i < o.end && data[i] == '[' {
+    if i >= o.end {
+        return filters
+    }
+    if data[i] == '[' {
         i += 1
-        while i < o.end && data[i] != '/' && data[i] != ']' {
-            i += 1
+        while i < o.end && data[i] != ']' {
+            if data[i] == '/' {
+                i += 1
+                let name = read_filter_name(data, mut i, o.end)
+                if !name.is_empty() {
+                    filters.push(name)
+                }
+            } else {
+                i += 1
+            }
+        }
+        return filters
+    }
+    if data[i] == '/' {
+        i += 1
+        let name = read_filter_name(data, mut i, o.end)
+        if !name.is_empty() {
+            filters.push(name)
         }
     }
-    if i >= o.end || data[i] != '/' {
-        return ""
-    }
-    i += 1
+    filters
+}
+
+priv fn read_filter_name(data: [u8], mut i: u64, end: u64) -> str {
     let buf = std.bytes.Bytes.new()
-    while i < o.end && ((data[i] >= 'A' && data[i] <= 'Z') || (data[i] >= 'a' && data[i] <= 'z') || (data[i] >= '0' && data[i] <= '9')) {
+    while i < end && ((data[i] >= 'A' && data[i] <= 'Z') || (data[i] >= 'a' && data[i] <= 'z') || (data[i] >= '0' && data[i] <= '9')) {
         buf.push_byte(data[i])
         i += 1
     }
     buf.to_str() ?? lossy(buf.view_of())
+}
+
+priv fn decode_filtered_stream(data: [u8], o: PdfObj, raw: [u8], id: u64, mut notes: Vec<str>) -> Vec<u8> {
+    let _ = data
+    let filters = stream_filters(data, o)
+    if filters.is_empty() {
+        return raw_to_vec(raw)
+    }
+    let cur = raw_to_vec(raw)
+    for filter in filters {
+        if filter == "FlateDecode" {
+            cur = inflate_pdf(cur.view_of(), mut notes)
+        } else {
+            if filter == "ASCII85Decode" {
+                cur = ascii85_decode(cur.view_of(), mut notes)
+            } else {
+                if filter == "ASCIIHexDecode" {
+                    cur = asciihex_decode(cur.view_of(), mut notes)
+                } else {
+                    let msg = "unsupported PDF filter /"
+                    msg.push(filter)
+                    msg.push(" on object ")
+                    msg.push_u64(id)
+                    push_unique(mut notes, msg)
+                    return []
+                }
+            }
+        }
+        if cur.is_empty() {
+            return []
+        }
+    }
+    cur
+}
+
+priv fn ascii85_decode(raw: [u8], mut notes: Vec<str>) -> Vec<u8> {
+    let out = Vec.new()
+    let group: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        i += 1
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == 0 {
+            continue
+        }
+        if b == '~' {
+            break
+        }
+        if b == 'z' && group.is_empty() {
+            out.push(0)
+            out.push(0)
+            out.push(0)
+            out.push(0)
+            continue
+        }
+        if b < '!' || b > 'u' {
+            push_unique(mut notes, "ASCII85Decode stream is malformed")
+            return []
+        }
+        group.push(b)
+        if group.len() == 5 {
+            ascii85_emit(group, 4, mut out)
+            group.clear()
+        }
+    }
+    if !group.is_empty() {
+        let n = group.len()
+        group.reserve(5 - group.len())
+        while group.len() < 5 {
+            group.push('u')
+        }
+        ascii85_emit(group, n - 1, mut out)
+    }
+    out
+}
+
+priv fn ascii85_emit(group: Vec<u8>, nbytes: u64, mut out: Vec<u8>) {
+    let acc: u64 = 0
+    for b in group {
+        acc = acc * 85 + (b - '!').to_u64()
+    }
+    let b0 = ((acc / 16777216) % 256).to_u8()
+    let b1 = ((acc / 65536) % 256).to_u8()
+    let b2 = ((acc / 256) % 256).to_u8()
+    let b3 = (acc % 256).to_u8()
+    if nbytes > 0 {
+        out.push(b0)
+    }
+    if nbytes > 1 {
+        out.push(b1)
+    }
+    if nbytes > 2 {
+        out.push(b2)
+    }
+    if nbytes > 3 {
+        out.push(b3)
+    }
+}
+
+priv fn asciihex_decode(raw: [u8], mut notes: Vec<str>) -> Vec<u8> {
+    let out = Vec.new()
+    let hi: u64 = 16
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        i += 1
+        if b == '>' {
+            break
+        }
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' {
+            continue
+        }
+        let d = pdf_hex_digit(b)
+        if d > 15 {
+            push_unique(mut notes, "ASCIIHexDecode stream is malformed")
+            return []
+        }
+        if hi > 15 {
+            hi = d
+        } else {
+            out.push((hi * 16 + d).to_u8())
+            hi = 16
+        }
+    }
+    if hi <= 15 {
+        out.push((hi * 16).to_u8())
+    }
+    out
+}
+
+priv fn pdf_hex_digit(b: u8) -> u64 {
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_u64()
+    }
+    if b >= 'a' && b <= 'f' {
+        return (b - 'a').to_u64() + 10
+    }
+    if b >= 'A' && b <= 'F' {
+        return (b - 'A').to_u64() + 10
+    }
+    16
 }
 
 priv fn stream_bytes(data: [u8], o: PdfObj) -> (u64, u64) {
@@ -1122,19 +1280,7 @@ priv fn decode_stream_object(data: [u8], objs: Map<u64, PdfObj>, id: u64, mut no
         return []
     }
     let raw = data[stream.0..stream.1]
-    let filter = stream_filter(data, o)
-    if filter.is_empty() {
-        return raw_to_vec(raw)
-    }
-    if filter == "FlateDecode" {
-        return inflate_pdf(raw, mut notes)
-    }
-    let msg = "unsupported PDF filter /"
-    msg.push(filter)
-    msg.push(" on object ")
-    msg.push_u64(id)
-    push_unique(mut notes, msg)
-    []
+    decode_filtered_stream(data, o, raw, id, mut notes)
 }
 
 priv fn parse_tounicode(data: [u8]) -> PdfCMap {

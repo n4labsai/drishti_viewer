@@ -108,7 +108,7 @@ pub fn gui_run(path: str, ready_path: str, frames: u64) needs { std.sys.Host, Gu
     }
 }
 
-priv fn gui_on_key(mut s: GuiState, key: i32) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn gui_on_key(mut s: GuiState, key: i32) -> bool needs { std.sys.Fs, std.sys.Host } fails { Error } {
     if key == GUI_KEY_ESCAPE || key == 113 {
         return true
     }
@@ -162,7 +162,7 @@ priv fn gui_on_key(mut s: GuiState, key: i32) -> bool needs { std.sys.Fs } fails
         return false
     }
     if key == GUI_KEY_END || key == 71 {
-        s.scroll_y = s.doc.lines.len()
+        s.scroll_y = gui_max_scroll(s)
         return false
     }
     if key == 91 || key == 112 {
@@ -176,7 +176,7 @@ priv fn gui_on_key(mut s: GuiState, key: i32) -> bool needs { std.sys.Fs } fails
     false
 }
 
-priv fn gui_on_click(mut s: GuiState, x: u64, y: u64) needs { std.sys.Fs } fails { Error } {
+priv fn gui_on_click(mut s: GuiState, x: u64, y: u64) needs { std.sys.Fs, std.sys.Host } fails { Error } {
     let layout = gui_layout(s.win_w, s.win_h, s.sidebar_open)
     if gui_in_toggle(layout, x, y) || gui_in_sidebar_collapse(layout, x, y) {
         gui_toggle_sidebar(mut s)
@@ -189,7 +189,7 @@ priv fn gui_on_click(mut s: GuiState, x: u64, y: u64) needs { std.sys.Fs } fails
         }
         return
     }
-    let pill = gui_hit_pill(layout, s.doc.parts, x, y)
+    let pill = gui_hit_pill_at(layout, s, x, y)
     if pill is .Some(i) {
         gui_set_part(mut s, i)?
     }
@@ -308,14 +308,15 @@ priv fn gui_draw_viewer(s: GuiState, layout: GuiLayout) needs { GuiHost } {
     GuiHost.fill(layout.viewer_x.to_i32(), 0, layout.viewer_w.to_i32(), layout.body_h.to_i32(), COL_BG)
     GuiHost.fill(layout.viewer_x.to_i32(), 0, layout.viewer_w.to_i32(), layout.toolbar_h.to_i32(), COL_HEADER)
     GuiHost.fill(layout.viewer_x.to_i32(), layout.toolbar_h.to_i32() - 1, layout.viewer_w.to_i32(), 1, COL_BORDER)
-    let fname = if s.doc.path.is_empty() { "No file" } else { file_name(s.doc.path) }
-    gui_text(layout.viewer_x + 14, 14, fname, COL_TEXT, 14, 0)
     let badge = gui_badge_for_path(s.doc.path, s.doc.kind, s.doc.kind is .Directory)
     let badge_w = if badge.len() > 3 { 42 } else { 36 }
-    GuiHost.round_fill((layout.viewer_x + 14 + display_width(fname) * 8 + 10).to_i32(), 12, badge_w, 18, 5, gui_badge_color(s.doc.kind, s.doc.kind is .Directory, badge))
+    let fname_budget = gui_filename_budget(layout, s, badge_w)
+    let fname = if s.doc.path.is_empty() { "No file" } else { clip_display(file_name(s.doc.path), fname_budget) }
+    gui_text(layout.viewer_x + 14, 14, fname, COL_TEXT, 14, 0)
+    GuiHost.round_fill((layout.viewer_x + 14 + display_width(fname) * 8 + 10).to_i32(), 12, badge_w.to_i32(), 18, 5, gui_badge_color(s.doc.kind, s.doc.kind is .Directory, badge))
     gui_text(layout.viewer_x + 20 + display_width(fname) * 8 + 10, 14, badge, 0xffffff, 11, 0)
     if s.doc.parts.len() > 1 {
-        let px = layout.viewer_x + 168
+        let px = gui_pills_x(layout, fname, badge_w)
         let i: u64 = 0
         while i < s.doc.parts.len() {
             let label = s.doc.parts[i].clone()
@@ -398,12 +399,18 @@ priv fn gui_draw_lines(s: GuiState, layout: GuiLayout, view_y: u64, view_h: u64)
         if gui_is_quote(plain) {
             GuiHost.fill((layout.viewer_x + 10).to_i32(), y.to_i32(), 3, (line_h - 4).to_i32(), COL_BORDER)
         }
+        if code {
+            let num = ""
+            num.push_u64(i + 1)
+            gui_text(layout.viewer_x + 6, y, num, COL_MUTED, 12, 1)
+        }
         let mut_x = layout.viewer_x + if code { 56 } else { 14 }
+        let skip_line = if code { gui_strip_cli_lineno(line) } else { line.clone() }
         let skip = s.scroll_x
         let seen: u64 = 0
         let j: u64 = 0
-        while j < line.spans.len() {
-            let span = line.spans[j].clone()
+        while j < skip_line.spans.len() {
+            let span = skip_line.spans[j].clone()
             let w = display_width(span.text)
             if seen + w <= skip {
                 seen += w
@@ -469,6 +476,13 @@ pub fn gui_hud_text(s: GuiState) -> str {
 }
 
 pub fn gui_format_ms(ns: u64) -> str {
+    if ns < 1_000_000 {
+        let us = ns / 1000
+        let s = ""
+        s.push_u64(us)
+        s.push(" µs")
+        return s
+    }
     let tenths = ns / 100_000
     let whole = tenths / 10
     let frac = tenths % 10
@@ -478,6 +492,91 @@ pub fn gui_format_ms(ns: u64) -> str {
     s.push_u64(frac)
     s.push(" ms")
     s
+}
+
+pub fn gui_max_scroll(s: GuiState) -> u64 {
+    let layout = gui_layout(s.win_w, s.win_h, s.sidebar_open)
+    let view_h = if layout.body_h > layout.toolbar_h { layout.body_h - layout.toolbar_h } else { 1 }
+    let visible = view_h / gui_line_h()
+    if s.doc.lines.len() > visible {
+        s.doc.lines.len() - visible
+    } else {
+        0
+    }
+}
+
+priv fn gui_filename_budget(layout: GuiLayout, s: GuiState, badge_w: u64) -> u64 {
+    let pills = if s.doc.parts.len() > 1 { 180 } else { 0 }
+    let used = 14 + badge_w + 24 + pills
+    if layout.viewer_w > used + 8 {
+        (layout.viewer_w - used) / 8
+    } else {
+        8
+    }
+}
+
+pub fn gui_pills_x(layout: GuiLayout, fname: str, badge_w: u64) -> u64 {
+    layout.viewer_x + 14 + display_width(fname) * 8 + 10 + badge_w + 12
+}
+
+priv fn gui_hit_pill_at(layout: GuiLayout, s: GuiState, x: u64, y: u64) -> Option<u64> {
+    if s.doc.parts.len() < 2 || y >= layout.toolbar_h || x < layout.viewer_x {
+        return .None
+    }
+    let badge = gui_badge_for_path(s.doc.path, s.doc.kind, s.doc.kind is .Directory)
+    let badge_w = if badge.len() > 3 { 42 } else { 36 }
+    let fname_budget = gui_filename_budget(layout, s, badge_w)
+    let fname = if s.doc.path.is_empty() { "No file" } else { clip_display(file_name(s.doc.path), fname_budget) }
+    let px = gui_pills_x(layout, fname, badge_w)
+    let i: u64 = 0
+    let at = px
+    while i < s.doc.parts.len() {
+        let w = gui_pill_width(s.doc.parts[i])
+        if x >= at && x < at + w {
+            return .Some(i)
+        }
+        at += w + 8
+        i += 1
+    }
+    .None
+}
+
+priv fn gui_strip_cli_lineno(line: GuiLine) -> GuiLine {
+    let text = gui_line_text(line)
+    if text.len() < 8 {
+        return line.clone()
+    }
+    let i: u64 = 0
+    while i < 6 && i < text.len() && (text.byte(i) == ' ' || (text.byte(i) >= '0' && text.byte(i) <= '9')) {
+        i += 1
+    }
+    if i >= 6 && text.len() >= 8 && text.byte(6) == ' ' && text.byte(7) == ' ' {
+        gui_drop_prefix(line, 8)
+    } else {
+        line.clone()
+    }
+}
+
+priv fn gui_drop_prefix(line: GuiLine, n: u64) -> GuiLine {
+    let spans = Vec.new()
+    let skipped: u64 = 0
+    for span in line.spans {
+        let w = span.text.len()
+        if skipped + w <= n {
+            skipped += w
+            continue
+        }
+        if skipped < n {
+            let cut = n - skipped
+            let rest = ""
+            rest.push(span.text[cut..])
+            spans.push(GuiSpan { text: rest, rgb: span.rgb })
+            skipped = n
+        } else {
+            spans.push(span.clone())
+        }
+    }
+    GuiLine { spans }
 }
 
 priv fn gui_text(x: u64, y: u64, text: str, rgb: u32, size: i32, mono: i32) needs { GuiHost } {

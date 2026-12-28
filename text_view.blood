@@ -15,6 +15,7 @@ pub struct Options {
     pub notes: bool
     pub chapter: u64
     pub depth: u64
+    pub stream: bool
 }
 
 pub fn Options.defaults() -> Options {
@@ -33,8 +34,12 @@ pub fn Options.defaults() -> Options {
         notes: false,
         chapter: 0,
         depth: 0,
+        stream: false,
     }
 }
+
+pub const PREVIEW_LINE_BYTES: u64 = 4096
+pub const STREAM_FLUSH_BYTES: u64 = 65536
 
 pub fn line_budget(opts: Options) -> u64 {
     if opts.all {
@@ -45,7 +50,7 @@ pub fn line_budget(opts: Options) -> u64 {
 }
 
 /// Stream a text file in chunks so huge files never sit fully in RAM.
-pub fn render_text_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+pub fn render_text_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Host } fails { Error } {
     let st = stat_path(path)?
     let extra = human_size(st.len)
     if !opts.plain {
@@ -57,13 +62,14 @@ pub fn render_text_path(path: str, opts: Options, mut out: std.bytes.Bytes) need
         std.sys.IoError { path: p, .. } => fail .Io { path: p, detail: "open failed" }
     }
     defer std.sys.Fs.close_quiet(move fd)
-    let paint = Paint.start(path, opts.color && !opts.plain)
+    let paint = Paint.start(path, opts.color)
     let carry = std.bytes.Bytes.new()
     let offset = 0
     let line_no = 1
     let emitted = 0
     let budget = line_budget(opts)
     let truncated = false
+    let scan_from: u64 = 0
     loop {
         let chunk = std.bytes.Bytes.new()
         let n = try {
@@ -77,10 +83,11 @@ pub fn render_text_path(path: str, opts: Options, mut out: std.bytes.Bytes) need
         offset += n
         carry.push_bytes(chunk.view_of())
         let data = carry.view_of()
-        let at = 0
+        let at: u64 = 0
         while at < data.len() {
-            let nl = std.bytes.find_byte(data, at, data.len(), '\n')
+            let nl = std.bytes.find_byte(data, scan_from, data.len(), '\n')
             if nl == data.len() {
+                scan_from = data.len()
                 break
             }
             if budget > 0 && emitted >= budget {
@@ -91,12 +98,15 @@ pub fn render_text_path(path: str, opts: Options, mut out: std.bytes.Bytes) need
             line_no += 1
             emitted += 1
             at = nl + 1
+            scan_from = at
+            maybe_flush_out(opts, mut out)
         }
         if truncated {
             break
         }
         if at > 0 {
             carry.consume(at)
+            scan_from = 0
         }
         if n < CHUNK_BYTES {
             break
@@ -123,7 +133,7 @@ pub fn render_text_bytes(path: str, data: [u8], opts: Options, mut out: std.byte
     if !opts.plain {
         header_line(mut out, path, .Text, human_size(data.len()), opts.color)
     }
-    let paint = Paint.start(path, opts.color && !opts.plain)
+    let paint = Paint.start(path, opts.color)
     let at = 0
     let line_no = 1
     let emitted = 0
@@ -152,6 +162,35 @@ priv fn emit_text_line(raw: [u8], line_no: u64, mut paint: Paint, opts: Options,
         out.push_str("  ")
     }
     let text = lossy(line_bytes)
-    paint_line(mut paint, text, opts.color, mut out)
+    let shown = preview_clip_line(text, opts)
+    paint_line(mut paint, shown, opts.color, mut out)
     out.push_byte('\n')
+}
+
+priv fn preview_clip_line(text: str, opts: Options) -> str {
+    if opts.all || text.len() <= PREVIEW_LINE_BYTES {
+        return text.clone()
+    }
+    let cut = text.floor_char_boundary(PREVIEW_LINE_BYTES)
+    let out = ""
+    out.push(text[0..cut])
+    out.push(" ... ")
+    out.push_u64(text.len() - cut)
+    out.push(" more bytes")
+    out
+}
+
+pub fn maybe_flush_out(opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Host } {
+    if !opts.stream || out.len() < STREAM_FLUSH_BYTES {
+        return
+    }
+    let wrote = try {
+        std.sys.Stdio.write_out(out.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if wrote {
+        out.clear()
+    }
 }

@@ -10,16 +10,40 @@ pub fn render_markdown_bytes(path: str, data: [u8], opts: Options, mut out: std.
         header_line(mut out, path, .Markdown, human_size(data.len()), opts.color)
     }
     if opts.plain {
+        emit_markdown_capped(src, opts, mut out)
+        return
+    }
+    let rendered = md.to_ansi(src, opts.width)
+    let visible = if opts.color { rendered } else { strip_ansi(rendered) }
+    emit_markdown_capped(visible, opts, mut out)
+}
+
+priv fn emit_markdown_capped(src: str, opts: Options, mut out: std.bytes.Bytes) {
+    let budget = line_budget(opts)
+    if budget == 0 {
         out.push_str(src)
         if !src.ends_with("\n") {
             out.push_byte('\n')
         }
         return
     }
-    let rendered = md.to_ansi(src, opts.width)
-    let visible = if opts.color { rendered } else { strip_ansi(rendered) }
-    out.push_str(visible)
-    if !visible.ends_with("\n") {
-        out.push_byte('\n')
+    let emitted: u64 = 0
+    let at: u64 = 0
+    let bytes = std.bytes.of_str(src)
+    while at < bytes.len() {
+        let start = at
+        let end = std.bytes.next_line(bytes, mut at)
+        if emitted >= budget {
+            out.push_str("... truncated at ")
+            out.push_str(push_u64_str(emitted))
+            out.push_str(" lines (pass --all)\n")
+            return
+        }
+        let raw = bytes[start..end]
+        out.push_bytes(raw)
+        if raw.len() == 0 || raw[raw.len() - 1] != '\n' {
+            out.push_byte('\n')
+        }
+        emitted += 1
     }
 }

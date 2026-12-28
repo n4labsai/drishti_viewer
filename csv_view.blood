@@ -2,17 +2,25 @@ namespace drishti
 
 pub fn render_csv_bytes(path: str, data: [u8], kind: Kind, opts: Options, mut out: std.bytes.Bytes) fails { Error } {
     let csv_opts = if kind is .Tsv { csv.Options.tsv() } else { csv.Options.rfc4180() }
-    let table = parse_table(path, data, csv_opts)?
+    let budget = line_budget(opts)
+    let table = parse_table_budget(path, data, csv_opts, budget)?
     if !opts.plain {
         let extra = ""
         extra.push_u64(table.rows.len())
+        if table.more {
+            extra.push("+")
+        }
         extra.push(" rows")
         header_line(mut out, path, kind, extra, opts.color)
     }
-    render_table(table, line_budget(opts), mut out)
+    render_table(table, budget, mut out)
 }
 
-pub fn parse_table(path: str, data: [u8], csv_opts: csv.Options) -> Table fails { Error } {
+priv fn parse_table(path: str, data: [u8], csv_opts: csv.Options) -> Table fails { Error } {
+    parse_table_budget(path, data, csv_opts, 0)?
+}
+
+pub fn parse_table_budget(path: str, data: [u8], csv_opts: csv.Options, budget: u64) -> Table fails { Error } {
     let table = Table.new()
     let rec = csv.OwnedRecord.new()
     let cur = csv.Cursor.new(csv.bom_len(data), 1)
@@ -32,6 +40,10 @@ pub fn parse_table(path: str, data: [u8], csv_opts: csv.Options) -> Table fails 
             first = false
         } else {
             table.rows.push(cells)
+            if budget > 0 && table.rows.len() > budget {
+                table.more = true
+                break
+            }
         }
         rec.clear()
     }

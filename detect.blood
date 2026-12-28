@@ -53,12 +53,25 @@ priv fn magic_kind(prefix: [u8]) -> Option<Kind> {
         return .Some(.Audio)
     }
     if bytes_eq_at(prefix, 4, b"ftyp") {
-        return .Some(.Video)
+        return .Some(ftyp_kind(prefix))
     }
     if starts_with_bytes(prefix, b"RIFF") && bytes_eq_at(prefix, 8, b"AVI ") {
         return .Some(.Video)
     }
     .None
+}
+
+priv fn ftyp_kind(prefix: [u8]) -> Kind {
+    if prefix.len() < 12 {
+        return .Video
+    }
+    if bytes_eq_at(prefix, 8, b"M4A ") || bytes_eq_at(prefix, 8, b"M4B ") || bytes_eq_at(prefix, 8, b"M4P ") || bytes_eq_at(prefix, 8, b"F4A ") || bytes_eq_at(prefix, 8, b"F4B ") {
+        return .Audio
+    }
+    if bytes_eq_at(prefix, 8, b"avif") || bytes_eq_at(prefix, 8, b"avis") || bytes_eq_at(prefix, 8, b"heic") || bytes_eq_at(prefix, 8, b"heix") || bytes_eq_at(prefix, 8, b"mif1") || bytes_eq_at(prefix, 8, b"msf1") || bytes_eq_at(prefix, 8, b"miaf") {
+        return .Binary
+    }
+    .Video
 }
 
 priv fn refine_container(path: str, prefix: [u8], kind: Kind) -> Kind {

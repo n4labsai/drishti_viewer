@@ -123,7 +123,7 @@ pub fn gui_empty_doc() -> GuiDoc {
     }
 }
 
-pub fn gui_start(path: str, ready_path: str, frames: u64) -> GuiState needs { std.sys.Fs } fails { Error } {
+pub fn gui_start(path: str, ready_path: str, frames: u64) -> GuiState needs { std.sys.Fs, std.sys.Host } fails { Error } {
     let start = if path.is_empty() { "." } else { path.clone() }
     let st = stat_path(start)?
     let state = GuiState {
@@ -159,7 +159,7 @@ pub fn gui_start(path: str, ready_path: str, frames: u64) -> GuiState needs { st
     state
 }
 
-pub fn gui_open_dir(mut s: GuiState, path: str) needs { std.sys.Fs } fails { Error } {
+pub fn gui_open_dir(mut s: GuiState, path: str) needs { std.sys.Fs, std.sys.Host } fails { Error } {
     let listed = list_dir_nav(path)?
     let entries = Vec.new()
     entries.push(GuiEntry {
@@ -200,7 +200,7 @@ pub fn gui_highlight_path(mut s: GuiState, path: str) {
     }
 }
 
-pub fn gui_move_cursor(mut s: GuiState, delta_down: bool) needs { std.sys.Fs } fails { Error } {
+pub fn gui_move_cursor(mut s: GuiState, delta_down: bool) needs { std.sys.Fs, std.sys.Host } fails { Error } {
     if s.entries.is_empty() {
         return
     }
@@ -217,7 +217,7 @@ pub fn gui_move_cursor(mut s: GuiState, delta_down: bool) needs { std.sys.Fs } f
     gui_activate_cursor(mut s)?
 }
 
-pub fn gui_activate_cursor(mut s: GuiState) needs { std.sys.Fs } fails { Error } {
+pub fn gui_activate_cursor(mut s: GuiState) needs { std.sys.Fs, std.sys.Host } fails { Error } {
     if s.cursor >= s.entries.len() {
         return
     }
@@ -231,7 +231,7 @@ pub fn gui_activate_cursor(mut s: GuiState) needs { std.sys.Fs } fails { Error }
     gui_load_path(mut s, e.path)?
 }
 
-pub fn gui_enter(mut s: GuiState) needs { std.sys.Fs } fails { Error } {
+pub fn gui_enter(mut s: GuiState) needs { std.sys.Fs, std.sys.Host } fails { Error } {
     if s.cursor >= s.entries.len() {
         return
     }
@@ -247,7 +247,7 @@ pub fn gui_enter(mut s: GuiState) needs { std.sys.Fs } fails { Error } {
     gui_load_path(mut s, e.path)?
 }
 
-pub fn gui_click_row(mut s: GuiState, row: u64) needs { std.sys.Fs } fails { Error } {
+pub fn gui_click_row(mut s: GuiState, row: u64) needs { std.sys.Fs, std.sys.Host } fails { Error } {
     if row >= s.entries.len() {
         return
     }
@@ -261,7 +261,7 @@ pub fn gui_click_row(mut s: GuiState, row: u64) needs { std.sys.Fs } fails { Err
     gui_load_path(mut s, e.path)?
 }
 
-pub fn gui_parent(mut s: GuiState) needs { std.sys.Fs } fails { Error } {
+pub fn gui_parent(mut s: GuiState) needs { std.sys.Fs, std.sys.Host } fails { Error } {
     let parent = parent_path(s.dir)
     gui_open_dir(mut s, parent)?
 }
@@ -270,7 +270,7 @@ pub fn gui_toggle_sidebar(mut s: GuiState) {
     s.sidebar_open = !s.sidebar_open
 }
 
-pub fn gui_set_part(mut s: GuiState, part: u64) needs { std.sys.Fs } fails { Error } {
+pub fn gui_set_part(mut s: GuiState, part: u64) needs { std.sys.Fs, std.sys.Host } fails { Error } {
     if s.doc.parts.is_empty() {
         return
     }
@@ -279,7 +279,7 @@ pub fn gui_set_part(mut s: GuiState, part: u64) needs { std.sys.Fs } fails { Err
     gui_reload_doc(mut s)?
 }
 
-pub fn gui_shift_part(mut s: GuiState, forward: bool) needs { std.sys.Fs } fails { Error } {
+pub fn gui_shift_part(mut s: GuiState, forward: bool) needs { std.sys.Fs, std.sys.Host } fails { Error } {
     if s.doc.parts.len() < 2 {
         return
     }
@@ -294,14 +294,14 @@ pub fn gui_shift_part(mut s: GuiState, forward: bool) needs { std.sys.Fs } fails
     }
 }
 
-pub fn gui_load_path(mut s: GuiState, path: str) needs { std.sys.Fs } fails { Error } {
+pub fn gui_load_path(mut s: GuiState, path: str) needs { std.sys.Fs, std.sys.Host } fails { Error } {
     s.scroll_x = 0
     s.scroll_y = 0
     s.doc = gui_read_doc(path, 0)?
     s.telemetry = gui_read_telemetry(s.telemetry)
 }
 
-priv fn gui_reload_doc(mut s: GuiState) needs { std.sys.Fs } fails { Error } {
+priv fn gui_reload_doc(mut s: GuiState) needs { std.sys.Fs, std.sys.Host } fails { Error } {
     let path = s.doc.path.clone()
     let part = s.doc.part
     s.scroll_x = 0
@@ -310,7 +310,7 @@ priv fn gui_reload_doc(mut s: GuiState) needs { std.sys.Fs } fails { Error } {
     s.telemetry = gui_read_telemetry(s.telemetry)
 }
 
-priv fn gui_read_doc(path: str, part: u64) -> GuiDoc needs { std.sys.Fs } fails { Error } {
+priv fn gui_read_doc(path: str, part: u64) -> GuiDoc needs { std.sys.Fs, std.sys.Host } fails { Error } {
     let kind = detect_path(path)?
     let st = stat_path(path)?
     let doc = GuiDoc {
@@ -329,6 +329,31 @@ priv fn gui_read_doc(path: str, part: u64) -> GuiDoc needs { std.sys.Fs } fails 
     let t0 = std.perf.now_ns()
     if kind.is_image() {
         let data = read_all(path)?
+        let header = try {
+            image.inspect(data, image_header_caps())?
+        } catch {
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+                doc.error = "image decode failed"
+                doc.lines = gui_parse_ansi(doc.error)
+                doc.render_ns = std.perf.now_ns() - t0
+                return doc
+            }
+        }
+        let pixels = header.w.to_u64() * header.h.to_u64()
+        if pixels > image.DEFAULT_MAX_PIXELS {
+            doc.error = "image exceeds preview pixel limit"
+            let caption = ""
+            caption.push(kind.label())
+            caption.push("  ")
+            caption.push_u64(header.w.to_u64())
+            caption.push("x")
+            caption.push_u64(header.h.to_u64())
+            caption.push("  ")
+            caption.push(doc.error)
+            doc.lines = gui_parse_ansi(caption)
+            doc.render_ns = std.perf.now_ns() - t0
+            return doc
+        }
         let img = try {
             image.decode(data, image.Caps.default())?
         } catch {
@@ -352,7 +377,16 @@ priv fn gui_read_doc(path: str, part: u64) -> GuiDoc needs { std.sys.Fs } fails 
         doc.render_ns = std.perf.now_ns() - t0
         return doc
     }
-    doc.parts = gui_part_labels(path, kind)?
+    try {
+        doc.parts = gui_part_labels(path, kind)?
+    } catch {
+        e => {
+            doc.error = e.message()
+            doc.lines = gui_parse_ansi(doc.error)
+            doc.render_ns = std.perf.now_ns() - t0
+            return doc
+        }
+    }
     if !doc.parts.is_empty() && doc.part >= doc.parts.len() {
         doc.part = 0
     }
@@ -421,10 +455,11 @@ priv fn gui_view_opts(kind: Kind, parts: Vec<str>, part: u64) -> Options {
         notes: false,
         chapter,
         depth: 0,
+        stream: false,
     }
 }
 
-priv fn gui_part_labels(path: str, kind: Kind) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+priv fn gui_part_labels(path: str, kind: Kind) -> Vec<str> needs { std.sys.Fs, std.sys.Host } fails { Error } {
     match kind {
         .Xlsx => {
             let data = read_all(path)?
@@ -469,6 +504,6 @@ priv fn keep_sidebar_visible(mut s: GuiState) {
     }
 }
 
-priv fn detect_path_or_binary(path: str) -> Kind needs { std.sys.Fs } {
+priv fn detect_path_or_binary(path: str) -> Kind needs { std.sys.Fs, std.sys.Host } {
     detect_path(path) ?? .Binary
 }

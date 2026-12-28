@@ -1,22 +1,45 @@
 namespace drishti
 
-pub fn render_xml_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
-    let src = decode_config_text(path, data, "xml")?
-    let parsed = try {
-        parse_xml_nodes(src)?
+pub fn render_xml_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let st = stat_path(path)?
+    if !opts.plain {
+        header_line(mut out, path, .Xml, human_size(st.len), opts.color)
+    }
+    let cap = line_budget(opts)
+    let emitted: u64 = 0
+    try {
+        render_xml_stream_path(path, opts, cap, mut emitted, mut out)?
     } catch {
         ParseFail { line, detail } => {
+            out.clear()
+            let data = read_all(path)?
             render_config_fallback(path, data, .Xml, opts, line, detail, mut out)
             return
         }
     }
+    if cap > 0 && emitted >= cap {
+        out.push_str("... truncated at ")
+        out.push_str(push_u64_str(emitted))
+        out.push_str(" lines (pass --all)\n")
+    }
+}
+
+pub fn render_xml_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let _ = decode_config_text(path, data, "xml")?
     if !opts.plain {
         header_line(mut out, path, .Xml, human_size(data.len()), opts.color)
     }
     let cap = line_budget(opts)
     let emitted: u64 = 0
-    let max_depth = opts.depth
-    render_xml_nodes(parsed, 0, max_depth, opts, cap, mut emitted, mut out)
+    try {
+        render_xml_stream_bytes(data, opts, cap, mut emitted, mut out)?
+    } catch {
+        ParseFail { line, detail } => {
+            out.clear()
+            render_config_fallback(path, data, .Xml, opts, line, detail, mut out)
+            return
+        }
+    }
     if cap > 0 && emitted >= cap {
         out.push_str("... truncated at ")
         out.push_str(push_u64_str(emitted))
@@ -38,7 +61,18 @@ pub struct XmlAttr {
     pub value: str
 }
 
-pub fn parse_xml_nodes(src: str) -> Vec<XmlNode> fails { ParseFail } {
+struct XmlFrame {
+    name: str
+    attrs: Vec<XmlAttr>
+    indent: u64
+    kids: u64
+    text_kids: u64
+    only_text: str
+    opened: bool
+    collapsed: bool
+}
+
+priv fn parse_xml_nodes(src: str) -> Vec<XmlNode> fails { ParseFail } {
     let scanner = xml.Scanner.new()
     scanner.push(std.bytes.of_str(src))
     scanner.finish()
@@ -170,133 +204,367 @@ priv fn xml_attach(mut stack: Vec<XmlNode>, mut roots: Vec<XmlNode>, move node: 
     }
 }
 
-priv fn render_xml_nodes(nodes: Vec<XmlNode>, indent: u64, max_depth: u64, opts: Options, cap: u64, mut emitted: u64, mut out: std.bytes.Bytes) {
-    for node in nodes {
-        render_xml_node(node, indent, max_depth, opts, cap, mut emitted, mut out)
+struct XmlWalk {
+    stack: Vec<XmlFrame>
+    skip_depth: u64
+    roots: u64
+}
+
+priv fn render_xml_stream_path(path: str, opts: Options, cap: u64, mut emitted: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { ParseFail } {
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        std.sys.IoError { .. } => fail ParseFail { line: 1, detail: "xml open failed" }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let scanner = xml.Scanner.new()
+    let walk = XmlWalk { stack: [], skip_depth: 0, roots: 0 }
+    let offset: u64 = 0
+    loop {
         if cap > 0 && emitted >= cap {
             return
+        }
+        let chunk = std.bytes.Bytes.new()
+        let n = try {
+            std.sys.Fs.read_at(fd, offset, CHUNK_BYTES, mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => fail ParseFail { line: 1, detail: "xml read failed" }
+        }
+        if n == 0 {
+            break
+        }
+        offset += n
+        scanner.push(chunk.view_of())
+        xml_drain(mut scanner, mut walk, opts, cap, mut emitted, mut out, false)?
+        if n < CHUNK_BYTES {
+            break
+        }
+    }
+    scanner.finish()
+    xml_drain(mut scanner, mut walk, opts, cap, mut emitted, mut out, true)?
+}
+
+priv fn render_xml_stream_bytes(data: [u8], opts: Options, cap: u64, mut emitted: u64, mut out: std.bytes.Bytes) fails { ParseFail } {
+    let scanner = xml.Scanner.new()
+    scanner.push(data)
+    scanner.finish()
+    let walk = XmlWalk { stack: [], skip_depth: 0, roots: 0 }
+    xml_drain(mut scanner, mut walk, opts, cap, mut emitted, mut out, true)?
+}
+
+priv fn xml_drain(mut scanner: xml.Scanner, mut walk: XmlWalk, opts: Options, cap: u64, mut emitted: u64, mut out: std.bytes.Bytes, eof: bool) fails { ParseFail } {
+    let color = opts.color && !opts.plain
+    try {
+        loop {
+            if cap > 0 && emitted >= cap {
+                return
+            }
+            let step = scanner.next()?
+            match step {
+                .Token(tok) => {
+                    let buf = scanner.buffer()
+                    if walk.skip_depth > 0 {
+                        match tok.kind {
+                            .StartTag => walk.skip_depth += 1,
+                            .EndTag => {
+                                walk.skip_depth -= 1
+                            },
+                            _ => {},
+                        }
+                        continue
+                    }
+                    match tok.kind {
+                        .StartTag => {
+                            xml_emit_pending_text(mut walk.stack, color, cap, mut emitted, mut out)
+                            xml_flush_parent(mut walk.stack, color, cap, mut emitted, mut out)
+                            let frame = xml_frame_from(tok, buf, walk.stack.len(), opts.depth)
+                            if frame.collapsed {
+                                xml_write_collapsed(frame, color, cap, mut emitted, mut out)
+                                walk.skip_depth = 1
+                                xml_note_kid(mut walk.stack, false, "")
+                            } else {
+                                walk.stack.push(frame)
+                            }
+                        },
+                        .EmptyTag => {
+                            xml_emit_pending_text(mut walk.stack, color, cap, mut emitted, mut out)
+                            xml_flush_parent(mut walk.stack, color, cap, mut emitted, mut out)
+                            if xml_ready(cap, emitted) {
+                                let frame = xml_frame_from(tok, buf, walk.stack.len(), opts.depth)
+                                write_indent_n(frame.indent, mut out)
+                                write_xml_open(frame.name, frame.attrs, true, color, mut out)
+                                out.push_byte('\n')
+                                emitted += 1
+                            }
+                            xml_note_kid(mut walk.stack, false, "")
+                            if walk.stack.is_empty() {
+                                walk.roots += 1
+                            }
+                        },
+                        .EndTag => {
+                            if walk.stack.is_empty() {
+                                fail ParseFail { line: 1, detail: "unexpected end tag" }
+                            }
+                            let close = lossy(tok.qualified(buf))
+                            xml_close_frame(mut walk.stack, close, color, cap, mut emitted, mut out)?
+                            if walk.stack.is_empty() {
+                                walk.roots += 1
+                            }
+                        },
+                        .Text => {
+                            let text = xml.decode(tok.content(buf))
+                            if text.trim().is_empty() {
+                                continue
+                            }
+                            if walk.stack.is_empty() {
+                                if xml_ready(cap, emitted) {
+                                    out.push_str(xml_escape_text(text.trim()))
+                                    out.push_byte('\n')
+                                    emitted += 1
+                                }
+                            } else {
+                                xml_note_kid(mut walk.stack, true, text.trim())
+                            }
+                        },
+                        .Cdata => {
+                            xml_emit_pending_text(mut walk.stack, color, cap, mut emitted, mut out)
+                            xml_flush_parent(mut walk.stack, color, cap, mut emitted, mut out)
+                            if xml_ready(cap, emitted) {
+                                write_indent_n(walk.stack.len(), mut out)
+                                ansi(mut out, "32", "<![CDATA[", color)
+                                out.push_str(lossy(tok.content(buf)))
+                                ansi(mut out, "32", "]]>", color)
+                                out.push_byte('\n')
+                                emitted += 1
+                            }
+                            xml_note_kid(mut walk.stack, false, "")
+                        },
+                        .Comment => {
+                            xml_emit_pending_text(mut walk.stack, color, cap, mut emitted, mut out)
+                            xml_flush_parent(mut walk.stack, color, cap, mut emitted, mut out)
+                            if xml_ready(cap, emitted) {
+                                write_indent_n(walk.stack.len(), mut out)
+                                ansi(mut out, "90", "<!--", color)
+                                ansi(mut out, "90", lossy(tok.content(buf)), color)
+                                ansi(mut out, "90", "-->", color)
+                                out.push_byte('\n')
+                                emitted += 1
+                            }
+                            xml_note_kid(mut walk.stack, false, "")
+                        },
+                        .Pi => {
+                            xml_emit_pending_text(mut walk.stack, color, cap, mut emitted, mut out)
+                            xml_flush_parent(mut walk.stack, color, cap, mut emitted, mut out)
+                            if xml_ready(cap, emitted) {
+                                let target = lossy(tok.qualified(buf))
+                                let body = lossy(tok.content(buf))
+                                let text = ""
+                                text.push(target)
+                                if !body.is_empty() {
+                                    text.push(" ")
+                                    text.push(body.trim())
+                                }
+                                write_indent_n(walk.stack.len(), mut out)
+                                ansi(mut out, "1;34", "<?", color)
+                                ansi(mut out, "1;34", text, color)
+                                ansi(mut out, "1;34", "?>", color)
+                                out.push_byte('\n')
+                                emitted += 1
+                            }
+                            xml_note_kid(mut walk.stack, false, "")
+                        },
+                        .Declaration => {
+                            xml_emit_pending_text(mut walk.stack, color, cap, mut emitted, mut out)
+                            xml_flush_parent(mut walk.stack, color, cap, mut emitted, mut out)
+                            if xml_ready(cap, emitted) {
+                                write_indent_n(walk.stack.len(), mut out)
+                                ansi(mut out, "1;34", "<!", color)
+                                ansi(mut out, "1;34", lossy(tok.content(buf)).trim(), color)
+                                ansi(mut out, "1;34", ">", color)
+                                out.push_byte('\n')
+                                emitted += 1
+                            }
+                            xml_note_kid(mut walk.stack, false, "")
+                        },
+                    }
+                },
+                .NeedMore => break,
+                .Eof => break,
+            }
+        }
+    } catch {
+        xml.Error.Malformed { .. } => {
+            fail ParseFail { line: 1, detail: "malformed xml" }
+        },
+        xml.Error.Truncated { .. } => {
+            fail ParseFail { line: 1, detail: "truncated xml" }
+        },
+        xml.Error.TooLarge { .. } => {
+            fail ParseFail { line: 1, detail: "xml token too large" }
+        },
+        xml.Error.TooManyAttributes { .. } => {
+            fail ParseFail { line: 1, detail: "too many xml attributes" }
+        },
+        xml.Error.WrongState { .. } => {
+            fail ParseFail { line: 1, detail: "xml scanner state" }
+        },
+        ParseFail { line, detail } => {
+            fail ParseFail { line, detail }
+        },
+    }
+    if eof {
+        if walk.skip_depth > 0 || !walk.stack.is_empty() {
+            fail ParseFail { line: 1, detail: "unclosed xml element" }
+        }
+        if walk.roots == 0 {
+            fail ParseFail { line: 1, detail: "empty xml document" }
         }
     }
 }
 
-priv fn render_xml_node(node: XmlNode, indent: u64, max_depth: u64, opts: Options, cap: u64, mut emitted: u64, mut out: std.bytes.Bytes) {
-    let color = opts.color && !opts.plain
-    match node {
-        .Element { name, attrs, kids } => {
-            if cap > 0 && emitted >= cap {
-                return
-            }
-            let collapsed = max_depth > 0 && indent >= max_depth && !kids.is_empty()
-            if kids.is_empty() {
-                write_indent_n(indent, mut out)
-                write_xml_open(name, attrs, true, color, mut out)
-                out.push_byte('\n')
-                emitted += 1
-                return
-            }
-            if xml_inline_text(kids) && !collapsed {
-                write_indent_n(indent, mut out)
-                write_xml_open(name, attrs, false, color, mut out)
-                write_xml_inline_kids(kids, color, mut out)
-                write_xml_close(name, color, mut out)
-                out.push_byte('\n')
-                emitted += 1
-                return
-            }
-            write_indent_n(indent, mut out)
-            write_xml_open(name, attrs, false, color, mut out)
-            if collapsed {
-                ansi(mut out, "90", "…", color)
-                write_xml_close(name, color, mut out)
-                out.push_byte('\n')
-                emitted += 1
-                return
-            }
-            out.push_byte('\n')
-            emitted += 1
-            render_xml_nodes(kids, indent + 1, max_depth, opts, cap, mut emitted, mut out)
-            if cap > 0 && emitted >= cap {
-                return
-            }
-            write_indent_n(indent, mut out)
-            write_xml_close(name, color, mut out)
-            out.push_byte('\n')
-            emitted += 1
-        },
-        .Text(text) => {
-            if cap > 0 && emitted >= cap {
-                return
-            }
-            write_indent_n(indent, mut out)
-            out.push_str(text.trim())
-            out.push_byte('\n')
-            emitted += 1
-        },
-        .Cdata(text) => {
-            if cap > 0 && emitted >= cap {
-                return
-            }
-            write_indent_n(indent, mut out)
-            ansi(mut out, "32", "<![CDATA[", color)
-            out.push_str(text)
-            ansi(mut out, "32", "]]>", color)
-            out.push_byte('\n')
-            emitted += 1
-        },
-        .Comment(text) => {
-            if cap > 0 && emitted >= cap {
-                return
-            }
-            write_indent_n(indent, mut out)
-            ansi(mut out, "90", "<!--", color)
-            ansi(mut out, "90", text, color)
-            ansi(mut out, "90", "-->", color)
-            out.push_byte('\n')
-            emitted += 1
-        },
-        .Pi(text) => {
-            if cap > 0 && emitted >= cap {
-                return
-            }
-            write_indent_n(indent, mut out)
-            ansi(mut out, "1;34", "<?", color)
-            ansi(mut out, "1;34", text, color)
-            ansi(mut out, "1;34", "?>", color)
-            out.push_byte('\n')
-            emitted += 1
-        },
-        .Decl(text) => {
-            if cap > 0 && emitted >= cap {
-                return
-            }
-            write_indent_n(indent, mut out)
-            ansi(mut out, "1;34", "<!", color)
-            ansi(mut out, "1;34", text, color)
-            ansi(mut out, "1;34", ">", color)
-            out.push_byte('\n')
-            emitted += 1
-        },
+priv fn xml_frame_from(tok: xml.Token, buf: [u8], depth: u64, max_depth: u64) -> XmlFrame {
+    let attrs = Vec.new()
+    let walk = tok.attrs(buf)
+    loop {
+        let next = walk.next(buf)
+        if next is .Some(attr) {
+            attrs.push(XmlAttr { name: lossy(attr.qualified(buf)), value: attr.value(buf) })
+        } else {
+            break
+        }
+    }
+    let collapsed = max_depth > 0 && depth >= max_depth
+    XmlFrame {
+        name: lossy(tok.qualified(buf)),
+        attrs,
+        indent: depth,
+        kids: 0,
+        text_kids: 0,
+        only_text: "",
+        opened: false,
+        collapsed,
     }
 }
 
-priv fn xml_inline_text(kids: Vec<XmlNode>) -> bool {
-    if kids.len() != 1 {
-        return false
-    }
-    match kids[0] {
-        .Text(_) => true,
-        _ => false,
-    }
+priv fn xml_ready(cap: u64, emitted: u64) -> bool {
+    cap == 0 || emitted < cap
 }
 
-priv fn write_xml_inline_kids(kids: Vec<XmlNode>, color: bool, mut out: std.bytes.Bytes) {
-    match kids[0] {
-        .Text(text) => out.push_str(text.trim()),
-        .Cdata(text) => {
-            ansi(mut out, "32", text, color)
-        },
-        _ => {},
+priv fn xml_emit_pending_text(mut stack: Vec<XmlFrame>, color: bool, cap: u64, mut emitted: u64, mut out: std.bytes.Bytes) {
+    if stack.is_empty() {
+        return
     }
+    let frame = stack.pop() ?? xml_empty_frame()
+    if frame.kids == 1 && frame.text_kids == 1 && !frame.only_text.is_empty() {
+        if !frame.opened {
+            if xml_ready(cap, emitted) {
+                write_indent_n(frame.indent, mut out)
+                write_xml_open(frame.name, frame.attrs, false, color, mut out)
+                out.push_byte('\n')
+                emitted += 1
+            }
+            frame.opened = true
+        }
+        if xml_ready(cap, emitted) {
+            write_indent_n(frame.indent + 1, mut out)
+            out.push_str(xml_escape_text(frame.only_text))
+            out.push_byte('\n')
+            emitted += 1
+        }
+        frame.only_text = ""
+        frame.text_kids = 0
+        frame.kids = 1
+    }
+    stack.push(frame)
+    let _ = color
+}
+
+priv fn xml_flush_parent(mut stack: Vec<XmlFrame>, color: bool, cap: u64, mut emitted: u64, mut out: std.bytes.Bytes) {
+    if stack.is_empty() {
+        return
+    }
+    let frame = stack.pop() ?? xml_empty_frame()
+    if !frame.opened && !(frame.kids == 1 && frame.text_kids == 1) {
+        if xml_ready(cap, emitted) {
+            write_indent_n(frame.indent, mut out)
+            write_xml_open(frame.name, frame.attrs, false, color, mut out)
+            out.push_byte('\n')
+            emitted += 1
+        }
+        frame.opened = true
+    }
+    stack.push(frame)
+}
+
+priv fn xml_note_kid(mut stack: Vec<XmlFrame>, is_text: bool, text: str) {
+    if stack.is_empty() {
+        return
+    }
+    let frame = stack.pop() ?? xml_empty_frame()
+    frame.kids += 1
+    if is_text {
+        frame.text_kids += 1
+        frame.only_text = text.clone()
+    }
+    stack.push(frame)
+}
+
+priv fn xml_close_frame(mut stack: Vec<XmlFrame>, close: str, color: bool, cap: u64, mut emitted: u64, mut out: std.bytes.Bytes) fails { ParseFail } {
+    let frame = stack.pop() ?? xml_empty_frame()
+    if frame.name != close {
+        fail ParseFail { line: 1, detail: "mismatched end tag" }
+    }
+    if frame.kids == 0 {
+        if xml_ready(cap, emitted) {
+            write_indent_n(frame.indent, mut out)
+            write_xml_open(frame.name, frame.attrs, true, color, mut out)
+            out.push_byte('\n')
+            emitted += 1
+        }
+    } else {
+        if frame.kids == 1 && frame.text_kids == 1 {
+            if xml_ready(cap, emitted) {
+                write_indent_n(frame.indent, mut out)
+                write_xml_open(frame.name, frame.attrs, false, color, mut out)
+                out.push_str(xml_escape_text(frame.only_text))
+                write_xml_close(frame.name, color, mut out)
+                out.push_byte('\n')
+                emitted += 1
+            }
+        } else {
+            if !frame.opened {
+                if xml_ready(cap, emitted) {
+                    write_indent_n(frame.indent, mut out)
+                    write_xml_open(frame.name, frame.attrs, false, color, mut out)
+                    out.push_byte('\n')
+                    emitted += 1
+                }
+            }
+            if xml_ready(cap, emitted) {
+                write_indent_n(frame.indent, mut out)
+                write_xml_close(frame.name, color, mut out)
+                out.push_byte('\n')
+                emitted += 1
+            }
+        }
+    }
+    xml_note_kid(mut stack, false, "")
+}
+
+priv fn xml_write_collapsed(frame: XmlFrame, color: bool, cap: u64, mut emitted: u64, mut out: std.bytes.Bytes) {
+    if !xml_ready(cap, emitted) {
+        return
+    }
+    write_indent_n(frame.indent, mut out)
+    write_xml_open(frame.name, frame.attrs, false, color, mut out)
+    ansi(mut out, "90", "…", color)
+    write_xml_close(frame.name, color, mut out)
+    out.push_byte('\n')
+    emitted += 1
+}
+
+priv fn xml_empty_frame() -> XmlFrame {
+    XmlFrame { name: "", attrs: [], indent: 0, kids: 0, text_kids: 0, only_text: "", opened: false, collapsed: false }
 }
 
 priv fn write_xml_open(name: str, attrs: Vec<XmlAttr>, empty: bool, color: bool, mut out: std.bytes.Bytes) {
@@ -307,7 +575,7 @@ priv fn write_xml_open(name: str, attrs: Vec<XmlAttr>, empty: bool, color: bool,
         ansi(mut out, "35", attr.name, color)
         ansi(mut out, "37", "=", color)
         ansi(mut out, "32", "\"", color)
-        ansi(mut out, "32", attr.value, color)
+        ansi(mut out, "32", xml_escape_attr(attr.value), color)
         ansi(mut out, "32", "\"", color)
     }
     if empty {
@@ -321,4 +589,44 @@ priv fn write_xml_close(name: str, color: bool, mut out: std.bytes.Bytes) {
     ansi(mut out, "37", "</", color)
     ansi(mut out, "1;34", name, color)
     ansi(mut out, "37", ">", color)
+}
+
+pub fn xml_escape_text(text: str) -> str {
+    xml_escape(text, false)
+}
+
+pub fn xml_escape_attr(text: str) -> str {
+    xml_escape(text, true)
+}
+
+priv fn xml_escape(text: str, attr: bool) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '&' {
+            out.push("&amp;")
+            i += 1
+            continue
+        }
+        if b == '<' {
+            out.push("&lt;")
+            i += 1
+            continue
+        }
+        if !attr && b == '>' {
+            out.push("&gt;")
+            i += 1
+            continue
+        }
+        if attr && b == '"' {
+            out.push("&quot;")
+            i += 1
+            continue
+        }
+        let next = utf8_advance(text, i)
+        out.push(slice_owned(text, i, next))
+        i = next
+    }
+    out
 }

@@ -55,8 +55,12 @@ pub fn render_xlsx_bytes(path: str, data: [u8], opts: Options, mut out: std.byte
     out.push_str(picked.name)
     out.push_str("]\n")
     let xml = zip_bytes(path, book.archive, picked.path)?
-    let table = parse_sheet(path, xml, book.strings)?
-    render_table(table, line_budget(opts), mut out)
+    let budget = line_budget(opts)
+    let table = parse_sheet(path, xml, book.strings, budget)?
+    if !opts.plain && table.more {
+        // Header already printed; the table footer reports the early stop.
+    }
+    render_table(table, budget, mut out)
 }
 
 priv fn pick_sheet(book: Workbook, want: str) -> Option<SheetInfo> {
@@ -195,7 +199,7 @@ priv fn parse_shared_strings(path: str, data: Vec<u8>) -> Vec<str> fails { Error
     strings
 }
 
-priv fn parse_sheet(path: str, data: Vec<u8>, strings: Vec<str>) -> Table fails { Error } {
+priv fn parse_sheet(path: str, data: Vec<u8>, strings: Vec<str>, budget: u64) -> Table fails { Error } {
     let markup = try {
         std.text.from_utf8_slice(data)?
     } catch {
@@ -207,9 +211,14 @@ priv fn parse_sheet(path: str, data: Vec<u8>, strings: Vec<str>) -> Table fails 
     let cell_ref = ""
     let cell_type = ""
     let cell_value = ""
+    let cell_formula = ""
+    let saw_value = false
     let in_v = false
     let in_t = false
     let in_is = false
+    let in_f = false
+    let kept_rows: u64 = 0
+    let stop_early = false
     let scanner = xml.Scanner.new()
     scanner.push(std.bytes.of_str(markup))
     scanner.finish()
@@ -225,9 +234,15 @@ priv fn parse_sheet(path: str, data: Vec<u8>, strings: Vec<str>) -> Table fails 
                                 cell_ref = attr_value(tok, buf, "r") ?? ""
                                 cell_type = attr_value(tok, buf, "t") ?? ""
                                 cell_value = ""
+                                cell_formula = ""
+                                saw_value = false
                             }
                             if local_is(tok, buf, "v") {
                                 in_v = true
+                                saw_value = true
+                            }
+                            if local_is(tok, buf, "f") {
+                                in_f = true
                             }
                             if local_is(tok, buf, "is") {
                                 in_is = true
@@ -236,12 +251,15 @@ priv fn parse_sheet(path: str, data: Vec<u8>, strings: Vec<str>) -> Table fails 
                                 in_t = true
                             }
                             if tok.kind is .EmptyTag && local_is(tok, buf, "c") {
-                                store_cell(mut rows_map, mut max_row, mut max_col, cell_ref, cell_type, cell_value, strings)
+                                store_cell(mut rows_map, mut max_row, mut max_col, cell_ref, cell_type, cell_display(cell_type, cell_value, cell_formula, saw_value, strings))
                             }
                         },
                         .EndTag => {
                             if local_is(tok, buf, "v") {
                                 in_v = false
+                            }
+                            if local_is(tok, buf, "f") {
+                                in_f = false
                             }
                             if local_is(tok, buf, "t") {
                                 in_t = false
@@ -250,12 +268,25 @@ priv fn parse_sheet(path: str, data: Vec<u8>, strings: Vec<str>) -> Table fails 
                                 in_is = false
                             }
                             if local_is(tok, buf, "c") {
-                                store_cell(mut rows_map, mut max_row, mut max_col, cell_ref, cell_type, cell_value, strings)
+                                store_cell(mut rows_map, mut max_row, mut max_col, cell_ref, cell_type, cell_display(cell_type, cell_value, cell_formula, saw_value, strings))
+                                let rc = split_cell_ref(cell_ref)
+                                if rc.0 > 1 {
+                                    kept_rows = rc.0 - 1
+                                }
+                                if budget > 0 && kept_rows > budget {
+                                    stop_early = true
+                                }
+                            }
+                            if local_is(tok, buf, "row") && stop_early {
+                                break
                             }
                         },
                         .Text | .Cdata => {
                             if in_v || in_t {
                                 cell_value.push(xml.decode(tok.content(buf)))
+                            }
+                            if in_f {
+                                cell_formula.push(xml.decode(tok.content(buf)))
                             }
                         },
                         _ => {},
@@ -268,15 +299,34 @@ priv fn parse_sheet(path: str, data: Vec<u8>, strings: Vec<str>) -> Table fails 
     } catch {
         xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => fail .Malformed { path: path.clone(), detail: "sheet xml failed" }
     }
-    table_from_cells(rows_map, max_row, max_col)
+    let table = table_from_cells(rows_map, max_row, max_col)
+    table.more = stop_early
+    table
 }
 
-priv fn store_cell(mut rows_map: Map<u64, Map<u64, str>>, mut max_row: u64, mut max_col: u64, cell_ref: str, cell_type: str, cell_value: str, strings: Vec<str>) {
+priv fn cell_display(cell_type: str, raw: str, formula: str, saw_value: bool, strings: Vec<str>) -> str {
+    if saw_value {
+        return decode_cell(cell_type, raw, strings)
+    }
+    if !formula.is_empty() {
+        if formula.starts_with("=") {
+            return formula.clone()
+        }
+        let out = "="
+        out.push(formula)
+        return out
+    }
+    if cell_type == "s" || cell_type == "inlineStr" || cell_type == "str" {
+        return decode_cell(cell_type, raw, strings)
+    }
+    ""
+}
+
+priv fn store_cell(mut rows_map: Map<u64, Map<u64, str>>, mut max_row: u64, mut max_col: u64, cell_ref: str, cell_type: str, value: str) {
     let rc = split_cell_ref(cell_ref)
     if rc.0 == 0 || rc.1 == 0 {
         return
     }
-    let value = decode_cell(cell_type, cell_value, strings)
     if rc.0 > max_row {
         max_row = rc.0
     }
@@ -284,8 +334,9 @@ priv fn store_cell(mut rows_map: Map<u64, Map<u64, str>>, mut max_row: u64, mut 
         max_col = rc.1
     }
     let row = rows_map.get_cloned(rc.0) ?? Map.new()
-    row.insert(rc.1, value)
+    row.insert(rc.1, value.clone())
     rows_map.insert(rc.0, row)
+    let _ = cell_type
 }
 
 priv fn decode_cell(cell_type: str, raw: str, strings: Vec<str>) -> str {
@@ -302,24 +353,55 @@ priv fn decode_cell(cell_type: str, raw: str, strings: Vec<str>) -> str {
     raw.clone()
 }
 
+const XLSX_MAX_PAD_COLS: u64 = 256
+
 priv fn table_from_cells(rows_map: Map<u64, Map<u64, str>>, max_row: u64, max_col: u64) -> Table {
     let table = Table.new()
     if max_row == 0 || max_col == 0 {
         return table
     }
-    table.headers = row_cells(rows_map, 1, max_col)
+    let cols = occupied_columns(rows_map, max_row, max_col)
+    table.headers = row_cells(rows_map, 1, cols)
     if max_row >= 2 {
         for r in 2..=max_row {
-            table.rows.push(row_cells(rows_map, r, max_col))
+            table.rows.push(row_cells(rows_map, r, cols))
         }
     }
     table
 }
 
-priv fn row_cells(rows_map: Map<u64, Map<u64, str>>, r: u64, max_col: u64) -> Vec<str> {
-    let cells = Vec.with_capacity(max_col)
+priv fn occupied_columns(rows_map: Map<u64, Map<u64, str>>, max_row: u64, max_col: u64) -> Vec<u64> {
+    if max_col <= XLSX_MAX_PAD_COLS {
+        let cols = Vec.with_capacity(max_col)
+        for c in 1..=max_col {
+            cols.push(c)
+        }
+        return cols
+    }
+    let seen = Map.new()
+    for r in 1..=max_row {
+        let row = rows_map.get_cloned(r) ?? Map.new()
+        let keys = row.keys_view()
+        for k in keys {
+            seen.insert(k, true)
+        }
+    }
+    let cols = Vec.new()
+    let keys = seen.keys_view()
+    for k in keys {
+        cols.push(k)
+    }
+    cols.sort()
+    if cols.is_empty() {
+        cols.push(1)
+    }
+    cols
+}
+
+priv fn row_cells(rows_map: Map<u64, Map<u64, str>>, r: u64, cols: Vec<u64>) -> Vec<str> {
+    let cells = Vec.with_capacity(cols.len())
     let row = rows_map.get_cloned(r) ?? Map.new()
-    for c in 1..=max_col {
+    for c in cols {
         cells.push(row.get_cloned(c) ?? "")
     }
     cells

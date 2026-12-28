@@ -64,7 +64,7 @@ test "gui launch with a file preloads the parent directory and highlights it" {
         assert info.contains("xlsx")
         assert info.contains("sample.xlsx")
         assert info.contains("RSS")
-        assert info.contains("ms")
+        assert info.contains("ms") || info.contains("µs")
         assert state.doc.render_ns > 0
         let live = gui_read_telemetry(state.telemetry)
         assert live.rss_bytes > 0
@@ -114,6 +114,7 @@ test "gui pdf page labels and image badges stay available to the desktop viewer"
         assert gui_badge_for_path("fixtures/sample.toml", .Toml, false) == "TOML"
         assert gui_badge_for_path("fixtures/sample.xml", .Xml, false) == "XML"
         assert gui_format_ms(1_400_000).contains("1.4 ms")
+        assert gui_format_ms(42_000).contains("42 µs")
         gui_shift_part(mut state, true)?
         assert state.doc.part == 1 || state.doc.parts.len() == 1
     }

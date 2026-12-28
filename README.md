@@ -1,6 +1,6 @@
 # Drishti
 
-**See any file, instantly.** Drishti v0.1.0 is a fast, low-RAM, read-only universal viewer for text, source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, Excel, Word, PowerPoint, PDF, RTF, OpenDocument, EPUB, images, directories, and zip archives.
+**See any file, instantly.** Drishti v0.2.0 is a fast, low-RAM, read-only universal viewer for text, source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, Excel, Word, PowerPoint, PDF, RTF, OpenDocument, EPUB, images, directories, and zip archives.
 
 One native binary powers a CLI, a lean terminal TUI, and a studio-dark desktop GUI for **Linux X11**, **macOS AppKit**, and **experimental Windows Win32**. Waves 1–4 cover the formats above. Drishti is written in [Anomaly's Blood](https://github.com/anomalyco/blood).
 
@@ -130,11 +130,11 @@ drishti [OPTIONS] [PATH]
 | Flag | Meaning |
 | --- | --- |
 | `-n`, `--lines N` | Cap lines or table rows (default 200) |
-| `--all` | Stream the whole file |
+| `--all` | Stream the whole file. Structured formats still load at most 64 MiB. |
 | `--width N` | Markdown wrap and image preview width |
 | `--plain` | Omit headers and decoration |
 | `--no-color` | Disable ANSI styling |
-| `--color` | Force ANSI styling when stdout is not a TTY |
+| `--color` | Force ANSI styling when stdout is not a TTY. Works together with `--plain`. |
 | `--sheet NAME` | Choose an Excel or OpenDocument sheet |
 | `--entry PATH` | Inspect one file inside a zip archive |
 | `--page N` | Show one PDF page |
@@ -245,7 +245,7 @@ powershell -File packaging\windows\install-windows.ps1
 
 Unknown binary files are identified and reported; they are not dumped as text.
 
-PDF text extraction covers uncompressed and FlateDecode streams, the common `Tj` / `TJ` operators, `/Tf` font selection, and `/ToUnicode` CMaps (`bfchar` / `bfrange`). If a page uses a filter or encoding this viewer cannot decode yet, Drishti still prints metadata and a note instead of crashing. Truncated PDFs that lack a trailer, xref, or `%%EOF` exit with an error. Truncated RTF whose groups are still open at EOF also exits with an error.
+PDF text extraction covers uncompressed, FlateDecode, ASCII85Decode, and ASCIIHexDecode streams, including filter arrays, the common `Tj` / `TJ` operators, `/Tf` font selection, and `/ToUnicode` CMaps (`bfchar` / `bfrange`). If a page uses a filter or encoding this viewer cannot decode yet, Drishti still prints metadata and a note instead of crashing. Truncated PDFs that lack a trailer, xref, or `%%EOF` exit with an error. Truncated RTF whose groups are still open at EOF also exits with an error.
 
 ## Architecture
 
@@ -270,7 +270,7 @@ path ─► stat + 512-byte prefix ─► detect()
                                                       └─ zip listing / --entry
 ```
 
-Text files are read in 64 KiB chunks. The default line cap keeps huge logs from filling RAM; `--all` streams to stdout. PDF defaults to page 1, PPTX and ODP default to slide 1, EPUB defaults to chapter 1, and DOCX, RTF, and ODT use the same line cap as other documents. ODS reuses the Excel sheet picker and row cap.
+Text files are read in 64 KiB chunks. The default line cap keeps huge logs from filling RAM; `--all` streams to stdout and flushes about every 64 KiB so peak RAM stays flat. Structured formats (JSON, YAML, TOML, XML, CSV, Office, PDF, images, zip) load at most 64 MiB. Preview mode stops parsers early for CSV, XLSX, JSON, YAML, TOML, XML, and Markdown. PDF defaults to page 1, PPTX and ODP default to slide 1, EPUB defaults to chapter 1, and DOCX, RTF, and ODT use the same line cap as other documents. ODS reuses the Excel sheet picker and row cap.
 
 Blood packages used: `csv`, `md`, `zip`, `xml`, `image`, `syntax`, `tui`. PDF FlateDecode uses `std.compress.deflate`.
 

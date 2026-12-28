@@ -5,6 +5,7 @@
 #include <X11/Xatom.h>
 #include <X11/keysym.h>
 #include <X11/Xft/Xft.h>
+#include <fontconfig/fontconfig.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +26,10 @@ static int g_depth;
 static Atom g_wm_delete;
 static XftFont *g_sans[3];
 static XftFont *g_mono[3];
+static XftFont *g_fallback[24];
+static int g_fallback_n;
+static int g_fallback_px[24];
+static FcChar32 g_fallback_cp[24];
 static int32_t g_ev_a;
 static int32_t g_ev_b;
 static int32_t g_ev_c;
@@ -86,6 +91,32 @@ int drishti_gui_open(const uint8_t *title, size_t title_len, int32_t w, int32_t 
     g_depth = DefaultDepth(g_dpy, g_screen);
     g_w = w > 320 ? w : 1280;
     g_h = h > 240 ? h : 800;
+    {
+        int sw = DisplayWidth(g_dpy, g_screen);
+        int sh = DisplayHeight(g_dpy, g_screen);
+        int max_w = sw * 9 / 10;
+        int max_h = sh * 9 / 10;
+        if (max_w < 320) {
+            max_w = sw > 0 ? sw : 320;
+        }
+        if (max_h < 240) {
+            max_h = sh > 0 ? sh : 240;
+        }
+        if (g_w > max_w) {
+            g_w = max_w;
+        }
+        if (g_h > max_h) {
+            g_h = max_h;
+        }
+    }
+    int pos_x = (DisplayWidth(g_dpy, g_screen) - g_w) / 2;
+    int pos_y = (DisplayHeight(g_dpy, g_screen) - g_h) / 2;
+    if (pos_x < 0) {
+        pos_x = 0;
+    }
+    if (pos_y < 0) {
+        pos_y = 0;
+    }
     XSetWindowAttributes swa;
     memset(&swa, 0, sizeof(swa));
     swa.event_mask = ExposureMask | KeyPressMask | ButtonPressMask | StructureNotifyMask | PointerMotionMask | LeaveWindowMask;
@@ -93,8 +124,8 @@ int drishti_gui_open(const uint8_t *title, size_t title_len, int32_t w, int32_t 
     g_win = XCreateWindow(
         g_dpy,
         RootWindow(g_dpy, g_screen),
-        40,
-        40,
+        pos_x,
+        pos_y,
         (unsigned)g_w,
         (unsigned)g_h,
         0,
@@ -137,6 +168,13 @@ void drishti_gui_close(void) {
             g_mono[i] = NULL;
         }
     }
+    for (int i = 0; i < g_fallback_n; i++) {
+        if (g_fallback[i]) {
+            XftFontClose(g_dpy, g_fallback[i]);
+            g_fallback[i] = NULL;
+        }
+    }
+    g_fallback_n = 0;
     if (g_xftdraw) {
         XftDrawDestroy(g_xftdraw);
         g_xftdraw = NULL;
@@ -395,12 +433,114 @@ void drishti_gui_unclip(void) {
     g_clip_on = 0;
 }
 
+static int utf8_decode(const uint8_t *s, size_t n, size_t i, FcChar32 *cp, size_t *step) {
+    if (i >= n) {
+        return 0;
+    }
+    uint8_t b = s[i];
+    if (b < 0x80) {
+        *cp = b;
+        *step = 1;
+        return 1;
+    }
+    if ((b & 0xe0) == 0xc0 && i + 1 < n) {
+        *cp = ((FcChar32)(b & 0x1f) << 6) | (s[i + 1] & 0x3f);
+        *step = 2;
+        return 1;
+    }
+    if ((b & 0xf0) == 0xe0 && i + 2 < n) {
+        *cp = ((FcChar32)(b & 0x0f) << 12) | ((FcChar32)(s[i + 1] & 0x3f) << 6) | (s[i + 2] & 0x3f);
+        *step = 3;
+        return 1;
+    }
+    if ((b & 0xf8) == 0xf0 && i + 3 < n) {
+        *cp = ((FcChar32)(b & 0x07) << 18) | ((FcChar32)(s[i + 1] & 0x3f) << 12) | ((FcChar32)(s[i + 2] & 0x3f) << 6) | (s[i + 3] & 0x3f);
+        *step = 4;
+        return 1;
+    }
+    *cp = 0xfffd;
+    *step = 1;
+    return 1;
+}
+
+static XftFont *fallback_font(FcChar32 cp, int size, int mono) {
+    int px = font_slot(size) == 0 ? 12 : (font_slot(size) == 1 ? 14 : 16);
+    for (int i = 0; i < g_fallback_n; i++) {
+        if (g_fallback_cp[i] == cp && g_fallback_px[i] == px && g_fallback[i] && XftCharExists(g_dpy, g_fallback[i], cp)) {
+            return g_fallback[i];
+        }
+    }
+    FcPattern *pat = FcPatternCreate();
+    if (!pat) {
+        return pick_font(size, mono);
+    }
+    FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)(mono ? "DejaVu Sans Mono" : "DejaVu Sans"));
+    FcPatternAddInteger(pat, FC_PIXEL_SIZE, px);
+    FcCharSet *cs = FcCharSetCreate();
+    if (cs) {
+        FcCharSetAddChar(cs, cp);
+        FcPatternAddCharSet(pat, FC_CHARSET, cs);
+        FcCharSetDestroy(cs);
+    }
+    FcConfigSubstitute(NULL, pat, FcMatchPattern);
+    FcDefaultSubstitute(pat);
+    FcResult result;
+    FcFontSet *set = FcFontSort(NULL, pat, FcTrue, NULL, &result);
+    XftFont *font = NULL;
+    if (set) {
+        for (int i = 0; i < set->nfont; i++) {
+            FcChar8 *family = NULL;
+            if (FcPatternGetString(set->fonts[i], FC_FAMILY, 0, &family) != FcResultMatch || !family) {
+                continue;
+            }
+            char name[256];
+            snprintf(name, sizeof(name), "%s:pixelsize=%d", (const char *)family, px);
+            font = XftFontOpenName(g_dpy, g_screen, name);
+            if (font && XftCharExists(g_dpy, font, cp)) {
+                break;
+            }
+            if (font) {
+                XftFontClose(g_dpy, font);
+                font = NULL;
+            }
+        }
+        FcFontSetDestroy(set);
+    }
+    if (!font) {
+        FcPattern *match = FcFontMatch(NULL, pat, &result);
+        if (match) {
+            font = XftFontOpenPattern(g_dpy, match);
+            if (!font) {
+                FcPatternDestroy(match);
+            }
+        }
+    }
+    FcPatternDestroy(pat);
+    if (!font) {
+        return pick_font(size, mono);
+    }
+    if (g_fallback_n < 24) {
+        g_fallback[g_fallback_n] = font;
+        g_fallback_px[g_fallback_n] = px;
+        g_fallback_cp[g_fallback_n] = cp;
+        g_fallback_n++;
+    }
+    return font;
+}
+
+static XftFont *font_for_cp(XftFont *base, FcChar32 cp, int size, int mono) {
+    if (base && XftCharExists(g_dpy, base, cp)) {
+        return base;
+    }
+    return fallback_font(cp, size, mono);
+}
+
 void drishti_gui_text(int32_t x, int32_t y, const uint8_t *s, size_t n, uint32_t rgb, int32_t size, int32_t mono) {
     if (!g_dpy || !g_xftdraw || !s || n == 0) {
         return;
     }
-    XftFont *font = pick_font(size, mono);
-    if (!font) {
+    XftFont *base = pick_font(size, mono);
+    if (!base) {
         return;
     }
     XftColor color;
@@ -412,7 +552,29 @@ void drishti_gui_text(int32_t x, int32_t y, const uint8_t *s, size_t n, uint32_t
     if (!XftColorAllocValue(g_dpy, g_visual, g_cmap, &rc, &color)) {
         return;
     }
-    XftDrawStringUtf8(g_xftdraw, &color, font, x, y + font->ascent, (const FcChar8 *)s, (int)n);
+    size_t i = 0;
+    int pen = x;
+    while (i < n) {
+        FcChar32 cp = 0;
+        size_t step = 1;
+        utf8_decode(s, n, i, &cp, &step);
+        size_t run = step;
+        XftFont *font = font_for_cp(base, cp, size, mono);
+        while (i + run < n) {
+            FcChar32 next = 0;
+            size_t nstep = 1;
+            utf8_decode(s, n, i + run, &next, &nstep);
+            if (font_for_cp(base, next, size, mono) != font) {
+                break;
+            }
+            run += nstep;
+        }
+        XftDrawStringUtf8(g_xftdraw, &color, font, pen, y + font->ascent, (const FcChar8 *)(s + i), (int)run);
+        XGlyphInfo ext;
+        XftTextExtentsUtf8(g_dpy, font, (const FcChar8 *)(s + i), (int)run, &ext);
+        pen += ext.xOff;
+        i += run;
+    }
     XftColorFree(g_dpy, g_visual, g_cmap, &color);
 }
 
@@ -420,13 +582,33 @@ int32_t drishti_gui_text_width(const uint8_t *s, size_t n, int32_t size, int32_t
     if (!g_dpy || !s || n == 0) {
         return 0;
     }
-    XftFont *font = pick_font(size, mono);
-    if (!font) {
+    XftFont *base = pick_font(size, mono);
+    if (!base) {
         return (int32_t)n * 8;
     }
-    XGlyphInfo ext;
-    XftTextExtentsUtf8(g_dpy, font, (const FcChar8 *)s, (int)n, &ext);
-    return ext.xOff;
+    size_t i = 0;
+    int width = 0;
+    while (i < n) {
+        FcChar32 cp = 0;
+        size_t step = 1;
+        utf8_decode(s, n, i, &cp, &step);
+        size_t run = step;
+        XftFont *font = font_for_cp(base, cp, size, mono);
+        while (i + run < n) {
+            FcChar32 next = 0;
+            size_t nstep = 1;
+            utf8_decode(s, n, i + run, &next, &nstep);
+            if (font_for_cp(base, next, size, mono) != font) {
+                break;
+            }
+            run += nstep;
+        }
+        XGlyphInfo ext;
+        XftTextExtentsUtf8(g_dpy, font, (const FcChar8 *)(s + i), (int)run, &ext);
+        width += ext.xOff;
+        i += run;
+    }
+    return width;
 }
 
 void drishti_gui_image(int32_t x, int32_t y, int32_t dw, int32_t dh, const uint8_t *rgba, size_t nbytes, int32_t sw, int32_t sh) {
@@ -495,7 +677,11 @@ uint64_t drishti_gui_rss_bytes(void) {
     if (n != 2) {
         return 0;
     }
-    return (uint64_t)rss * 4096ull;
+    long pagesz = sysconf(_SC_PAGESIZE);
+    if (pagesz <= 0) {
+        pagesz = 4096;
+    }
+    return (uint64_t)rss * (uint64_t)pagesz;
 }
 
 uint32_t drishti_gui_cpu_centi(void) {
