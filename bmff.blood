@@ -11,6 +11,8 @@ const BMFF_SAMPLE_CAP: u64 = 50_000_000
 const BMFF_COVER_CAP: u64 = 1_048_576
 const BMFF_META_CAP: u64 = 1_048_576
 const BMFF_QT_EPOCH: u64 = 2_082_844_800
+const BMFF_MAX_MOOF: u64 = 256
+const BMFF_MAX_FRAG_SAMPLES: u64 = 65_536
 
 pub struct BmffBox {
     pub at: u64
@@ -20,6 +22,12 @@ pub struct BmffBox {
     pub body_at: u64
     pub body_len: u64
     pub next: u64
+}
+
+@derive(Copy)
+pub struct BmffTrex {
+    pub track_id: u64
+    pub default_duration: u64
 }
 
 pub struct BmffTrack {
@@ -58,6 +66,9 @@ pub struct BmffInfo {
     pub moov_at: u64
     pub found_moov: bool
     pub boxes: u64
+    pub mehd: u64
+    pub has_mehd: bool
+    pub trex: Vec<BmffTrex>
 }
 
 pub fn bmff_empty_track() -> BmffTrack {
@@ -99,6 +110,9 @@ pub fn bmff_empty_info() -> BmffInfo {
         moov_at: 0,
         found_moov: false,
         boxes: 0,
+        mehd: 0,
+        has_mehd: false,
+        trex: [],
     }
 }
 
@@ -130,7 +144,10 @@ pub fn parse_bmff(src: AudSrc) -> BmffInfo needs { std.sys.Fs } fails { Error } 
             seen_mdat = true
             info.mdat_size += bx.body_len
         }
-        if bx.kind == "moof" || bx.kind == "mvex" {
+        if bx.kind == "mvex" {
+            info.fragmented = true
+        }
+        if bx.kind == "moof" {
             info.fragmented = true
         }
         if bx.next <= at {
@@ -152,11 +169,401 @@ pub fn parse_bmff(src: AudSrc) -> BmffInfo needs { std.sys.Fs } fails { Error } 
     }
     if info.fragmented {
         info.notes.push("fragmented MP4 (moof/mvex)")
+        bmff_apply_fragments(src, mut info)?
     }
     if info.moov_at_end {
         info.notes.push("moov box is at the end of the file")
     }
     info
+}
+
+priv fn bmff_parse_mvex(src: AudSrc, bx: BmffBox, depth: u64, mut info: BmffInfo) needs { std.sys.Fs } fails { Error } {
+    if depth + 1 > BMFF_MAX_DEPTH {
+        fail .Limit { path: src.path.clone(), detail: "ISO BMFF nesting exceeds depth 12" }
+    }
+    let at = bx.body_at
+    let end = bx.body_at + bx.body_len
+    while at + 8 <= end {
+        if info.boxes >= BMFF_MAX_BOXES {
+            fail .Limit { path: src.path.clone(), detail: "ISO BMFF box count exceeds 4096" }
+        }
+        let child = bmff_read_box(src, at)?
+        if child.next > end {
+            fail .Malformed { path: src.path.clone(), detail: "ISO BMFF child box extends past parent" }
+        }
+        info.boxes += 1
+        if child.kind == "mehd" {
+            bmff_read_mehd(src, child, mut info)?
+        }
+        if child.kind == "trex" {
+            bmff_read_trex(src, child, mut info)?
+        }
+        if child.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "ISO BMFF box size does not advance" }
+        }
+        at = child.next
+        if child.size == 0 {
+            break
+        }
+    }
+}
+
+priv fn bmff_read_mehd(src: AudSrc, bx: BmffBox, mut info: BmffInfo) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len < 8 {
+        return
+    }
+    let take = std.num.min(bx.body_len, 16)
+    let body = aud_read(src, bx.body_at, take)?
+    let ver = body[0].to_u64()
+    if ver == 1 {
+        if body.len() < 12 {
+            return
+        }
+        info.mehd = aud_be32(body, 4) << 32 | aud_be32(body, 8)
+    } else {
+        info.mehd = aud_be32(body, 4)
+    }
+    info.has_mehd = info.mehd > 0
+}
+
+priv fn bmff_read_trex(src: AudSrc, bx: BmffBox, mut info: BmffInfo) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len < 16 {
+        return
+    }
+    let body = aud_read(src, bx.body_at, 16)?
+    if info.trex.len() >= BMFF_MAX_TRACKS {
+        return
+    }
+    info.trex.push(BmffTrex { track_id: aud_be32(body, 4), default_duration: aud_be32(body, 12) })
+}
+
+priv fn bmff_apply_fragments(src: AudSrc, mut info: BmffInfo) needs { std.sys.Fs } fails { Error } {
+    let sums = bmff_scan_moofs(src, mut info)?
+    let i: u64 = 0
+    while i < info.tracks.len() {
+        let track = info.tracks[i].clone()
+        let sum = bmff_find_sum(sums, track.id)
+        if sum.samples > 0 {
+            if track.duration == 0 {
+                track.duration = sum.duration
+            }
+            if track.frames == 0 {
+                track.frames = sum.samples
+            }
+            if track.samples == 0 {
+                track.samples = sum.samples
+            }
+            if track.fps_milli == 0 && track.timescale > 0 && sum.duration > 0 {
+                track.fps_milli = sum.samples * track.timescale * 1000 / sum.duration
+            }
+        }
+        if track.duration == 0 && info.has_mehd && info.timescale > 0 && track.timescale > 0 {
+            track.duration = info.mehd * track.timescale / info.timescale
+        }
+        info.tracks[i] = track
+        i += 1
+    }
+    if info.duration == 0 && info.has_mehd {
+        info.duration = info.mehd
+        info.notes.push("duration from mvex/mehd fragment_duration")
+    } else {
+        if info.duration == 0 {
+            info.duration = bmff_movie_from_tracks(info)
+            if info.duration > 0 {
+                info.notes.push("duration from moof/traf/trun sample sums")
+            }
+        }
+    }
+}
+
+priv fn bmff_movie_from_tracks(info: BmffInfo) -> u64 {
+    if info.timescale == 0 {
+        return 0
+    }
+    let best: u64 = 0
+    for t in info.tracks {
+        if t.timescale == 0 || t.duration == 0 {
+            continue
+        }
+        let movie = t.duration * info.timescale / t.timescale
+        if movie > best {
+            best = movie
+        }
+    }
+    best
+}
+
+@derive(Copy)
+struct BmffFragSum {
+    track_id: u64
+    samples: u64
+    duration: u64
+    last_tfdt: u64
+    has_tfdt: bool
+}
+
+priv fn bmff_scan_moofs(src: AudSrc, mut info: BmffInfo) -> Vec<BmffFragSum> needs { std.sys.Fs } fails { Error } {
+    let sums = Vec.new()
+    let at: u64 = 0
+    let moofs: u64 = 0
+    let samples: u64 = 0
+    let capped = false
+    while at + 8 <= src.size {
+        if info.boxes >= BMFF_MAX_BOXES {
+            fail .Limit { path: src.path.clone(), detail: "ISO BMFF box count exceeds 4096" }
+        }
+        let bx = bmff_read_box(src, at)?
+        info.boxes += 1
+        if bx.kind == "moof" {
+            if moofs >= BMFF_MAX_MOOF || samples >= BMFF_MAX_FRAG_SAMPLES {
+                capped = true
+                break
+            }
+            samples = bmff_parse_moof(src, bx, mut info, mut sums, samples)?
+            moofs += 1
+        }
+        if bx.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "ISO BMFF box size does not advance" }
+        }
+        at = bx.next
+        if bx.size == 0 {
+            break
+        }
+    }
+    if capped {
+        info.notes.push("fragment duration is an estimate: stopped at the moof preview budget")
+    }
+    sums
+}
+
+priv fn bmff_parse_moof(src: AudSrc, bx: BmffBox, mut info: BmffInfo, mut sums: Vec<BmffFragSum>, samples: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let at = bx.body_at
+    let end = bx.body_at + bx.body_len
+    let seen = samples
+    while at + 8 <= end {
+        if info.boxes >= BMFF_MAX_BOXES {
+            fail .Limit { path: src.path.clone(), detail: "ISO BMFF box count exceeds 4096" }
+        }
+        let child = bmff_read_box(src, at)?
+        if child.next > end {
+            fail .Malformed { path: src.path.clone(), detail: "ISO BMFF child box extends past parent" }
+        }
+        info.boxes += 1
+        if child.kind == "traf" {
+            seen = bmff_parse_traf(src, child, mut info, mut sums, seen)?
+        }
+        if child.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "ISO BMFF box size does not advance" }
+        }
+        at = child.next
+        if child.size == 0 {
+            break
+        }
+    }
+    seen
+}
+
+priv fn bmff_parse_traf(src: AudSrc, bx: BmffBox, mut info: BmffInfo, mut sums: Vec<BmffFragSum>, samples: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let at = bx.body_at
+    let end = bx.body_at + bx.body_len
+    let track_id: u64 = 0
+    let default_dur: u64 = 0
+    let tfdt: u64 = 0
+    let has_tfdt = false
+    let frag_dur: u64 = 0
+    let frag_samples: u64 = 0
+    let seen = samples
+    while at + 8 <= end {
+        if info.boxes >= BMFF_MAX_BOXES {
+            fail .Limit { path: src.path.clone(), detail: "ISO BMFF box count exceeds 4096" }
+        }
+        let child = bmff_read_box(src, at)?
+        if child.next > end {
+            fail .Malformed { path: src.path.clone(), detail: "ISO BMFF child box extends past parent" }
+        }
+        info.boxes += 1
+        if child.kind == "tfhd" {
+            let got = bmff_read_tfhd(src, child)?
+            track_id = got.0
+            default_dur = got.1
+        }
+        if child.kind == "tfdt" {
+            tfdt = bmff_read_tfdt(src, child)?
+            has_tfdt = true
+        }
+        if child.kind == "trun" {
+            if default_dur == 0 {
+                default_dur = bmff_trex_duration(info, track_id)
+            }
+            let got = bmff_read_trun(src, child, default_dur, seen)?
+            frag_samples += got.0
+            frag_dur += got.1
+            seen += got.0
+            if seen > BMFF_SAMPLE_CAP {
+                fail .Limit { path: src.path.clone(), detail: "trun sample count is absurd" }
+            }
+        }
+        if child.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "ISO BMFF box size does not advance" }
+        }
+        at = child.next
+        if child.size == 0 {
+            break
+        }
+    }
+    if track_id > 0 && frag_samples > 0 {
+        bmff_add_sum(mut sums, track_id, frag_samples, frag_dur, tfdt, has_tfdt)
+    }
+    seen
+}
+
+priv fn bmff_read_tfhd(src: AudSrc, bx: BmffBox) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len < 8 {
+        return (0, 0)
+    }
+    let take = std.num.min(bx.body_len, 32)
+    let body = aud_read(src, bx.body_at, take)?
+    let flags = aud_be24(body, 1)
+    let track_id = aud_be32(body, 4)
+    let off: u64 = 8
+    if (flags & 1) != 0 {
+        off += 8
+    }
+    if (flags & 2) != 0 {
+        off += 4
+    }
+    let default_dur: u64 = 0
+    if (flags & 8) != 0 && off + 4 <= body.len() {
+        default_dur = aud_be32(body, off)
+    }
+    (track_id, default_dur)
+}
+
+priv fn bmff_read_tfdt(src: AudSrc, bx: BmffBox) -> u64 needs { std.sys.Fs } fails { Error } {
+    if bx.body_len < 8 {
+        return 0
+    }
+    let take = std.num.min(bx.body_len, 16)
+    let body = aud_read(src, bx.body_at, take)?
+    if body[0].to_u64() == 1 {
+        if body.len() < 12 {
+            return 0
+        }
+        return aud_be32(body, 4) << 32 | aud_be32(body, 8)
+    }
+    aud_be32(body, 4)
+}
+
+priv fn bmff_read_trun(src: AudSrc, bx: BmffBox, default_dur: u64, already: u64) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len < 8 {
+        return (0, 0)
+    }
+    let head = aud_read(src, bx.body_at, 8)?
+    let flags = aud_be24(head, 1)
+    let count = aud_be32(head, 4)
+    if count > BMFF_SAMPLE_CAP {
+        fail .Limit { path: src.path.clone(), detail: "trun sample count is absurd" }
+    }
+    let room = if already >= BMFF_MAX_FRAG_SAMPLES { 0 } else { BMFF_MAX_FRAG_SAMPLES - already }
+    let take_n = std.num.min(count, room)
+    let per = bmff_trun_sample_size(flags)
+    let extra = bmff_trun_header_extra(flags)
+    let need = 8 + extra + take_n * per
+    if 8 + extra > bx.body_len {
+        fail .Malformed { path: src.path.clone(), detail: "truncated trun header" }
+    }
+    if take_n > 0 && per > 0 && need > bx.body_len {
+        fail .Malformed { path: src.path.clone(), detail: "truncated trun table" }
+    }
+    if (flags & 0x100) == 0 {
+        return (take_n, take_n * default_dur)
+    }
+    let body = aud_read(src, bx.body_at, std.num.min(need, bx.body_len))?
+    let off = 8 + extra
+    let duration: u64 = 0
+    let i: u64 = 0
+    while i < take_n {
+        if off + 4 > body.len() {
+            break
+        }
+        duration += aud_be32(body, off)
+        off += per
+        i += 1
+    }
+    (take_n, duration)
+}
+
+priv fn bmff_trun_header_extra(flags: u64) -> u64 {
+    let n: u64 = 0
+    if (flags & 1) != 0 {
+        n += 4
+    }
+    if (flags & 4) != 0 {
+        n += 4
+    }
+    n
+}
+
+priv fn bmff_trun_sample_size(flags: u64) -> u64 {
+    let n: u64 = 0
+    if (flags & 0x100) != 0 {
+        n += 4
+    }
+    if (flags & 0x200) != 0 {
+        n += 4
+    }
+    if (flags & 0x400) != 0 {
+        n += 4
+    }
+    if (flags & 0x800) != 0 {
+        n += 4
+    }
+    n
+}
+
+priv fn bmff_trex_duration(info: BmffInfo, track_id: u64) -> u64 {
+    for t in info.trex {
+        if t.track_id == track_id {
+            return t.default_duration
+        }
+    }
+    0
+}
+
+priv fn bmff_find_sum(sums: Vec<BmffFragSum>, track_id: u64) -> BmffFragSum {
+    for s in sums {
+        if s.track_id == track_id {
+            return s
+        }
+    }
+    BmffFragSum { track_id, samples: 0, duration: 0, last_tfdt: 0, has_tfdt: false }
+}
+
+priv fn bmff_add_sum(mut sums: Vec<BmffFragSum>, track_id: u64, samples: u64, duration: u64, tfdt: u64, has_tfdt: bool) {
+    let i: u64 = 0
+    while i < sums.len() {
+        if sums[i].track_id == track_id {
+            let cur = sums[i]
+            cur.samples += samples
+            cur.duration += duration
+            if has_tfdt {
+                let end = tfdt + duration
+                if !cur.has_tfdt || end > cur.last_tfdt {
+                    cur.last_tfdt = end
+                    cur.has_tfdt = true
+                }
+            }
+            if cur.has_tfdt && cur.last_tfdt > cur.duration {
+                cur.duration = cur.last_tfdt
+            }
+            sums[i] = cur
+            return
+        }
+        i += 1
+    }
+    let last = if has_tfdt { tfdt + duration } else { 0 }
+    let dur = if has_tfdt && last > duration { last } else { duration }
+    sums.push(BmffFragSum { track_id, samples, duration: dur, last_tfdt: last, has_tfdt })
 }
 
 pub fn bmff_read_box(src: AudSrc, at: u64) -> BmffBox needs { std.sys.Fs } fails { Error } {
@@ -274,6 +681,7 @@ priv fn bmff_handle(src: AudSrc, bx: BmffBox, depth: u64, ctx: u64, mut info: Bm
     }
     if bx.kind == "mvex" {
         info.fragmented = true
+        bmff_parse_mvex(src, bx, depth, mut info)?
         return
     }
     if bx.kind == "udta" || bx.kind == "meta" || bx.kind == "ilst" {

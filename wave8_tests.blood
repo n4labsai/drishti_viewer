@@ -104,6 +104,32 @@ test "fragmented moov-at-end largesize and size-zero files parse" {
     }
 }
 
+test "fragmented mp4 uses mehd duration when movie duration is zero" {
+    provide { std.sys.Host } {
+        let text = render_wave8("fixtures/sample_frag_mehd.mp4", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert text.contains("fragmented")
+        assert text.contains("duration: 2.000s")
+        assert text.contains("mehd")
+        assert !text.contains("duration: 0.000s")
+    }
+}
+
+test "fragmented mp4 sums trun sample durations for frames and fps" {
+    provide { std.sys.Host } {
+        let crafted = render_wave8("fixtures/sample_frag_trun.mp4", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert crafted.contains("fragmented")
+        assert crafted.contains("duration: 2.000s")
+        assert crafted.contains("25.000 fps")
+        assert crafted.contains("frames=50")
+        assert crafted.contains("trun sample sums")
+        let real = render_wave8("fixtures/sample_frag.mp4", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert real.contains("fragmented")
+        assert real.contains("24.000 fps")
+        assert real.contains("frames=6")
+        assert !real.contains("duration: 0.000s")
+    }
+}
+
 test "truncated and corrupt wave 8 files fail softly" {
     provide { std.sys.Host } {
         let paths = [
