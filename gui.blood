@@ -334,7 +334,7 @@ priv fn gui_draw_viewer(s: GuiState, layout: GuiLayout) needs { GuiHost } {
     if s.doc.kind.is_image() && s.doc.image_w > 0 && s.doc.image_h > 0 {
         gui_draw_image(s, layout, view_y, view_h)
     } else {
-        if s.doc.kind.is_wave_audio() && s.doc.image_w > 0 && s.doc.image_h > 0 {
+        if (s.doc.kind.is_wave_audio() || s.doc.kind.is_wave_video()) && s.doc.image_w > 0 && s.doc.image_h > 0 {
             gui_draw_wave(s, layout, view_y, view_h)
         } else {
             gui_draw_lines(s, layout, view_y, view_h)
@@ -635,6 +635,9 @@ priv fn gui_badge_color(kind: Kind, is_dir: bool, badge: str) -> u32 {
         .Flac => 0x059669,
         .Ogg => 0xca8a04,
         .Opus => 0x2563eb,
+        .M4a => 0x0e7490,
+        .Mp4 => 0xbe123c,
+        .Mov => 0x7c2d12,
         _ => 0x3d444d,
     }
 }

@@ -375,7 +375,7 @@ pub fn aud_preview_wave(path: str, src: AudSrc, cols: u64, opts: Options, mut ou
     }
     let pcm = aud_ffmpeg_pcm(path)
     if pcm.len() < 2 {
-        out.push_str("note: no waveform decoder found (install ffmpeg for MP3/Vorbis/Opus peaks)\n")
+        out.push_str("note: no waveform decoder found (install ffmpeg for MP3/Vorbis/Opus/M4A peaks)\n")
         return
     }
     let peaks = aud_peaks_from_pcm16(pcm, width)
@@ -425,6 +425,9 @@ pub fn audio_cover_bytes(path: str, kind: Kind) -> AudCover needs { std.sys.Fs }
     }
     if kind is .Flac {
         return flac_cover(path)?
+    }
+    if kind is .M4a {
+        return bmff_cover(path)?
     }
     AudCover { mime: "", bytes: [] }
 }

@@ -1,0 +1,1069 @@
+namespace drishti
+
+const BMFF_MAX_BOXES: u64 = 4096
+const BMFF_MAX_DEPTH: u64 = 12
+const BMFF_MAX_TRACKS: u64 = 32
+const BMFF_MAX_TAGS: u64 = 64
+const BMFF_MAX_CHAPTERS: u64 = 64
+const BMFF_MOOV_CAP: u64 = 16_777_216
+const BMFF_STTS_CAP: u64 = 4096
+const BMFF_SAMPLE_CAP: u64 = 50_000_000
+const BMFF_COVER_CAP: u64 = 1_048_576
+const BMFF_META_CAP: u64 = 1_048_576
+const BMFF_QT_EPOCH: u64 = 2_082_844_800
+
+pub struct BmffBox {
+    pub at: u64
+    pub size: u64
+    pub hdr: u64
+    pub kind: str
+    pub body_at: u64
+    pub body_len: u64
+    pub next: u64
+}
+
+pub struct BmffTrack {
+    pub id: u64
+    pub handler: str
+    pub handler_name: str
+    pub codec: str
+    pub language: str
+    pub width: u64
+    pub height: u64
+    pub sample_rate: u64
+    pub channels: u64
+    pub timescale: u64
+    pub duration: u64
+    pub samples: u64
+    pub frames: u64
+    pub fps_milli: u64
+    pub profile: str
+    pub edits: str
+}
+
+pub struct BmffInfo {
+    pub brand: str
+    pub brands: Vec<str>
+    pub timescale: u64
+    pub duration: u64
+    pub created: u64
+    pub tracks: Vec<BmffTrack>
+    pub tags: Vec<str>
+    pub notes: Vec<str>
+    pub chapters: Vec<str>
+    pub cover: AudCover
+    pub fragmented: bool
+    pub moov_at_end: bool
+    pub mdat_size: u64
+    pub moov_at: u64
+    pub found_moov: bool
+    pub boxes: u64
+}
+
+pub fn bmff_empty_track() -> BmffTrack {
+    BmffTrack {
+        id: 0,
+        handler: "",
+        handler_name: "",
+        codec: "",
+        language: "",
+        width: 0,
+        height: 0,
+        sample_rate: 0,
+        channels: 0,
+        timescale: 0,
+        duration: 0,
+        samples: 0,
+        frames: 0,
+        fps_milli: 0,
+        profile: "",
+        edits: "",
+    }
+}
+
+pub fn bmff_empty_info() -> BmffInfo {
+    BmffInfo {
+        brand: "",
+        brands: [],
+        timescale: 0,
+        duration: 0,
+        created: 0,
+        tracks: [],
+        tags: [],
+        notes: [],
+        chapters: [],
+        cover: AudCover { mime: "", bytes: [] },
+        fragmented: false,
+        moov_at_end: false,
+        mdat_size: 0,
+        moov_at: 0,
+        found_moov: false,
+        boxes: 0,
+    }
+}
+
+pub fn parse_bmff(src: AudSrc) -> BmffInfo needs { std.sys.Fs } fails { Error } {
+    if src.size < 8 {
+        fail .Malformed { path: src.path.clone(), detail: "truncated ISO BMFF file: shorter than a box header" }
+    }
+    let info = bmff_empty_info()
+    let at: u64 = 0
+    let seen_mdat = false
+    while at + 8 <= src.size {
+        if info.boxes >= BMFF_MAX_BOXES {
+            fail .Limit { path: src.path.clone(), detail: "ISO BMFF box count exceeds 4096" }
+        }
+        let bx = bmff_read_box(src, at)?
+        info.boxes += 1
+        if bx.kind == "ftyp" {
+            bmff_read_ftyp(src, bx, mut info)?
+        }
+        if bx.kind == "moov" {
+            if seen_mdat {
+                info.moov_at_end = true
+            }
+            info.moov_at = bx.at
+            info.found_moov = true
+            bmff_parse_moov(src, bx, mut info)?
+        }
+        if bx.kind == "mdat" {
+            seen_mdat = true
+            info.mdat_size += bx.body_len
+        }
+        if bx.kind == "moof" || bx.kind == "mvex" {
+            info.fragmented = true
+        }
+        if bx.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "ISO BMFF box size does not advance" }
+        }
+        at = bx.next
+        if bx.size == 0 {
+            break
+        }
+    }
+    if at < src.size && src.size - at >= 8 {
+        info.notes.push("trailing bytes after last complete box")
+    }
+    if !info.found_moov && info.brand.is_empty() && info.tracks.is_empty() {
+        fail .Malformed { path: src.path.clone(), detail: "not an ISO BMFF/QuickTime file: no ftyp or moov" }
+    }
+    if !info.found_moov {
+        fail .Malformed { path: src.path.clone(), detail: "ISO BMFF file is missing a moov box" }
+    }
+    if info.fragmented {
+        info.notes.push("fragmented MP4 (moof/mvex)")
+    }
+    if info.moov_at_end {
+        info.notes.push("moov box is at the end of the file")
+    }
+    info
+}
+
+pub fn bmff_read_box(src: AudSrc, at: u64) -> BmffBox needs { std.sys.Fs } fails { Error } {
+    if at + 8 > src.size {
+        fail .Malformed { path: src.path.clone(), detail: "truncated ISO BMFF box header" }
+    }
+    let head = aud_read(src, at, 8)?
+    if head.len() < 8 {
+        fail .Malformed { path: src.path.clone(), detail: "truncated ISO BMFF box header" }
+    }
+    let size32 = aud_be32(head, 0)
+    let kind = bmff_fourcc(head, 4)
+    if kind.len() < 4 {
+        fail .Malformed { path: src.path.clone(), detail: "ISO BMFF box type is truncated" }
+    }
+    let hdr: u64 = 8
+    let size = size32
+    if size32 == 1 {
+        if at + 16 > src.size {
+            fail .Malformed { path: src.path.clone(), detail: "truncated ISO BMFF 64-bit largesize" }
+        }
+        let ext = aud_read(src, at + 8, 8)?
+        if ext.len() < 8 {
+            fail .Malformed { path: src.path.clone(), detail: "truncated ISO BMFF 64-bit largesize" }
+        }
+        let hi = aud_be32(ext, 0)
+        let lo = aud_be32(ext, 4)
+        if hi != 0 {
+            fail .Limit { path: src.path.clone(), detail: "ISO BMFF largesize exceeds 32-bit span" }
+        }
+        size = lo
+        hdr = 16
+    } else {
+        if size32 == 0 {
+            size = src.size - at
+        }
+    }
+    if size < hdr {
+        fail .Malformed { path: src.path.clone(), detail: "ISO BMFF box size is smaller than its header" }
+    }
+    if at + size > src.size {
+        fail .Malformed { path: src.path.clone(), detail: "ISO BMFF box size extends past end of file" }
+    }
+    BmffBox {
+        at,
+        size,
+        hdr,
+        kind,
+        body_at: at + hdr,
+        body_len: size - hdr,
+        next: at + size,
+    }
+}
+
+priv fn bmff_read_ftyp(src: AudSrc, bx: BmffBox, mut info: BmffInfo) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len < 8 {
+        fail .Malformed { path: src.path.clone(), detail: "truncated ftyp box" }
+    }
+    let take = std.num.min(bx.body_len, 256)
+    let body = aud_read(src, bx.body_at, take)?
+    info.brand = bmff_fourcc(body, 0)
+    let i: u64 = 8
+    while i + 4 <= body.len() && info.brands.len() < 16 {
+        info.brands.push(bmff_fourcc(body, i))
+        i += 4
+    }
+}
+
+priv fn bmff_parse_moov(src: AudSrc, bx: BmffBox, mut info: BmffInfo) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len > BMFF_MOOV_CAP {
+        fail .Limit { path: src.path.clone(), detail: "moov box exceeds 16 MiB cap" }
+    }
+    bmff_walk(src, bx.body_at, bx.body_at + bx.body_len, 1, 1, mut info)?
+}
+
+priv fn bmff_walk(src: AudSrc, start: u64, end: u64, depth: u64, ctx: u64, mut info: BmffInfo) needs { std.sys.Fs } fails { Error } {
+    if depth > BMFF_MAX_DEPTH {
+        fail .Limit { path: src.path.clone(), detail: "ISO BMFF nesting exceeds depth 12" }
+    }
+    let at = start
+    while at + 8 <= end {
+        if info.boxes >= BMFF_MAX_BOXES {
+            fail .Limit { path: src.path.clone(), detail: "ISO BMFF box count exceeds 4096" }
+        }
+        let bx = bmff_read_box(src, at)?
+        if bx.next > end {
+            fail .Malformed { path: src.path.clone(), detail: "ISO BMFF child box extends past parent" }
+        }
+        info.boxes += 1
+        bmff_handle(src, bx, depth, ctx, mut info)?
+        if bx.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "ISO BMFF box size does not advance" }
+        }
+        at = bx.next
+        if bx.size == 0 {
+            break
+        }
+    }
+}
+
+priv fn bmff_handle(src: AudSrc, bx: BmffBox, depth: u64, ctx: u64, mut info: BmffInfo) needs { std.sys.Fs } fails { Error } {
+    if bx.kind == "mvhd" {
+        bmff_read_mvhd(src, bx, mut info)?
+        return
+    }
+    if bx.kind == "trak" {
+        if info.tracks.len() >= BMFF_MAX_TRACKS {
+            info.notes.push("stopped after 32 tracks")
+            return
+        }
+        let track = bmff_empty_track()
+        bmff_walk_trak(src, bx.body_at, bx.body_at + bx.body_len, depth + 1, mut track, mut info)?
+        info.tracks.push(track)
+        return
+    }
+    if bx.kind == "mvex" {
+        info.fragmented = true
+        return
+    }
+    if bx.kind == "udta" || bx.kind == "meta" || bx.kind == "ilst" {
+        bmff_parse_meta_box(src, bx, depth, mut info)?
+        return
+    }
+    if bx.kind == "moov" || bx.kind == "mdia" || bx.kind == "minf" || bx.kind == "stbl" || bx.kind == "edts" || bx.kind == "dinf" {
+        bmff_walk(src, bx.body_at, bx.body_at + bx.body_len, depth + 1, ctx, mut info)?
+    }
+}
+
+priv fn bmff_walk_trak(src: AudSrc, start: u64, end: u64, depth: u64, mut track: BmffTrack, mut info: BmffInfo) needs { std.sys.Fs } fails { Error } {
+    if depth > BMFF_MAX_DEPTH {
+        fail .Limit { path: src.path.clone(), detail: "ISO BMFF nesting exceeds depth 12" }
+    }
+    let at = start
+    while at + 8 <= end {
+        if info.boxes >= BMFF_MAX_BOXES {
+            fail .Limit { path: src.path.clone(), detail: "ISO BMFF box count exceeds 4096" }
+        }
+        let bx = bmff_read_box(src, at)?
+        if bx.next > end {
+            fail .Malformed { path: src.path.clone(), detail: "ISO BMFF child box extends past parent" }
+        }
+        info.boxes += 1
+        if bx.kind == "tkhd" {
+            bmff_read_tkhd(src, bx, mut track)?
+        }
+        if bx.kind == "edts" {
+            bmff_read_edts(src, bx, mut track, mut info)?
+        }
+        if bx.kind == "mdia" || bx.kind == "minf" || bx.kind == "stbl" {
+            bmff_walk_trak(src, bx.body_at, bx.body_at + bx.body_len, depth + 1, mut track, mut info)?
+        }
+        if bx.kind == "mdhd" {
+            bmff_read_mdhd(src, bx, mut track)?
+        }
+        if bx.kind == "hdlr" {
+            bmff_read_hdlr(src, bx, mut track)?
+        }
+        if bx.kind == "stsd" {
+            bmff_read_stsd(src, bx, mut track, mut info)?
+        }
+        if bx.kind == "stts" {
+            bmff_read_stts(src, bx, mut track, mut info)?
+        }
+        if bx.kind == "stsz" || bx.kind == "stz2" {
+            bmff_read_stsz(src, bx, mut track, mut info)?
+        }
+        if bx.kind == "udta" || bx.kind == "meta" {
+            bmff_parse_meta_box(src, bx, depth, mut info)?
+        }
+        if bx.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "ISO BMFF box size does not advance" }
+        }
+        at = bx.next
+        if bx.size == 0 {
+            break
+        }
+    }
+}
+
+priv fn bmff_read_mvhd(src: AudSrc, bx: BmffBox, mut info: BmffInfo) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len < 20 {
+        fail .Malformed { path: src.path.clone(), detail: "truncated mvhd box" }
+    }
+    let take = std.num.min(bx.body_len, 120)
+    let body = aud_read(src, bx.body_at, take)?
+    let ver = body[0].to_u64()
+    if ver == 1 {
+        if body.len() < 32 {
+            fail .Malformed { path: src.path.clone(), detail: "truncated mvhd version 1" }
+        }
+        info.created = aud_be32(body, 4) << 32 | aud_be32(body, 8)
+        info.timescale = aud_be32(body, 20)
+        info.duration = aud_be32(body, 24) << 32 | aud_be32(body, 28)
+    } else {
+        info.created = aud_be32(body, 4)
+        info.timescale = aud_be32(body, 12)
+        info.duration = aud_be32(body, 16)
+    }
+}
+
+priv fn bmff_read_tkhd(src: AudSrc, bx: BmffBox, mut track: BmffTrack) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len < 20 {
+        return
+    }
+    let take = std.num.min(bx.body_len, 96)
+    let body = aud_read(src, bx.body_at, take)?
+    let ver = body[0].to_u64()
+    if ver == 1 {
+        if body.len() < 36 {
+            return
+        }
+        track.id = aud_be32(body, 20)
+        track.duration = aud_be32(body, 28) << 32 | aud_be32(body, 32)
+        if body.len() >= 96 {
+            track.width = aud_be32(body, 88) >> 16
+            track.height = aud_be32(body, 92) >> 16
+        }
+    } else {
+        track.id = aud_be32(body, 12)
+        track.duration = aud_be32(body, 20)
+        if body.len() >= 84 {
+            track.width = aud_be32(body, 76) >> 16
+            track.height = aud_be32(body, 80) >> 16
+        }
+    }
+}
+
+priv fn bmff_read_mdhd(src: AudSrc, bx: BmffBox, mut track: BmffTrack) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len < 20 {
+        return
+    }
+    let take = std.num.min(bx.body_len, 40)
+    let body = aud_read(src, bx.body_at, take)?
+    let ver = body[0].to_u64()
+    if ver == 1 {
+        if body.len() < 36 {
+            return
+        }
+        track.timescale = aud_be32(body, 20)
+        track.duration = aud_be32(body, 24) << 32 | aud_be32(body, 28)
+        if body.len() >= 34 {
+            track.language = bmff_lang(aud_be16(body, 32))
+        }
+    } else {
+        track.timescale = aud_be32(body, 12)
+        track.duration = aud_be32(body, 16)
+        if body.len() >= 22 {
+            track.language = bmff_lang(aud_be16(body, 20))
+        }
+    }
+}
+
+priv fn bmff_read_hdlr(src: AudSrc, bx: BmffBox, mut track: BmffTrack) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len < 12 {
+        return
+    }
+    let take = std.num.min(bx.body_len, 64)
+    let body = aud_read(src, bx.body_at, take)?
+    let handler = bmff_fourcc(body, 8)
+    if bmff_is_media_handler(handler) || track.handler.is_empty() {
+        if bmff_is_media_handler(handler) || !bmff_is_media_handler(track.handler) {
+            track.handler = handler
+        }
+    }
+    if body.len() > 24 && track.handler_name.is_empty() {
+        track.handler_name = aud_utf8_or_latin(body, 24, body.len() - 24)
+    }
+}
+
+priv fn bmff_is_media_handler(handler: str) -> bool {
+    handler == "vide" || handler == "soun" || handler == "text" || handler == "sbtl" || handler == "subt" || handler == "hint" || handler == "meta"
+}
+
+priv fn bmff_read_stsd(src: AudSrc, bx: BmffBox, mut track: BmffTrack, mut info: BmffInfo) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len < 8 {
+        return
+    }
+    let take = std.num.min(bx.body_len, BMFF_META_CAP)
+    let body = aud_read(src, bx.body_at, take)?
+    if body.len() < 16 {
+        return
+    }
+    let entries = aud_be32(body, 4)
+    if entries == 0 {
+        return
+    }
+    if entries > 16 {
+        info.notes.push("stsd entry count capped")
+    }
+    let at: u64 = 8
+    if at + 8 > body.len() {
+        return
+    }
+    let size = aud_be32(body, at)
+    track.codec = bmff_fourcc(body, at + 4)
+    if size < 8 || at + size > body.len() {
+        if at + 8 <= body.len() {
+            bmff_read_sample_entry(body, at, body.len() - at, mut track)
+        }
+        return
+    }
+    bmff_read_sample_entry(body, at, size, mut track)
+}
+
+priv fn bmff_read_sample_entry(body: [u8], at: u64, size: u64, mut track: BmffTrack) {
+    let codec = track.codec
+    if codec == "mp4a" || codec == "alac" || codec == "Opus" || codec == "ac-3" || codec == "ec-3" || codec == "fLaC" || codec == "sowt" || codec == "twos" || codec == "lpcm" || codec == "raw " || codec == "ulaw" {
+        if at + 36 <= body.len() && at + 36 <= at + size {
+            track.channels = aud_be16(body, at + 24)
+            let rate = aud_be32(body, at + 32) >> 16
+            if rate > 0 {
+                track.sample_rate = rate
+            }
+        }
+        if codec == "Opus" && track.sample_rate == 0 {
+            track.sample_rate = 48000
+        }
+        return
+    }
+    if at + 36 <= body.len() && at + 36 <= at + size {
+        let w = aud_be16(body, at + 32)
+        let h = aud_be16(body, at + 34)
+        if w > 0 {
+            track.width = w
+        }
+        if h > 0 {
+            track.height = h
+        }
+    }
+    let cfg = at + 86
+    if cfg < at + size {
+        bmff_find_codec_config(body, cfg, at + size, mut track)
+    }
+}
+
+priv fn bmff_find_codec_config(body: [u8], start: u64, end: u64, mut track: BmffTrack) {
+    let at = start
+    while at + 8 <= end && at + 8 <= body.len() {
+        let size = aud_be32(body, at)
+        if size < 8 || at + size > end || at + size > body.len() {
+            break
+        }
+        let kind = bmff_fourcc(body, at + 4)
+        if kind == "avcC" && at + 12 <= body.len() {
+            let profile = body[at + 9].to_u64()
+            let level = body[at + 11].to_u64()
+            let s = "avc profile "
+            s.push_u64(profile)
+            s.push(" level ")
+            s.push_u64(level)
+            track.profile = s
+        }
+        if kind == "hvcC" && at + 14 <= body.len() {
+            let profile = (body[at + 9] & 31).to_u64()
+            let level = body[at + 20].to_u64()
+            let s = "hevc profile "
+            s.push_u64(profile)
+            s.push(" level ")
+            s.push_u64(level)
+            track.profile = s
+        }
+        at += size
+    }
+}
+
+priv fn bmff_read_stts(src: AudSrc, bx: BmffBox, mut track: BmffTrack, mut info: BmffInfo) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len < 8 {
+        return
+    }
+    let head = aud_read(src, bx.body_at, 8)?
+    if head.len() < 8 {
+        return
+    }
+    let entries = aud_be32(head, 4)
+    if entries > BMFF_SAMPLE_CAP {
+        fail .Limit { path: src.path.clone(), detail: "stts entry count is absurd" }
+    }
+    let take_n = std.num.min(entries, BMFF_STTS_CAP)
+    if entries > BMFF_STTS_CAP {
+        info.notes.push("stts table truncated at 4096 entries")
+    }
+    let need = 8 + take_n * 8
+    if need > bx.body_len {
+        fail .Malformed { path: src.path.clone(), detail: "truncated stts table" }
+    }
+    let body = aud_read(src, bx.body_at, need)?
+    let frames: u64 = 0
+    let first_delta: u64 = 0
+    let i: u64 = 0
+    while i < take_n {
+        let count = aud_be32(body, 8 + i * 8)
+        let delta = aud_be32(body, 12 + i * 8)
+        if frames + count < frames {
+            fail .Limit { path: src.path.clone(), detail: "stts sample count overflow" }
+        }
+        frames += count
+        if i == 0 {
+            first_delta = delta
+        }
+        i += 1
+    }
+    if frames > BMFF_SAMPLE_CAP {
+        fail .Limit { path: src.path.clone(), detail: "stts frame count is absurd" }
+    }
+    track.frames = frames
+    if track.samples == 0 {
+        track.samples = frames
+    }
+    if first_delta > 0 && track.timescale > 0 {
+        track.fps_milli = track.timescale * 1000 / first_delta
+    }
+}
+
+priv fn bmff_read_stsz(src: AudSrc, bx: BmffBox, mut track: BmffTrack, mut info: BmffInfo) needs { std.sys.Fs } fails { Error } {
+    if bx.kind == "stz2" {
+        if bx.body_len < 12 {
+            return
+        }
+        let body = aud_read(src, bx.body_at, 12)?
+        let count = aud_be32(body, 8)
+        if count > BMFF_SAMPLE_CAP {
+            fail .Limit { path: src.path.clone(), detail: "stz2 sample count is absurd" }
+        }
+        track.samples = count
+        return
+    }
+    if bx.body_len < 12 {
+        return
+    }
+    let body = aud_read(src, bx.body_at, 12)?
+    let count = aud_be32(body, 8)
+    if count > BMFF_SAMPLE_CAP {
+        fail .Limit { path: src.path.clone(), detail: "stsz sample count is absurd" }
+    }
+    track.samples = count
+    let uniform = aud_be32(body, 4)
+    if uniform == 0 && count > 0 {
+        let table = count * 4
+        if 12 + table > bx.body_len {
+            info.notes.push("stsz table is shorter than sample count")
+        }
+    }
+}
+
+priv fn bmff_read_edts(src: AudSrc, bx: BmffBox, mut track: BmffTrack, mut info: BmffInfo) needs { std.sys.Fs } fails { Error } {
+    let at = bx.body_at
+    let end = bx.body_at + bx.body_len
+    while at + 8 <= end {
+        let child = bmff_read_box(src, at)?
+        if child.next > end {
+            break
+        }
+        info.boxes += 1
+        if child.kind == "elst" && child.body_len >= 8 {
+            let head = aud_read(src, child.body_at, 8)?
+            let n = aud_be32(head, 4)
+            let s = ""
+            s.push_u64(n)
+            s.push(" edit")
+            if n != 1 {
+                s.push("s")
+            }
+            track.edits = s
+        }
+        if child.next <= at {
+            break
+        }
+        at = child.next
+    }
+}
+
+priv fn bmff_parse_meta_box(src: AudSrc, bx: BmffBox, depth: u64, mut info: BmffInfo) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len > BMFF_META_CAP {
+        info.notes.push("metadata box exceeds 1 MiB cap")
+        return
+    }
+    if bx.body_len < 8 {
+        return
+    }
+    let start = bmff_meta_child_start(src, bx)?
+    bmff_walk_meta(src, start, bx.body_at + bx.body_len, depth + 1, mut info)?
+}
+
+priv fn bmff_meta_child_start(src: AudSrc, bx: BmffBox) -> u64 needs { std.sys.Fs } fails { Error } {
+    if bx.kind != "meta" {
+        return bx.body_at
+    }
+    if bx.body_len < 8 {
+        return bx.body_at
+    }
+    let peek = aud_read(src, bx.body_at, 8)?
+    if peek.len() >= 8 {
+        let maybe = bmff_fourcc(peek, 4)
+        if maybe == "hdlr" || maybe == "ilst" || maybe == "keys" || maybe == "free" {
+            return bx.body_at
+        }
+    }
+    bx.body_at + 4
+}
+
+priv fn bmff_walk_meta(src: AudSrc, start: u64, end: u64, depth: u64, mut info: BmffInfo) needs { std.sys.Fs } fails { Error } {
+    if depth > BMFF_MAX_DEPTH {
+        fail .Limit { path: src.path.clone(), detail: "ISO BMFF nesting exceeds depth 12" }
+    }
+    let keys: Vec<str> = []
+    let at = start
+    while at + 8 <= end {
+        if info.boxes >= BMFF_MAX_BOXES {
+            fail .Limit { path: src.path.clone(), detail: "ISO BMFF box count exceeds 4096" }
+        }
+        let bx = bmff_read_box(src, at)?
+        if bx.next > end {
+            break
+        }
+        info.boxes += 1
+        if bx.kind == "keys" {
+            keys = bmff_read_keys(src, bx)?
+        }
+        if bx.kind == "ilst" {
+            bmff_read_ilst(src, bx, keys, mut info)?
+        }
+        if bx.kind == "meta" || bx.kind == "udta" {
+            bmff_parse_meta_box(src, bx, depth, mut info)?
+        }
+        if bx.kind == "chpl" {
+            bmff_read_chpl(src, bx, mut info)?
+        }
+        if bmff_is_qt_tag(bx.kind) {
+            bmff_read_qt_tag(src, bx, mut info)?
+        }
+        if bx.next <= at {
+            break
+        }
+        at = bx.next
+    }
+}
+
+priv fn bmff_read_keys(src: AudSrc, bx: BmffBox) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let keys = Vec.new()
+    if bx.body_len < 8 {
+        return keys
+    }
+    let take = std.num.min(bx.body_len, BMFF_META_CAP)
+    let body = aud_read(src, bx.body_at, take)?
+    let count = aud_be32(body, 4)
+    let at: u64 = 8
+    let i: u64 = 0
+    while i < count && i < 64 && at + 8 <= body.len() {
+        let size = aud_be32(body, at)
+        if size < 8 || at + size > body.len() {
+            break
+        }
+        keys.push(aud_utf8_or_latin(body, at + 8, size - 8))
+        at += size
+        i += 1
+    }
+    keys
+}
+
+priv fn bmff_read_ilst(src: AudSrc, bx: BmffBox, keys: Vec<str>, mut info: BmffInfo) needs { std.sys.Fs } fails { Error } {
+    let at = bx.body_at
+    let end = bx.body_at + bx.body_len
+    while at + 8 <= end {
+        if info.tags.len() >= BMFF_MAX_TAGS {
+            info.notes.push("stopped after 64 tags")
+            return
+        }
+        let item = bmff_read_box(src, at)?
+        if item.next > end {
+            break
+        }
+        info.boxes += 1
+        bmff_read_ilst_item(src, item, keys, mut info)?
+        if item.next <= at {
+            break
+        }
+        at = item.next
+    }
+}
+
+priv fn bmff_read_ilst_item(src: AudSrc, item: BmffBox, keys: Vec<str>, mut info: BmffInfo) needs { std.sys.Fs } fails { Error } {
+    let name = bmff_tag_name(item, keys)
+    let at = item.body_at
+    let end = item.body_at + item.body_len
+    while at + 8 <= end {
+        let data = bmff_read_box(src, at)?
+        if data.next > end {
+            break
+        }
+        if data.kind == "data" && data.body_len >= 8 {
+            let take = std.num.min(data.body_len, BMFF_COVER_CAP + 8)
+            let body = aud_read(src, data.body_at, take)?
+            let typ = aud_be32(body, 0) & 0xffffff
+            if item.kind == "covr" || typ == 13 || typ == 14 || typ == 27 {
+                bmff_take_cover(body, typ, mut info)
+            } else {
+                if item.kind == "trkn" || item.kind == "disk" {
+                    bmff_take_pair(name, body, mut info)
+                } else {
+                    let text = aud_utf8_or_latin(body, 8, body.len() - 8)
+                    if !text.is_empty() {
+                        let tag = name.clone()
+                        tag.push("=")
+                        tag.push(text)
+                        info.tags.push(tag)
+                    }
+                }
+            }
+        }
+        if data.next <= at {
+            break
+        }
+        at = data.next
+    }
+}
+
+priv fn bmff_take_cover(body: [u8], typ: u64, mut info: BmffInfo) {
+    if body.len() <= 8 {
+        return
+    }
+    let bytes = aud_slice(body, 8, body.len() - 8)
+    if bytes.len() > BMFF_COVER_CAP {
+        info.notes.push("cover art exceeds 1 MiB cap")
+        return
+    }
+    let mime = "image/jpeg"
+    if typ == 14 || (bytes.len() >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50) {
+        mime = "image/png"
+    }
+    if typ == 27 {
+        mime = "image/bmp"
+    }
+    info.cover = AudCover { mime, bytes }
+}
+
+priv fn bmff_take_pair(name: str, body: [u8], mut info: BmffInfo) {
+    if body.len() < 14 {
+        return
+    }
+    let n = aud_be16(body, 10)
+    let total = aud_be16(body, 12)
+    let tag = name.clone()
+    tag.push("=")
+    tag.push_u64(n)
+    if total > 0 {
+        tag.push("/")
+        tag.push_u64(total)
+    }
+    info.tags.push(tag)
+}
+
+priv fn bmff_tag_name(item: BmffBox, keys: Vec<str>) -> str {
+    if item.kind == "----" {
+        return "----"
+    }
+    let idx = bmff_kind_index(item.kind)
+    if idx > 0 && idx <= keys.len() {
+        return keys[idx - 1].clone()
+    }
+    match item.kind {
+        "©nam" => "title",
+        "©ART" => "artist",
+        "©alb" => "album",
+        "©day" => "date",
+        "©cmt" => "comment",
+        "©gen" => "genre",
+        "©wrt" => "composer",
+        "©too" => "encoder",
+        "aART" => "album artist",
+        "trkn" => "track",
+        "disk" => "disk",
+        "covr" => "cover",
+        "cprt" => "copyright",
+        "desc" => "description",
+        "ldes" => "long description",
+        "tvsh" => "show",
+        "tven" => "episode id",
+        _ => item.kind.clone(),
+    }
+}
+
+priv fn bmff_kind_index(kind: str) -> u64 {
+    if kind.len() != 4 {
+        return 0
+    }
+    let b0 = kind.byte(0)
+    let b1 = kind.byte(1)
+    let b2 = kind.byte(2)
+    let b3 = kind.byte(3)
+    if b0 != 0 || b1 != 0 {
+        return 0
+    }
+    (b2.to_u64() << 8) | b3.to_u64()
+}
+
+priv fn bmff_is_qt_tag(kind: str) -> bool {
+    if kind == "name" || kind == "auth" {
+        return true
+    }
+    kind.len() >= 2 && kind.byte(0) == 0xc2 && kind.byte(1) == 0xa9
+}
+
+priv fn bmff_read_qt_tag(src: AudSrc, bx: BmffBox, mut info: BmffInfo) needs { std.sys.Fs } fails { Error } {
+    if info.tags.len() >= BMFF_MAX_TAGS || bx.body_len == 0 {
+        return
+    }
+    let take = std.num.min(bx.body_len, 1024)
+    let body = aud_read(src, bx.body_at, take)?
+    let text = ""
+    if body.len() >= 4 {
+        let n = aud_be16(body, 0)
+        if n > 0 && n < 512 {
+            let take = if 4 + n <= body.len() { n } else { body.len() - 4 }
+            text = aud_utf8_or_latin(body, 4, take)
+        }
+    }
+    if text.is_empty() {
+        text = aud_utf8_or_latin(body, 0, body.len())
+    }
+    if text.is_empty() {
+        return
+    }
+    let name = bmff_qt_name(bx.kind)
+    let tag = name
+    tag.push("=")
+    tag.push(text)
+    info.tags.push(tag)
+}
+
+priv fn bmff_qt_name(kind: str) -> str {
+    match kind {
+        "©nam" => "title",
+        "©ART" => "artist",
+        "©alb" => "album",
+        "©day" => "date",
+        "©cmt" => "comment",
+        "name" => "title",
+        "auth" => "artist",
+        _ => kind.clone(),
+    }
+}
+
+priv fn bmff_read_chpl(src: AudSrc, bx: BmffBox, mut info: BmffInfo) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len < 9 {
+        return
+    }
+    let take = std.num.min(bx.body_len, 65_536)
+    let body = aud_read(src, bx.body_at, take)?
+    let ver = body[0].to_u64()
+    let count_at = if ver == 1 { 8 } else { 4 }
+    if count_at >= body.len() {
+        return
+    }
+    let count = body[count_at].to_u64()
+    let at = count_at + 1
+    let i: u64 = 0
+    while i < count && i < BMFF_MAX_CHAPTERS && at + 9 <= body.len() {
+        let ts = aud_be32(body, at) << 32 | aud_be32(body, at + 4)
+        let n = body[at + 8].to_u64()
+        if at + 9 + n > body.len() {
+            break
+        }
+        let title = aud_utf8_or_latin(body, at + 9, n)
+        let line = bmff_chapter_time(ts)
+        line.push(" ")
+        line.push(title)
+        info.chapters.push(line)
+        at += 9 + n
+        i += 1
+    }
+}
+
+priv fn bmff_chapter_time(ticks_100ns: u64) -> str {
+    let ms = ticks_100ns / 10_000
+    let s = ""
+    s.push_u64(ms / 1000)
+    s.push(".")
+    let frac = ms % 1000
+    if frac < 100 {
+        s.push("0")
+    }
+    if frac < 10 {
+        s.push("0")
+    }
+    s.push_u64(frac)
+    s.push("s")
+    s
+}
+
+pub fn bmff_fourcc(data: [u8], at: u64) -> str {
+    let s = ""
+    let i: u64 = 0
+    while i < 4 && at + i < data.len() {
+        s.push_scalar(data[at + i].to_u32())
+        i += 1
+    }
+    s
+}
+
+pub fn bmff_lang(packed: u64) -> str {
+    let s = ""
+    let a = ((packed >> 10) & 31) + 0x60
+    let b = ((packed >> 5) & 31) + 0x60
+    let c = (packed & 31) + 0x60
+    if a >= 97 && a <= 122 {
+        s.push_scalar(a.to_u32())
+        s.push_scalar(b.to_u32())
+        s.push_scalar(c.to_u32())
+    }
+    s
+}
+
+pub fn bmff_duration_str(info: BmffInfo) -> str {
+    if info.timescale == 0 {
+        if info.tracks.len() > 0 && info.tracks[0].timescale > 0 {
+            return aud_duration_str(info.tracks[0].duration, info.tracks[0].timescale)
+        }
+        return "0s"
+    }
+    aud_duration_str(info.duration, info.timescale)
+}
+
+pub fn bmff_bitrate_kbps(src_size: u64, info: BmffInfo) -> u64 {
+    if info.timescale == 0 || info.duration == 0 {
+        return 0
+    }
+    let bytes = if info.mdat_size > 0 { info.mdat_size } else { src_size }
+    bytes * 8 * info.timescale / info.duration / 1000
+}
+
+pub fn bmff_created_str(created: u64) -> str {
+    if created < BMFF_QT_EPOCH {
+        return push_u64_str(created)
+    }
+    bmff_unix_str(created - BMFF_QT_EPOCH)
+}
+
+priv fn bmff_unix_str(unix: u64) -> str {
+    let days = unix / 86400
+    let rem = unix % 86400
+    let hour = rem / 3600
+    let min = (rem % 3600) / 60
+    let sec = rem % 60
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    let s = ""
+    s.push_u64(year)
+    s.push("-")
+    if m < 10 {
+        s.push("0")
+    }
+    s.push_u64(m)
+    s.push("-")
+    if d < 10 {
+        s.push("0")
+    }
+    s.push_u64(d)
+    s.push(" ")
+    if hour < 10 {
+        s.push("0")
+    }
+    s.push_u64(hour)
+    s.push(":")
+    if min < 10 {
+        s.push("0")
+    }
+    s.push_u64(min)
+    s.push(":")
+    if sec < 10 {
+        s.push("0")
+    }
+    s.push_u64(sec)
+    s.push(" UTC")
+    s
+}
+
+pub fn bmff_has_video(info: BmffInfo) -> bool {
+    for t in info.tracks {
+        if t.handler == "vide" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn bmff_audio_track(info: BmffInfo) -> Option<BmffTrack> {
+    for t in info.tracks {
+        if t.handler == "soun" {
+            return .Some(t.clone())
+        }
+    }
+    if info.tracks.len() > 0 {
+        return .Some(info.tracks[0].clone())
+    }
+    .None
+}
+
+pub fn bmff_cover(path: str) -> AudCover needs { std.sys.Fs } fails { Error } {
+    let src = aud_src_path(path)?
+    let info = parse_bmff(src)?
+    info.cover
+}
