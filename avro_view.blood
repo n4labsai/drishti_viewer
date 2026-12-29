@@ -1,0 +1,975 @@
+namespace drishti
+
+const AVRO_MAX_DEPTH: u64 = 32
+const AVRO_MAX_TYPES: u64 = 512
+const AVRO_MAX_BLOCK: u64 = 16_777_216
+const AVRO_MAX_BLOCKS: u64 = 1_000_000
+const AVRO_MAX_META: u64 = 1_048_576
+const AVRO_MAX_STR: u64 = 1_048_576
+
+struct AvroSrc {
+    path: str
+    mem: Vec<u8>
+    size: u64
+    use_mem: bool
+}
+
+struct AvroType {
+    kind: str
+    name: str
+    logical: str
+    kids: Vec<u64>
+    labels: Vec<str>
+    size: u64
+}
+
+struct AvroSchema {
+    types: Vec<AvroType>
+    named: Map<str, u64>
+    root: u64
+}
+
+struct AvroDec {
+    data: Vec<u8>
+    i: u64
+    depth: u64
+}
+
+pub fn render_avro_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let st = stat_path(path)?
+    let src = AvroSrc { path: path.clone(), mem: [], size: st.len, use_mem: false }
+    render_avro_src(src, opts, mut out)?
+}
+
+pub fn render_avro_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let mem = avro_copy(data)
+    let src = AvroSrc { path: path.clone(), mem, size: data.len(), use_mem: true }
+    render_avro_src(src, opts, mut out)?
+}
+
+priv fn render_avro_src(src: AvroSrc, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if src.size < 4 {
+        fail .Malformed { path: src.path.clone(), detail: "truncated Avro file: shorter than Obj magic" }
+    }
+    let magic = avro_read(src, 0, 4)?
+    if !starts_with_bytes(magic, b"Obj\x01") {
+        fail .Malformed { path: src.path.clone(), detail: "not an Avro file: missing Obj magic" }
+    }
+    let at: u64 = 4
+    let meta = avro_read_meta(src, mut at)?
+    if at + 16 > src.size {
+        if !opts.plain {
+            header_line(mut out, src.path, .Avro, human_size(src.size), opts.color)
+        }
+        avro_write_meta(meta, mut out)
+        out.push_str("note: truncated Avro file: missing 16-byte sync marker\n")
+        return
+    }
+    let sync = avro_read(src, at, 16)?
+    at += 16
+    let codec = avro_meta_get(meta, "avro.codec")
+    let schema_txt = avro_meta_get(meta, "avro.schema")
+    if !opts.plain {
+        header_line(mut out, src.path, .Avro, human_size(src.size), opts.color)
+    }
+    out.push_str("codec: ")
+    if codec.is_empty() {
+        out.push_str("null")
+    } else {
+        out.push_str(codec)
+    }
+    out.push_byte('\n')
+    out.push_str("sync: ")
+    out.push_str(avro_hex(sync))
+    out.push_byte('\n')
+    out.push_str("schema:\n")
+    if schema_txt.is_empty() {
+        out.push_str("note: missing avro.schema metadata\n")
+    } else {
+        try {
+            let pretty = std.json.format_pretty(schema_txt)?
+            out.push_str(pretty)
+            out.push_byte('\n')
+        } catch {
+            std.json.Bad { .. } => {
+                out.push_str(clip_display(schema_txt, 400))
+                out.push_byte('\n')
+                out.push_str("note: avro.schema is not valid JSON\n")
+            }
+        }
+    }
+    let parsed = try {
+        avro_parse_schema(src.path, schema_txt)?
+    } catch {
+        Error.Malformed { detail, .. } | Error.Limit { detail, .. } => {
+            out.push_str("note: ")
+            out.push_str(detail)
+            out.push_byte('\n')
+            avro_scan_blocks(src, at, sync, codec, opts, mut out)?
+            return
+        },
+        Error.Io { detail, .. } => {
+            out.push_str("note: ")
+            out.push_str(detail)
+            out.push_byte('\n')
+            return
+        },
+        Error.Missing { path } => {
+            out.push_str("note: ")
+            out.push_str(path)
+            out.push_byte('\n')
+            return
+        }
+    }
+    avro_preview(src, at, sync, codec, parsed, opts, mut out)?
+}
+
+priv fn avro_write_meta(meta: Vec<(str, str)>, mut out: std.bytes.Bytes) {
+    for kv in meta {
+        out.push_str("meta: ")
+        out.push_str(kv.0)
+        out.push_str("=")
+        out.push_str(clip_display(kv.1, 80))
+        out.push_byte('\n')
+    }
+}
+
+priv fn avro_scan_blocks(src: AvroSrc, start: u64, sync: Vec<u8>, codec: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let dummy = AvroSchema { types: [], named: Map.new(), root: 0 }
+    avro_preview(src, start, sync, codec, dummy, opts, mut out)?
+}
+
+priv fn avro_preview(src: AvroSrc, start: u64, sync: Vec<u8>, codec: str, schema: AvroSchema, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let cap = if opts.all { 100_000 } else { if opts.lines == 0 { 200 } else { opts.lines } }
+    let at = start
+    let blocks: u64 = 0
+    let records: u64 = 0
+    let shown: u64 = 0
+    let table = Table.new()
+    table.headers = avro_headers(schema)
+    let note = ""
+    while at + 16 <= src.size && blocks < AVRO_MAX_BLOCKS {
+        let count_b = avro_read_long_src(src, mut at)?
+        if at >= src.size {
+            note = "truncated Avro block count"
+            break
+        }
+        let size_b = avro_read_long_src(src, mut at)?
+        if count_b < 0 || size_b < 0 {
+            note = "negative Avro block count or size"
+            break
+        }
+        let count = count_b.to_u64()
+        let size = size_b.to_u64()
+        if size > AVRO_MAX_BLOCK {
+            fail .Limit { path: src.path.clone(), detail: "Avro block exceeds 16 MiB cap" }
+        }
+        if at + size + 16 > src.size {
+            note = "truncated Avro block payload"
+            break
+        }
+        let payload = avro_read(src, at, size)?
+        at += size
+        let got = avro_read(src, at, 16)?
+        if got.len() < 16 || !avro_bytes_eq(got, sync) {
+            note = "Avro sync marker mismatch"
+            break
+        }
+        at += 16
+        blocks += 1
+        records += count
+        if shown < cap && !schema.types.is_empty() {
+            try {
+                let body = avro_decode_block(src.path, move payload, codec)?
+                let dec = AvroDec { data: body, i: 0, depth: 0 }
+                let r: u64 = 0
+                while r < count && shown < cap {
+                    let row = avro_decode_row(schema, mut dec)?
+                    table.rows.push(row)
+                    shown += 1
+                    r += 1
+                }
+            } catch {
+                Error.Malformed { detail, .. } | Error.Limit { detail, .. } => {
+                    if note.is_empty() {
+                        note = detail.clone()
+                    }
+                },
+                Error.Io { detail, .. } => {
+                    if note.is_empty() {
+                        note = detail.clone()
+                    }
+                },
+                Error.Missing { path } => {
+                    if note.is_empty() {
+                        note = path.clone()
+                    }
+                }
+            }
+        }
+        if !opts.all && shown >= cap && records >= cap {
+            // Keep scanning remaining blocks for counts without decoding rows.
+        }
+    }
+    out.push_str("blocks: ")
+    out.push_str(push_u64_str(blocks))
+    out.push_str("\nrecords: ")
+    out.push_str(push_u64_str(records))
+    out.push_byte('\n')
+    if !note.is_empty() {
+        out.push_str("note: ")
+        out.push_str(note)
+        out.push_byte('\n')
+    }
+    if codec != "null" && codec != "" && codec != "deflate" && codec != "snappy" {
+        out.push_str("note: unsupported Avro codec; metadata and schema are shown above\n")
+    }
+    if table.rows.is_empty() {
+        if schema.types.is_empty() {
+            out.push_str("row preview skipped\n")
+        } else {
+            out.push_str("(no decoded rows)\n")
+        }
+        return
+    }
+    table.more = records > shown
+    out.push_byte('\n')
+    render_table(table, 0, mut out)
+}
+
+priv fn avro_headers(schema: AvroSchema) -> Vec<str> {
+    let headers = Vec.new()
+    if schema.types.is_empty() || schema.root >= schema.types.len() {
+        headers.push("value")
+        return headers
+    }
+    let root = schema.types[schema.root]
+    if root.kind == "record" {
+        for lab in root.labels {
+            headers.push(lab.clone())
+        }
+        return headers
+    }
+    headers.push(if root.name.is_empty() { root.kind.clone() } else { root.name.clone() })
+    headers
+}
+
+priv fn avro_decode_row(schema: AvroSchema, mut dec: AvroDec) -> Vec<str> fails { Error } {
+    let row = Vec.new()
+    if schema.root >= schema.types.len() {
+        return row
+    }
+    let root = schema.types[schema.root]
+    if root.kind == "record" {
+        let i: u64 = 0
+        while i < root.kids.len() {
+            row.push(avro_decode_value(schema, root.kids[i], mut dec)?)
+            i += 1
+        }
+        return row
+    }
+    row.push(avro_decode_value(schema, schema.root, mut dec)?)
+    row
+}
+
+priv fn avro_decode_value(schema: AvroSchema, ti: u64, mut dec: AvroDec) -> str fails { Error } {
+    if dec.depth >= AVRO_MAX_DEPTH {
+        fail .Limit { path: "", detail: "Avro value nesting deeper than 32" }
+    }
+    if ti >= schema.types.len() {
+        fail .Malformed { path: "", detail: "Avro type index is out of range" }
+    }
+    let t = schema.types[ti]
+    dec.depth += 1
+    let out = match t.kind {
+        "null" => "null",
+        "boolean" => {
+            if avro_need(dec, 1)?[0] != 0 {
+                dec.i += 1
+                "true"
+            } else {
+                dec.i += 1
+                "false"
+            }
+        },
+        "int" => avro_logical_int(t, avro_zigzag(avro_varint(mut dec)?)),
+        "long" => avro_logical_long(t, avro_zigzag(avro_varint(mut dec)?)),
+        "float" => avro_f32_str(avro_take(mut dec, 4)?),
+        "double" => avro_f64_str(avro_take(mut dec, 8)?),
+        "bytes" => avro_logical_bytes(t, avro_len_bytes(mut dec)?),
+        "string" => avro_utf8(avro_len_bytes(mut dec)?),
+        "enum" => {
+            let idx = avro_zigzag(avro_varint(mut dec)?)
+            if idx < 0 || idx.to_u64() >= t.labels.len() {
+                fail .Malformed { path: "", detail: "Avro enum index is out of range" }
+            }
+            t.labels[idx.to_u64()].clone()
+        },
+        "fixed" => {
+            let raw = avro_take(mut dec, t.size)?
+            avro_logical_bytes(t, raw)
+        },
+        "array" => avro_decode_array(schema, t, mut dec)?,
+        "map" => avro_decode_map(schema, t, mut dec)?,
+        "record" => avro_decode_record(schema, t, mut dec)?,
+        "union" => avro_decode_union(schema, t, mut dec)?,
+        _ => {
+            fail .Malformed { path: "", detail: "unsupported Avro type" }
+        },
+    }
+    dec.depth -= 1
+    out
+}
+
+priv fn avro_decode_array(schema: AvroSchema, t: AvroType, mut dec: AvroDec) -> str fails { Error } {
+    if t.kids.is_empty() {
+        fail .Malformed { path: "", detail: "Avro array is missing items type" }
+    }
+    let out = "["
+    let first = true
+    let items: u64 = 0
+    loop {
+        let n = avro_zigzag(avro_varint(mut dec)?)
+        if n == 0 {
+            break
+        }
+        let count = if n < 0 {
+            let _ = avro_zigzag(avro_varint(mut dec)?)
+            (0 - n).to_u64()
+        } else {
+            n.to_u64()
+        }
+        if count > 100_000 {
+            fail .Limit { path: "", detail: "Avro array block exceeds 100000 items" }
+        }
+        let i: u64 = 0
+        while i < count {
+            if items >= 32 {
+                if !first {
+                    out.push(", ")
+                }
+                out.push("...")
+                // still consume remaining items in this block
+            }
+            let v = avro_decode_value(schema, t.kids[0], mut dec)?
+            if items < 32 {
+                if !first {
+                    out.push(", ")
+                }
+                out.push(v)
+                first = false
+            }
+            items += 1
+            i += 1
+        }
+    }
+    out.push("]")
+    out
+}
+
+priv fn avro_decode_map(schema: AvroSchema, t: AvroType, mut dec: AvroDec) -> str fails { Error } {
+    if t.kids.is_empty() {
+        fail .Malformed { path: "", detail: "Avro map is missing values type" }
+    }
+    let out = "{"
+    let first = true
+    let items: u64 = 0
+    loop {
+        let n = avro_zigzag(avro_varint(mut dec)?)
+        if n == 0 {
+            break
+        }
+        let count = if n < 0 {
+            let _ = avro_zigzag(avro_varint(mut dec)?)
+            (0 - n).to_u64()
+        } else {
+            n.to_u64()
+        }
+        if count > 100_000 {
+            fail .Limit { path: "", detail: "Avro map block exceeds 100000 items" }
+        }
+        let i: u64 = 0
+        while i < count {
+            let k = avro_utf8(avro_len_bytes(mut dec)?)
+            let v = avro_decode_value(schema, t.kids[0], mut dec)?
+            if items < 32 {
+                if !first {
+                    out.push(", ")
+                }
+                out.push(k)
+                out.push(": ")
+                out.push(v)
+                first = false
+            }
+            items += 1
+            i += 1
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn avro_decode_record(schema: AvroSchema, t: AvroType, mut dec: AvroDec) -> str fails { Error } {
+    let out = "{"
+    let i: u64 = 0
+    while i < t.kids.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        if i < t.labels.len() {
+            out.push(t.labels[i].clone())
+            out.push(": ")
+        }
+        out.push(avro_decode_value(schema, t.kids[i], mut dec)?)
+        i += 1
+    }
+    out.push("}")
+    out
+}
+
+priv fn avro_decode_union(schema: AvroSchema, t: AvroType, mut dec: AvroDec) -> str fails { Error } {
+    let idx = avro_zigzag(avro_varint(mut dec)?)
+    if idx < 0 || idx.to_u64() >= t.kids.len() {
+        fail .Malformed { path: "", detail: "Avro union index is out of range" }
+    }
+    avro_decode_value(schema, t.kids[idx.to_u64()], mut dec)?
+}
+
+priv fn avro_logical_int(t: AvroType, v: i64) -> str {
+    if t.logical == "date" {
+        let s = "date:"
+        s.push_i64(v)
+        return s
+    }
+    avro_i64(v)
+}
+
+priv fn avro_logical_long(t: AvroType, v: i64) -> str {
+    if t.logical == "timestamp-millis" || t.logical == "timestamp-micros" {
+        let s = t.logical.clone()
+        s.push(":")
+        s.push_i64(v)
+        return s
+    }
+    avro_i64(v)
+}
+
+priv fn avro_logical_bytes(t: AvroType, raw: Vec<u8>) -> str {
+    if t.logical == "decimal" {
+        let s = "decimal:"
+        s.push(avro_hex(raw))
+        return s
+    }
+    avro_hex(raw)
+}
+
+priv fn avro_decode_block(path: str, move payload: Vec<u8>, codec: str) -> Vec<u8> fails { Error } {
+    if codec.is_empty() || codec == "null" {
+        return payload
+    }
+    if codec == "deflate" {
+        try {
+            return std.compress.deflate.inflate_raw(payload, AVRO_MAX_BLOCK)?
+        } catch {
+            std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => {
+                fail .Malformed { path: path.clone(), detail: "Avro deflate block could not be inflated" }
+            }
+        }
+    }
+    if codec == "snappy" {
+        if payload.len() < 4 {
+            fail .Malformed { path: path.clone(), detail: "truncated Avro snappy block" }
+        }
+        let body = avro_slice(payload, 0, payload.len() - 4)
+        return snappy_decompress(body)?
+    }
+    fail .Malformed { path: path.clone(), detail: "unsupported Avro codec" }
+}
+
+priv fn avro_parse_schema(path: str, text: str) -> AvroSchema fails { Error } {
+    if text.is_empty() {
+        fail .Malformed { path: path.clone(), detail: "missing avro.schema" }
+    }
+    let schema = AvroSchema { types: [], named: Map.new(), root: 0 }
+    let cur = std.json.Cursor.new(std.bytes.of_str(text))
+    schema.root = avro_parse_type(path, cur, mut schema, 0)?
+    schema
+}
+
+priv fn avro_parse_type(path: str, cur: std.json.Cursor, mut schema: AvroSchema, depth: u64) -> u64 fails { Error } {
+    if depth >= AVRO_MAX_DEPTH {
+        fail .Limit { path: path.clone(), detail: "Avro schema nesting deeper than 32" }
+    }
+    if schema.types.len() >= AVRO_MAX_TYPES {
+        fail .Limit { path: path.clone(), detail: "Avro schema exceeds 512 type cap" }
+    }
+    let kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => fail .Malformed { path: path.clone(), detail: "invalid avro.schema JSON" }
+    }
+    match kind {
+        .Str => {
+            let name = try {
+                cur.as_str()?
+            } catch {
+                std.json.Bad { .. } => fail .Malformed { path: path.clone(), detail: "invalid Avro type name" }
+            }
+            if avro_is_prim(name) {
+                return avro_add_type(mut schema, name, "", "", [], [], 0)
+            }
+            match schema.named.lookup(name) {
+                .Some(i) => i,
+                .None => fail .Malformed { path: path.clone(), detail: "unknown Avro named type" },
+            }
+        },
+        .Array => {
+            let kids = Vec.new()
+            let walk = cur
+            try {
+                while walk.next_elem()? is .Some(child) {
+                    kids.push(avro_parse_type(path, child, mut schema, depth + 1)?)
+                }
+            } catch {
+                std.json.Bad { .. } => fail .Malformed { path: path.clone(), detail: "invalid Avro union" },
+                Error.Malformed { path: p, detail } => fail .Malformed { path: p, detail },
+                Error.Limit { path: p, detail } => fail .Limit { path: p, detail },
+                Error.Io { path: p, detail } => fail .Io { path: p, detail },
+                Error.Missing { path: p } => fail .Missing { path: p }
+            }
+            avro_add_type(mut schema, "union", "", "", move kids, [], 0)
+        },
+        .Object => avro_parse_object(path, cur, mut schema, depth)?,
+        _ => fail .Malformed { path: path.clone(), detail: "unsupported Avro schema value" },
+    }
+}
+
+priv fn avro_parse_object(path: str, cur: std.json.Cursor, mut schema: AvroSchema, depth: u64) -> u64 fails { Error } {
+    let typ = avro_obj_str(path, cur, "type")?
+    if typ.is_empty() {
+        fail .Malformed { path: path.clone(), detail: "Avro schema object missing type" }
+    }
+    if avro_is_prim(typ) {
+        let logical = avro_obj_str(path, cur, "logicalType")?
+        return avro_add_type(mut schema, typ, "", logical, [], [], 0)
+    }
+    if typ == "array" {
+        let items = try {
+            cur.field("items")?
+        } catch {
+            std.json.Bad { .. } => fail .Malformed { path: path.clone(), detail: "Avro array missing items" }
+        }
+        let kid = avro_parse_type(path, items, mut schema, depth + 1)?
+        return avro_add_type(mut schema, "array", "", "", [kid], [], 0)
+    }
+    if typ == "map" {
+        let values = try {
+            cur.field("values")?
+        } catch {
+            std.json.Bad { .. } => fail .Malformed { path: path.clone(), detail: "Avro map missing values" }
+        }
+        let kid = avro_parse_type(path, values, mut schema, depth + 1)?
+        return avro_add_type(mut schema, "map", "", "", [kid], [], 0)
+    }
+    let name = avro_obj_str(path, cur, "name")?
+    if typ == "enum" {
+        let labels = avro_obj_str_array(path, cur, "symbols")?
+        let idx = avro_add_type(mut schema, "enum", name, "", [], move labels, 0)
+        if !name.is_empty() {
+            schema.named.insert(name, idx)
+        }
+        return idx
+    }
+    if typ == "fixed" {
+        let size = avro_obj_u64(path, cur, "size")?
+        let logical = avro_obj_str(path, cur, "logicalType")?
+        let idx = avro_add_type(mut schema, "fixed", name, logical, [], [], size)
+        if !name.is_empty() {
+            schema.named.insert(name, idx)
+        }
+        return idx
+    }
+    if typ == "record" || typ == "error" {
+        let idx = avro_add_type(mut schema, "record", name, "", [], [], 0)
+        if !name.is_empty() {
+            schema.named.insert(name, idx)
+        }
+        let fields = try {
+            cur.field("fields")?
+        } catch {
+            std.json.Bad { .. } => fail .Malformed { path: path.clone(), detail: "Avro record missing fields" }
+        }
+        let walk = fields
+        try {
+            while walk.next_elem()? is .Some(field) {
+                let fname = avro_obj_str(path, field, "name")?
+                let fty = field.field("type")?
+                let kid = avro_parse_type(path, fty, mut schema, depth + 1)?
+                schema.types[idx].labels.push(fname)
+                schema.types[idx].kids.push(kid)
+            }
+        } catch {
+            std.json.Bad { .. } => fail .Malformed { path: path.clone(), detail: "invalid Avro record fields" },
+            Error.Malformed { path: p, detail } => fail .Malformed { path: p, detail },
+            Error.Limit { path: p, detail } => fail .Limit { path: p, detail },
+            Error.Io { path: p, detail } => fail .Io { path: p, detail },
+            Error.Missing { path: p } => fail .Missing { path: p }
+        }
+        return idx
+    }
+    fail .Malformed { path: path.clone(), detail: "unsupported Avro schema type" }
+}
+
+priv fn avro_add_type(mut schema: AvroSchema, kind: str, name: str, logical: str, move kids: Vec<u64>, move labels: Vec<str>, size: u64) -> u64 {
+    let idx = schema.types.len()
+    schema.types.push(AvroType { kind: kind.clone(), name: name.clone(), logical: logical.clone(), kids, labels, size })
+    idx
+}
+
+priv fn avro_is_prim(name: str) -> bool {
+    name == "null" || name == "boolean" || name == "int" || name == "long" || name == "float" || name == "double" || name == "bytes" || name == "string"
+}
+
+priv fn avro_obj_str(path: str, cur: std.json.Cursor, key: str) -> str fails { Error } {
+    try {
+        match cur.opt_field(key)? {
+            .Some(v) => {
+                if v.kind()? is .Str {
+                    v.as_str()?
+                } else {
+                    if v.kind()? is .Object {
+                        avro_obj_str(path, v, "type")?
+                    } else {
+                        ""
+                    }
+                }
+            },
+            .None => "",
+        }
+    } catch {
+        std.json.Bad { .. } => fail .Malformed { path: path.clone(), detail: "invalid Avro schema field" },
+        Error.Malformed { path: p, detail } => fail .Malformed { path: p, detail },
+        Error.Limit { path: p, detail } => fail .Limit { path: p, detail },
+        Error.Io { path: p, detail } => fail .Io { path: p, detail },
+        Error.Missing { path: p } => fail .Missing { path: p }
+    }
+}
+
+priv fn avro_obj_u64(path: str, cur: std.json.Cursor, key: str) -> u64 fails { Error } {
+    try {
+        cur.u64_or(key, 0)?
+    } catch {
+        std.json.Bad { .. } => fail .Malformed { path: path.clone(), detail: "invalid Avro schema size" }
+    }
+}
+
+priv fn avro_obj_str_array(path: str, cur: std.json.Cursor, key: str) -> Vec<str> fails { Error } {
+    let out = Vec.new()
+    try {
+        let arr = cur.field(key)?
+        let walk = arr
+        while walk.next_elem()? is .Some(el) {
+            out.push(el.as_str()?)
+        }
+    } catch {
+        std.json.Bad { .. } => fail .Malformed { path: path.clone(), detail: "invalid Avro symbol list" }
+    }
+    out
+}
+
+priv fn avro_read_meta(src: AvroSrc, mut at: u64) -> Vec<(str, str)> needs { std.sys.Fs } fails { Error } {
+    let meta = Vec.new()
+    let bytes: u64 = 0
+    loop {
+        let n = avro_read_long_src(src, mut at)?
+        if n == 0 {
+            break
+        }
+        let count = if n < 0 {
+            let sz = avro_read_long_src(src, mut at)?
+            if sz < 0 {
+                fail .Malformed { path: src.path.clone(), detail: "negative Avro metadata block size" }
+            }
+            bytes += sz.to_u64()
+            (0 - n).to_u64()
+        } else {
+            n.to_u64()
+        }
+        if count > 1024 || bytes > AVRO_MAX_META {
+            fail .Limit { path: src.path.clone(), detail: "Avro metadata exceeds cap" }
+        }
+        let i: u64 = 0
+        while i < count {
+            let key = avro_read_str_src(src, mut at)?
+            let val = avro_read_bytes_src(src, mut at)?
+            bytes += key.len() + val.len()
+            if bytes > AVRO_MAX_META {
+                fail .Limit { path: src.path.clone(), detail: "Avro metadata exceeds cap" }
+            }
+            meta.push((key, lossy(val)))
+            i += 1
+        }
+    }
+    meta
+}
+
+priv fn avro_meta_get(meta: Vec<(str, str)>, key: str) -> str {
+    for kv in meta {
+        if kv.0 == key {
+            return kv.1.clone()
+        }
+    }
+    ""
+}
+
+priv fn avro_read_long_src(src: AvroSrc, mut at: u64) -> i64 needs { std.sys.Fs } fails { Error } {
+    let n: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if at >= src.size {
+            fail .Malformed { path: src.path.clone(), detail: "truncated Avro varint" }
+        }
+        let b = avro_read(src, at, 1)?
+        if b.is_empty() {
+            fail .Malformed { path: src.path.clone(), detail: "truncated Avro varint" }
+        }
+        at += 1
+        n = n | ((b[0] & 127).to_u64() << shift)
+        if b[0] < 128 {
+            break
+        }
+        shift += 7
+        if shift > 63 {
+            fail .Malformed { path: src.path.clone(), detail: "Avro varint is too long" }
+        }
+    }
+    avro_zigzag(n)
+}
+
+priv fn avro_read_str_src(src: AvroSrc, mut at: u64) -> str needs { std.sys.Fs } fails { Error } {
+    let raw = avro_read_bytes_src(src, mut at)?
+    lossy(raw)
+}
+
+priv fn avro_read_bytes_src(src: AvroSrc, mut at: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let n = avro_read_long_src(src, mut at)?
+    if n < 0 {
+        fail .Malformed { path: src.path.clone(), detail: "negative Avro bytes length" }
+    }
+    let len = n.to_u64()
+    if len > AVRO_MAX_STR {
+        fail .Limit { path: src.path.clone(), detail: "Avro metadata string exceeds 1 MiB" }
+    }
+    if at + len > src.size {
+        fail .Malformed { path: src.path.clone(), detail: "truncated Avro metadata bytes" }
+    }
+    let raw = avro_read(src, at, len)?
+    at += len
+    raw
+}
+
+priv fn avro_varint(mut dec: AvroDec) -> u64 fails { Error } {
+    let n: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if dec.i >= dec.data.len() {
+            fail .Malformed { path: "", detail: "truncated Avro varint" }
+        }
+        let b = dec.data[dec.i]
+        dec.i += 1
+        n = n | ((b & 127).to_u64() << shift)
+        if b < 128 {
+            return n
+        }
+        shift += 7
+        if shift > 63 {
+            fail .Malformed { path: "", detail: "Avro varint is too long" }
+        }
+    }
+}
+
+priv fn avro_zigzag(n: u64) -> i64 {
+    let half = (n >> 1).to_i64()
+    if (n & 1) == 0 {
+        half
+    } else {
+        -half - 1
+    }
+}
+
+priv fn avro_need(dec: AvroDec, n: u64) -> [u8] fails { Error } {
+    if dec.i + n > dec.data.len() {
+        fail .Malformed { path: "", detail: "truncated Avro value" }
+    }
+    dec.data[dec.i..(dec.i + n)]
+}
+
+priv fn avro_take(mut dec: AvroDec, n: u64) -> Vec<u8> fails { Error } {
+    if n > AVRO_MAX_STR {
+        fail .Limit { path: "", detail: "Avro bytes value exceeds 1 MiB" }
+    }
+    if dec.i + n > dec.data.len() {
+        fail .Malformed { path: "", detail: "truncated Avro bytes" }
+    }
+    let out = avro_slice(dec.data, dec.i, n)
+    dec.i += n
+    out
+}
+
+priv fn avro_len_bytes(mut dec: AvroDec) -> Vec<u8> fails { Error } {
+    let n = avro_zigzag(avro_varint(mut dec)?)
+    if n < 0 {
+        fail .Malformed { path: "", detail: "negative Avro bytes length" }
+    }
+    avro_take(mut dec, n.to_u64())?
+}
+
+priv fn avro_utf8(raw: Vec<u8>) -> str {
+    clip_display(lossy(raw), 80)
+}
+
+priv fn avro_f32_str(raw: Vec<u8>) -> str {
+    if raw.len() < 4 {
+        return "0"
+    }
+    wav_like_f32(raw)
+}
+
+priv fn wav_like_f32(raw: Vec<u8>) -> str {
+    // Local copy of a compact float printer so Avro does not depend on WAV internals.
+    let bits = raw[0].to_u64() | (raw[1].to_u64() << 8) | (raw[2].to_u64() << 16) | (raw[3].to_u64() << 24)
+    avro_f64_bits_str(bits, true)
+}
+
+priv fn avro_f64_str(raw: Vec<u8>) -> str {
+    if raw.len() < 8 {
+        return "0"
+    }
+    let bits = raw[0].to_u64() | (raw[1].to_u64() << 8) | (raw[2].to_u64() << 16) | (raw[3].to_u64() << 24) | (raw[4].to_u64() << 32) | (raw[5].to_u64() << 40) | (raw[6].to_u64() << 48) | (raw[7].to_u64() << 56)
+    avro_f64_bits_str(bits, false)
+}
+
+priv fn avro_f64_bits_str(bits: u64, single: bool) -> str {
+    // Decode IEEE bits to a short decimal. Preview-quality is enough for the table.
+    let sign_bit = if single { 0x80000000 } else { 0x8000000000000000 }
+    let exp_shift = if single { 23 } else { 52 }
+    let exp_mask = if single { 0xff } else { 0x7ff }
+    let frac_mask = if single { 0x7fffff } else { 0xfffffffffffff }
+    let bias = if single { 127 } else { 1023 }
+    let sign = if (bits & sign_bit) != 0 { "-" } else { "" }
+    let exp = ((bits >> exp_shift) & exp_mask).to_i64()
+    let frac = bits & frac_mask
+    if exp == 0 && frac == 0 {
+        return "0"
+    }
+    let mant = if exp == 0 { frac.to_f64() / (frac_mask + 1).to_f64() } else { 1.0 + frac.to_f64() / (frac_mask + 1).to_f64() }
+    let e = if exp == 0 { 1 - bias } else { exp - bias }
+    let v = mant * avro_pow2(e)
+    let s = sign
+    // Print a compact decimal with up to 6 fractional digits.
+    let whole = v.to_i64()
+    s.push_i64(whole)
+    let frac_part = v - whole.to_f64()
+    let scaled = (frac_part * 1_000_000.0).to_i64()
+    if scaled != 0 {
+        s.push(".")
+        let mag = if scaled < 0 { 0 - scaled } else { scaled }
+        if mag < 100000 {
+            s.push("0")
+        }
+        if mag < 10000 {
+            s.push("0")
+        }
+        if mag < 1000 {
+            s.push("0")
+        }
+        if mag < 100 {
+            s.push("0")
+        }
+        if mag < 10 {
+            s.push("0")
+        }
+        s.push_i64(mag)
+    }
+    s
+}
+
+priv fn avro_pow2(e: i64) -> f64 {
+    let v = 1.0
+    if e >= 0 {
+        let i: i64 = 0
+        while i < e && i < 64 {
+            v *= 2.0
+            i += 1
+        }
+    } else {
+        let i: i64 = 0
+        while i > e && i > -64 {
+            v /= 2.0
+            i -= 1
+        }
+    }
+    v
+}
+
+priv fn avro_read(src: AvroSrc, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if n > AVRO_MAX_BLOCK {
+        fail .Limit { path: src.path.clone(), detail: "Avro read exceeds 16 MiB cap" }
+    }
+    if src.use_mem {
+        return avro_slice(src.mem, at, n)
+    }
+    read_span(src.path, at, n)?
+}
+
+priv fn avro_copy(data: [u8]) -> Vec<u8> {
+    let mem = Vec.with_capacity(data.len())
+    for b in data {
+        mem.push(b)
+    }
+    mem
+}
+
+priv fn avro_slice(data: [u8], at: u64, n: u64) -> Vec<u8> {
+    let out = Vec.new()
+    if at >= data.len() {
+        return out
+    }
+    let end = std.num.min(data.len(), at + n)
+    for i in at..end {
+        out.push(data[i])
+    }
+    out
+}
+
+priv fn avro_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn avro_hex(data: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let s = ""
+    let n = std.num.min(data.len(), 32)
+    for i in 0..n {
+        s.push_scalar(hex.byte((data[i] >> 4).to_u64()).to_u32())
+        s.push_scalar(hex.byte((data[i] & 15).to_u64()).to_u32())
+    }
+    if data.len() > 32 {
+        s.push("...")
+    }
+    s
+}
+
+priv fn avro_i64(n: i64) -> str {
+    let s = ""
+    s.push_i64(n)
+    s
+}

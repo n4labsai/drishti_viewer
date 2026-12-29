@@ -1,0 +1,253 @@
+namespace drishti
+
+fn render_wave6(path: str, opts: Options) -> str needs { std.sys.Fs, std.sys.Host } fails { Error, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    render_path(path, opts, mut out)?
+    out.to_str()?
+}
+
+test "detects arrow avro and wav by magic and extension" {
+    assert detect("table.arrow", b"ARROW1\x00\x00", false) == .Arrow
+    assert detect("blob.bin", b"ARROW1\x00\x00rest", false) == .Arrow
+    assert detect("table.feather", b"ARROW1\x00\x00", false) == .Arrow
+    assert detect("old.feather", b"FEA1xxxx", false) == .Arrow
+    assert detect("stream.arrows", b"\xff\xff\xff\xff\x10\x00\x00\x00", false) == .Arrow
+    assert detect("table.avro", b"Obj\x01rest", false) == .Avro
+    assert detect("blob.bin", b"Obj\x01rest", false) == .Avro
+    assert detect("tone.wav", b"RIFF\x00\x00\x00\x00WAVE", false) == .Wav
+    assert detect("blob.bin", b"RIFF\x00\x00\x00\x00WAVE", false) == .Wav
+    assert detect("big.wav", b"RF64\xff\xff\xff\xffWAVE", false) == .Wav
+    assert detect("notes.arrow", b"xxxx", false) == .Arrow
+    assert detect("notes.avro", b"xxxx", false) == .Avro
+    assert detect("notes.wav", b"xxxx", false) == .Wav
+}
+
+test "detects wave 6 fixtures from disk" {
+    provide { std.sys.Host } {
+        assert detect_path("fixtures/sample.arrow")? == .Arrow
+        assert detect_path("fixtures/sample.feather")? == .Arrow
+        assert detect_path("fixtures/sample.arrows")? == .Arrow
+        assert detect_path("fixtures/sample.avro")? == .Avro
+        assert detect_path("fixtures/sample.wav")? == .Wav
+        assert detect_path("fixtures/sample_rf64.wav")? == .Wav
+    }
+}
+
+test "arrow viewer shows schema nested types dictionaries and rows" {
+    provide { std.sys.Host } {
+        let text = render_wave6("fixtures/sample.arrow", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("[arrow]")
+        assert text.contains("schema:")
+        assert text.contains("id")
+        assert text.contains("utf8")
+        assert text.contains("list")
+        assert text.contains("struct")
+        assert text.contains("dictionary")
+        assert text.contains("record batches:")
+        assert text.contains("Ada")
+        assert text.contains("Grace")
+        let feather = render_wave6("fixtures/sample.feather", Options { color: false, all: true, ..Options.defaults() })?
+        assert feather.contains("Ada")
+        let stream = render_wave6("fixtures/sample.arrows", Options { color: false, all: true, ..Options.defaults() })?
+        assert stream.contains("ipc-stream")
+        assert stream.contains("Ada")
+    }
+}
+
+test "arrow batch flag and lz4 note and feather v1 note" {
+    provide { std.sys.Host } {
+        let second = render_wave6("fixtures/sample_batches.arrow", Options { color: false, batch: 2, all: true, ..Options.defaults() })?
+        assert second.contains("Alan")
+        assert second.contains("Edsger")
+        let lz4 = render_wave6("fixtures/sample_lz4.arrow", Options { color: false, all: true, ..Options.defaults() })?
+        assert lz4.contains("schema:")
+        assert lz4.contains("lz4") || lz4.contains("compressed")
+        let v1 = render_wave6("fixtures/sample_feather_v1.feather", Options { color: false, all: true, ..Options.defaults() })?
+        assert v1.contains("Feather v1")
+    }
+}
+
+test "truncated and corrupt arrow fail softly" {
+    provide { std.sys.Host } {
+        let cut = render_wave6("fixtures/truncated.arrow", Options { color: false, all: true, ..Options.defaults() })?
+        assert cut.contains("truncated") || cut.contains("note:")
+        let bad = render_wave6("fixtures/corrupt.arrow", Options { color: false, all: true, ..Options.defaults() })?
+        assert bad.contains("note:") || bad.contains("truncated") || bad.contains("[arrow]")
+    }
+}
+
+test "avro viewer shows schema codec sync and decoded rows" {
+    provide { std.sys.Host } {
+        let text = render_wave6("fixtures/sample.avro", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("[avro]")
+        assert text.contains("codec: null")
+        assert text.contains("sync:")
+        assert text.contains("schema:")
+        assert text.contains("Person")
+        assert text.contains("Ada")
+        assert text.contains("Grace")
+        assert text.contains("RED")
+        assert text.contains("date:")
+        let defl = render_wave6("fixtures/sample_deflate.avro", Options { color: false, all: true, ..Options.defaults() })?
+        assert defl.contains("codec: deflate")
+        assert defl.contains("Ada")
+        let snap = render_wave6("fixtures/sample_snappy.avro", Options { color: false, all: true, ..Options.defaults() })?
+        assert snap.contains("codec: snappy")
+        assert snap.contains("Ada") || snap.contains("note:")
+    }
+}
+
+test "truncated and corrupt avro fail softly" {
+    provide { std.sys.Host } {
+        let cut = ""
+        try {
+            cut = render_wave6("fixtures/truncated.avro", Options { color: false, all: true, ..Options.defaults() })?
+        } catch {
+            Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                cut = detail
+            },
+            Error.Missing { path } => {
+                cut = path
+            },
+            std.Malformed { .. } => {
+                cut = "Avro truncated"
+            }
+        }
+        assert cut.contains("Avro") || cut.contains("truncated") || cut.contains("note:") || cut.contains("[avro]")
+        let bad = ""
+        try {
+            bad = render_wave6("fixtures/corrupt.avro", Options { color: false, all: true, ..Options.defaults() })?
+        } catch {
+            Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                bad = detail
+            },
+            Error.Missing { path } => {
+                bad = path
+            },
+            std.Malformed { .. } => {
+                bad = "Avro"
+            }
+        }
+        assert bad.contains("Avro") || bad.contains("note:") || bad.contains("truncated") || bad.contains("[avro]")
+        let mal = ""
+        try {
+            mal = render_wave6("fixtures/malformed.avro", Options { color: false, all: true, ..Options.defaults() })?
+        } catch {
+            Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                mal = detail
+            },
+            Error.Missing { path } => {
+                mal = path
+            },
+            std.Malformed { .. } => {
+                mal = "Avro"
+            }
+        }
+        assert mal.contains("Avro") || mal.contains("note:") || mal.contains("truncated") || mal.contains("sync") || mal.contains("[avro]")
+    }
+}
+
+test "wav viewer shows format tags duration and waveform" {
+    provide { std.sys.Host } {
+        let text = render_wave6("fixtures/sample.wav", Options { color: false, all: true, width: 40, ..Options.defaults() })?
+        assert text.contains("[wav]")
+        assert text.contains("PCM")
+        assert text.contains("channels: 1")
+        assert text.contains("sample rate: 8000")
+        assert text.contains("bit depth: 16")
+        assert text.contains("duration:")
+        assert text.contains("INAM=Drishti tone")
+        assert text.contains("IART=N4 Labs")
+        assert text.contains("cue chunk")
+        assert text.contains("waveform:")
+        let stereo = render_wave6("fixtures/sample_stereo.wav", Options { color: false, all: true, ..Options.defaults() })?
+        assert stereo.contains("channels: 2")
+        let flt = render_wave6("fixtures/sample_float.wav", Options { color: false, all: true, ..Options.defaults() })?
+        assert flt.contains("IEEE float")
+        let rf64 = render_wave6("fixtures/sample_rf64.wav", Options { color: false, all: true, ..Options.defaults() })?
+        assert rf64.contains("RF64")
+    }
+}
+
+test "truncated wav fails softly with a note or error" {
+    provide { std.sys.Host } {
+        let cut = ""
+        try {
+            cut = render_wave6("fixtures/truncated.wav", Options { color: false, all: true, ..Options.defaults() })?
+        } catch {
+            Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                cut = detail
+            },
+            Error.Missing { path } => {
+                cut = path
+            },
+            std.Malformed { .. } => {
+                cut = "WAV truncated"
+            }
+        }
+        assert cut.contains("WAV") || cut.contains("wav") || cut.contains("truncated") || cut.contains("note:")
+        let bad = ""
+        try {
+            bad = render_wave6("fixtures/corrupt.wav", Options { color: false, all: true, ..Options.defaults() })?
+        } catch {
+            Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                bad = detail
+            },
+            Error.Missing { path } => {
+                bad = path
+            },
+            std.Malformed { .. } => {
+                bad = "WAV"
+            }
+        }
+        assert bad.contains("WAV") || bad.contains("wav") || bad.contains("truncated") || bad.contains("note:") || bad.contains("fmt")
+    }
+}
+
+test "wave 6 preview budgets stop early" {
+    provide { std.sys.Host } {
+        let arrow = render_wave6("fixtures/sample.arrow", Options { color: false, lines: 2, all: false, ..Options.defaults() })?
+        assert arrow.contains("Ada")
+        assert !arrow.contains("Edsger") || arrow.contains("more rows")
+        let avro = render_wave6("fixtures/sample.avro", Options { color: false, lines: 1, all: false, ..Options.defaults() })?
+        assert avro.contains("Ada")
+        assert avro.contains("more rows")
+    }
+}
+
+test "gui badges cover arrow avro and wav" {
+    assert gui_badge(.Arrow, false) == "ARRW"
+    assert gui_badge(.Avro, false) == "AVRO"
+    assert gui_badge(.Wav, false) == "WAV"
+    assert gui_badge_for_path("fixtures/sample.arrow", .Arrow, false) == "ARRW"
+    assert gui_badge_for_path("fixtures/sample.feather", .Arrow, false) == "FTHR"
+    assert gui_badge_for_path("fixtures/sample.avro", .Avro, false) == "AVRO"
+    assert gui_badge_for_path("fixtures/sample.wav", .Wav, false) == "WAV"
+}
+
+test "fuzz-ish truncation of wave 6 fixtures does not crash" {
+    provide { std.sys.Host } {
+        let paths = ["fixtures/sample.arrow", "fixtures/sample.avro", "fixtures/sample.wav"]
+        for path in paths {
+            let data = read_all(path)?
+            let n = std.num.min(data.len(), 24)
+            let i: u64 = 0
+            while i < n {
+                let cut = data[0..i]
+                let kind = detect(path, cut, false)
+                let out = std.bytes.Bytes.new()
+                try {
+                    render_bytes(path, cut, kind, Options { color: false, all: true, ..Options.defaults() }, mut out)?
+                } catch {
+                    Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                        assert detail.len() < 1_000_000
+                    },
+                    Error.Missing { path: missing } => {
+                        assert !missing.is_empty()
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+}

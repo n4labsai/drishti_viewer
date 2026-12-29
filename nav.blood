@@ -433,6 +433,7 @@ priv fn clone_opts(o: Options) -> Options {
         depth: o.depth,
         stream: o.stream,
         table: o.table.clone(),
+        batch: o.batch,
     }
 }
 

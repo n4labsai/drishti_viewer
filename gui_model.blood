@@ -72,6 +72,11 @@ pub fn gui_badge_for_path(path: str, kind: Kind, is_dir: bool) -> str {
         "sqlite3" => "SQLI",
         "db" => "SQLI",
         "parquet" => "PARQ",
+        "arrow" => "ARRW",
+        "arrows" => "ARRW",
+        "feather" => "FTHR",
+        "avro" => "AVRO",
+        "wav" => "WAV",
         "xsd" => "XML",
         "xsl" => "XML",
         "xslt" => "XML",
@@ -115,6 +120,9 @@ pub fn gui_badge(kind: Kind, is_dir: bool) -> str {
         .Ini => "INI",
         .Sqlite => "SQLI",
         .Parquet => "PARQ",
+        .Arrow => "ARRW",
+        .Avro => "AVRO",
+        .Wav => "WAV",
     }
 }
 
@@ -415,6 +423,21 @@ priv fn gui_read_doc(path: str, part: u64) -> GuiDoc needs { std.sys.Fs, std.sys
     }
     let text = out.to_str() ?? lossy(out.view_of())
     doc.lines = gui_drop_cli_header(move gui_parse_ansi(text))
+    if kind is .Wav {
+        try {
+            let raster = wav_gui_raster(path, 320, 96)?
+            doc.image_w = raster.0
+            doc.image_h = raster.1
+            doc.pixels = raster.2
+        } catch {
+            Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                doc.error = detail
+            },
+            Error.Missing { path: missing } => {
+                doc.error = missing
+            }
+        }
+    }
     doc.render_ns = std.perf.now_ns() - t0
     doc
 }
@@ -472,6 +495,7 @@ priv fn gui_view_opts(kind: Kind, parts: Vec<str>, part: u64) -> Options {
         depth: 0,
         stream: false,
         table,
+        batch: 0,
     }
 }
 

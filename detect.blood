@@ -56,6 +56,18 @@ priv fn magic_kind(prefix: [u8]) -> Option<Kind> {
     if starts_with_bytes(prefix, b"PAR1") {
         return .Some(.Parquet)
     }
+    if starts_with_bytes(prefix, b"ARROW1") || starts_with_bytes(prefix, b"FEA1") {
+        return .Some(.Arrow)
+    }
+    if prefix.len() >= 4 && prefix[0] == 0xff && prefix[1] == 0xff && prefix[2] == 0xff && prefix[3] == 0xff {
+        return .Some(.Arrow)
+    }
+    if starts_with_bytes(prefix, b"Obj\x01") {
+        return .Some(.Avro)
+    }
+    if starts_with_bytes(prefix, b"RF64") && bytes_eq_at(prefix, 8, b"WAVE") {
+        return .Some(.Wav)
+    }
     if looks_rtf(prefix) {
         return .Some(.Rtf)
     }
@@ -66,7 +78,7 @@ priv fn magic_kind(prefix: [u8]) -> Option<Kind> {
         return .Some(.Audio)
     }
     if starts_with_bytes(prefix, b"RIFF") && bytes_eq_at(prefix, 8, b"WAVE") {
-        return .Some(.Audio)
+        return .Some(.Wav)
     }
     if bytes_eq_at(prefix, 4, b"ftyp") {
         return .Some(ftyp_kind(prefix))
@@ -295,6 +307,10 @@ priv fn kind_from_ext(ext: str) -> Option<Kind> {
         "sqlite3" => .Some(.Sqlite),
         "db" => .Some(.Sqlite),
         "parquet" => .Some(.Parquet),
+        "arrow" => .Some(.Arrow),
+        "arrows" => .Some(.Arrow),
+        "feather" => .Some(.Arrow),
+        "avro" => .Some(.Avro),
         "yaml" => .Some(.Yaml),
         "yml" => .Some(.Yaml),
         "xml" => .Some(.Xml),
@@ -330,7 +346,7 @@ priv fn kind_from_ext(ext: str) -> Option<Kind> {
         "odp" => .Some(.Odp),
         "epub" => .Some(.Epub),
         "mp3" => .Some(.Audio),
-        "wav" => .Some(.Audio),
+        "wav" => .Some(.Wav),
         "flac" => .Some(.Audio),
         "ogg" => .Some(.Audio),
         "m4a" => .Some(.Audio),

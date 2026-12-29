@@ -88,6 +88,62 @@ def write_large_parquet(path: Path, n: int = 1_000_000) -> None:
     writer.close()
 
 
+def write_large_arrow(path: Path, n: int = 200_000) -> None:
+    import pyarrow as pa
+    import pyarrow.ipc as ipc
+
+    schema = pa.schema([("id", pa.int32()), ("name", pa.string()), ("ok", pa.bool_())])
+    with ipc.new_file(path, schema) as writer:
+        step = 50_000
+        for start in range(0, n, step):
+            count = min(step, n - start)
+            table = pa.table(
+                {
+                    "id": pa.array(range(start, start + count), type=pa.int32()),
+                    "name": pa.array([f"row-{i}" for i in range(start, start + count)]),
+                    "ok": pa.array([i % 2 == 0 for i in range(start, start + count)]),
+                }
+            )
+            writer.write_table(table)
+
+
+def write_large_avro(path: Path, n: int = 200_000) -> None:
+    import fastavro
+
+    schema = fastavro.parse_schema(
+        {
+            "type": "record",
+            "name": "Row",
+            "fields": [
+                {"name": "id", "type": "int"},
+                {"name": "name", "type": "string"},
+                {"name": "ok", "type": "boolean"},
+            ],
+        }
+    )
+    records = ({"id": i, "name": f"row-{i}", "ok": i % 2 == 0} for i in range(n))
+    with path.open("wb") as fh:
+        fastavro.writer(fh, schema, records, codec="null")
+
+
+def write_large_wav(path: Path, seconds: int = 30, rate: int = 44100) -> None:
+    import math
+    import struct
+    import wave
+
+    n = seconds * rate
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        frames = bytearray()
+        for i in range(n):
+            left = int(12000 * math.sin(2 * math.pi * 440 * i / rate))
+            right = int(8000 * math.sin(2 * math.pi * 660 * i / rate))
+            frames += struct.pack("<hh", left, right)
+        wf.writeframes(bytes(frames))
+
+
 def median_ms(cmd: list[str], runs: int) -> float | None:
     times: list[float] = []
     for _ in range(runs):
@@ -117,7 +173,10 @@ def measure(cmd: list[str], runs: int) -> dict[str, float] | None:
             elapsed = (time.perf_counter() - start) * 1000.0
             if proc.returncode != 0:
                 return None
-            parts = proc.stderr.strip().split()
+            lines = [ln for ln in proc.stderr.strip().splitlines() if ln.strip()]
+            if not lines:
+                return None
+            parts = lines[-1].split()
             if len(parts) < 3:
                 return None
             walls.append(elapsed)
@@ -285,11 +344,113 @@ def print_wave5(args: argparse.Namespace) -> None:
             )
 
 
+def print_wave6(args: argparse.Namespace) -> None:
+    arrow_path = args.out / "large.arrow"
+    avro_path = args.out / "large.avro"
+    wav_path = args.out / "large.wav"
+    try:
+        write_large_arrow(arrow_path)
+    except Exception as exc:  # pragma: no cover - optional pyarrow
+        print(f"arrow generation skipped: {exc}", file=sys.stderr)
+        arrow_path = None
+    try:
+        write_large_avro(avro_path)
+    except Exception as exc:  # pragma: no cover - optional fastavro
+        print(f"avro generation skipped: {exc}", file=sys.stderr)
+        avro_path = None
+    write_large_wav(wav_path)
+
+    jobs: list[tuple[str, list[str]]] = [
+        ("drishti large.wav", [str(DRISHTI), "--plain", str(wav_path)]),
+        (
+            "python3 wave large.wav",
+            [
+                sys.executable,
+                "-c",
+                "import sys,wave; w=wave.open(sys.argv[1]); print(w.getparams())",
+                str(wav_path),
+            ],
+        ),
+    ]
+    if tool_exists("ffprobe"):
+        jobs.append(("ffprobe large.wav", ["ffprobe", "-hide_banner", str(wav_path)]))
+    if tool_exists("soxi"):
+        jobs.append(("soxi large.wav", ["soxi", str(wav_path)]))
+    if tool_exists("mediainfo"):
+        jobs.append(("mediainfo large.wav", ["mediainfo", str(wav_path)]))
+    if arrow_path is not None:
+        jobs.extend(
+            [
+                ("drishti large.arrow", [str(DRISHTI), "--plain", str(arrow_path)]),
+                ("drishti large.arrow --all", [str(DRISHTI), "--all", "--plain", str(arrow_path)]),
+                (
+                    "python3 pyarrow first 20",
+                    [
+                        sys.executable,
+                        "-c",
+                        "import sys,pyarrow.ipc as ipc; r=ipc.open_file(sys.argv[1]); print(r.get_batch(0).slice(0,20).to_pydict())",
+                        str(arrow_path),
+                    ],
+                ),
+            ]
+        )
+        try:
+            import duckdb  # noqa: F401
+
+            jobs.append(
+                (
+                    "python3 duckdb arrow preview",
+                    [
+                        sys.executable,
+                        "-c",
+                        "import sys,duckdb; duckdb.sql(f\"select * from '{sys.argv[1]}' limit 20\").fetchall()",
+                        str(arrow_path),
+                    ],
+                )
+            )
+        except Exception:
+            pass
+    if avro_path is not None:
+        jobs.extend(
+            [
+                ("drishti large.avro", [str(DRISHTI), "--plain", str(avro_path)]),
+                ("drishti large.avro --all", [str(DRISHTI), "--all", "--plain", str(avro_path)]),
+                (
+                    "python3 fastavro first 20",
+                    [
+                        sys.executable,
+                        "-c",
+                        "import sys,fastavro; r=fastavro.reader(open(sys.argv[1],'rb')); print([next(r) for _ in range(20)])",
+                        str(avro_path),
+                    ],
+                ),
+            ]
+        )
+        if tool_exists("avro-tools"):
+            jobs.append(("avro-tools tojson large.avro", ["avro-tools", "tojson", str(avro_path)]))
+
+    if arrow_path is not None:
+        print(f"arrow {arrow_path.stat().st_size} bytes")
+    if avro_path is not None:
+        print(f"avro {avro_path.stat().st_size} bytes")
+    print(f"wav {wav_path.stat().st_size} bytes")
+    print("| Command | Wall ms | CPU ms | Peak RSS MiB |")
+    print("| --- | --- | --- | --- |")
+    for label, cmd in jobs:
+        got = measure(cmd, args.runs)
+        if got is None:
+            print(f"| `{label}` | failed | failed | failed |")
+        else:
+            print(
+                f"| `{label}` | {got['wall_ms']:.2f} | {got['cpu_ms']:.2f} | {got['rss_mib']:.2f} |"
+            )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--out", type=Path, default=Path("/tmp/drishti-wave5-bench"))
-    parser.add_argument("--wave", choices=["4", "5", "all"], default="all")
+    parser.add_argument("--wave", choices=["4", "5", "6", "all"], default="all")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
@@ -301,6 +462,8 @@ def main() -> int:
         print_wave4(args)
     if args.wave in ("5", "all"):
         print_wave5(args)
+    if args.wave in ("6", "all"):
+        print_wave6(args)
     return 0
 
 

@@ -1,0 +1,1375 @@
+namespace drishti
+
+const AR_MAX_DEPTH: u64 = 32
+const AR_MAX_FIELDS: u64 = 512
+const AR_MAX_FOOTER: u64 = 16_777_216
+const AR_MAX_META: u64 = 16_777_216
+const AR_MAX_BODY: u64 = 16_777_216
+const AR_MAX_BATCHES: u64 = 100_000
+
+struct ArSrc {
+    path: str
+    mem: Vec<u8>
+    size: u64
+    use_mem: bool
+}
+
+struct ArField {
+    name: str
+    type_name: str
+    nullable: bool
+    dict_id: i64
+    kids: Vec<u64>
+    depth: u64
+}
+
+@derive(Copy)
+struct ArBlock {
+    offset: u64
+    meta: u64
+    body: u64
+}
+
+@derive(Copy)
+struct ArBuf {
+    offset: u64
+    length: u64
+}
+
+@derive(Copy)
+struct ArNode {
+    length: i64
+    nulls: i64
+}
+
+struct ArBatch {
+    length: i64
+    nodes: Vec<ArNode>
+    buffers: Vec<ArBuf>
+    compressed: bool
+    codec: str
+}
+
+struct ArDict {
+    id: i64
+    values: Vec<str>
+}
+
+pub fn render_arrow_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let st = stat_path(path)?
+    let src = ArSrc { path: path.clone(), mem: [], size: st.len, use_mem: false }
+    render_arrow_src(src, opts, mut out)?
+}
+
+pub fn render_arrow_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let mem = ar_copy(data)
+    let src = ArSrc { path: path.clone(), mem, size: data.len(), use_mem: true }
+    render_arrow_src(src, opts, mut out)?
+}
+
+priv fn render_arrow_src(src: ArSrc, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if src.size < 6 {
+        fail .Malformed { path: src.path.clone(), detail: "truncated Arrow file" }
+    }
+    let head = ar_read(src, 0, std.num.min(src.size, 8))?
+    if starts_with_bytes(head, b"FEA1") {
+        if !opts.plain {
+            header_line(mut out, src.path, .Arrow, human_size(src.size), opts.color)
+        }
+        out.push_str("note: Feather v1 (FEA1) is not decoded; convert to Feather v2 / Arrow IPC\n")
+        return
+    }
+    if starts_with_bytes(head, b"ARROW1") {
+        render_arrow_file(src, opts, mut out)?
+        return
+    }
+    if head.len() >= 4 && head[0] == 0xff && head[1] == 0xff && head[2] == 0xff && head[3] == 0xff {
+        render_arrow_stream(src, opts, mut out)?
+        return
+    }
+    fail .Malformed { path: src.path.clone(), detail: "not an Arrow IPC file: missing ARROW1 magic or stream continuation" }
+}
+
+priv fn render_arrow_file(src: ArSrc, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if src.size < 14 {
+        if !opts.plain {
+            header_line(mut out, src.path, .Arrow, human_size(src.size), opts.color)
+        }
+        out.push_str("note: truncated Arrow file: missing footer\n")
+        return
+    }
+    let tail = ar_read(src, src.size - 10, 10)?
+    if tail.len() < 10 || tail[4] != 'A' || tail[5] != 'R' || tail[6] != 'R' || tail[7] != 'O' || tail[8] != 'W' || tail[9] != '1' {
+        if !opts.plain {
+            header_line(mut out, src.path, .Arrow, human_size(src.size), opts.color)
+        }
+        out.push_str("note: truncated Arrow file: missing ARROW1 footer magic\n")
+        return
+    }
+    let footer_len = ar_le32(tail, 0)
+    if footer_len == 0 || footer_len > AR_MAX_FOOTER || footer_len + 10 > src.size {
+        if !opts.plain {
+            header_line(mut out, src.path, .Arrow, human_size(src.size), opts.color)
+        }
+        out.push_str("note: Arrow footer length is invalid or truncated\n")
+        return
+    }
+    let footer_at = src.size - 10 - footer_len
+    let footer = ar_read(src, footer_at, footer_len)?
+    try {
+        let parsed = ar_parse_footer(src.path, footer)?
+        let dicts = ar_fill_dicts(src, footer, false)?
+        ar_write_view(src, parsed.0, parsed.1, dicts, parsed.3, false, opts, mut out)?
+    } catch {
+        Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+            if !opts.plain {
+                header_line(mut out, src.path, .Arrow, human_size(src.size), opts.color)
+            }
+            out.push_str("note: ")
+            out.push_str(detail)
+            out.push_byte('\n')
+        },
+        Error.Missing { path } => {
+            if !opts.plain {
+                header_line(mut out, src.path, .Arrow, human_size(src.size), opts.color)
+            }
+            out.push_str("note: ")
+            out.push_str(path)
+            out.push_byte('\n')
+        }
+    }
+}
+
+priv fn render_arrow_stream(src: ArSrc, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let at: u64 = 0
+    let fields = Vec.new()
+    let batches = Vec.new()
+    let dicts = Vec.new()
+    let note = ""
+    let endian = "little"
+    while at + 8 <= src.size && batches.len() < AR_MAX_BATCHES {
+        let mark = ar_read(src, at, 8)?
+        if mark.len() < 8 {
+            note = "truncated Arrow stream header"
+            break
+        }
+        let mut_meta = ar_le32(mark, 0)
+        let mut_at = at
+        if mut_meta == 0xffffffff {
+            mut_meta = ar_le32(mark, 4)
+            mut_at += 8
+        } else {
+            mut_at += 4
+        }
+        if mut_meta == 0 {
+            break
+        }
+        if mut_meta > AR_MAX_META || mut_at + mut_meta > src.size {
+            note = "truncated Arrow stream metadata"
+            break
+        }
+        let meta = ar_read(src, mut_at, mut_meta)?
+        let padded = ar_align8(mut_meta)
+        let body_at = mut_at + padded
+        try {
+            let msg = ar_parse_message(src.path, meta)?
+            if msg.0 == 1 {
+                let schema = ar_parse_schema_table(src.path, meta, msg.3)?
+                fields = schema.0
+                endian = schema.1
+            } else {
+                if msg.0 == 2 {
+                    let dict = ar_read_dict(src, meta, msg, body_at)?
+                    dicts.push(dict)
+                } else {
+                    if msg.0 == 3 {
+                        let batch = ar_parse_batch(src.path, meta, msg.3)?
+                        batches.push(ArBlock { offset: at, meta: mut_meta, body: msg.1 })
+                        if body_at + msg.1 > src.size {
+                            note = "truncated Arrow stream body"
+                            break
+                        }
+                        let _ = batch
+                    }
+                }
+            }
+            at = body_at + ar_align8(msg.1)
+        } catch {
+            Error.Malformed { detail, .. } | Error.Limit { detail, .. } => {
+                note = detail.clone()
+                break
+            },
+            Error.Io { detail, .. } => {
+                note = detail.clone()
+                break
+            },
+            Error.Missing { path } => {
+                note = path.clone()
+                break
+            }
+        }
+    }
+    ar_write_view(src, fields, batches, dicts, endian, true, opts, mut out)?
+    if !note.is_empty() {
+        out.push_str("note: ")
+        out.push_str(note)
+        out.push_byte('\n')
+    }
+}
+
+priv fn ar_write_view(src: ArSrc, fields: Vec<ArField>, batches: Vec<ArBlock>, dicts: Vec<ArDict>, endian: str, stream: bool, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if !opts.plain {
+        let extra = human_size(src.size)
+        extra.push("  ")
+        extra.push_u64(batches.len())
+        extra.push(" batches")
+        header_line(mut out, src.path, .Arrow, extra, opts.color)
+    }
+    out.push_str("container: ")
+    out.push_str(if stream { "ipc-stream" } else { "ipc-file" })
+    out.push_str("\nendianness: ")
+    out.push_str(endian)
+    out.push_str("\nrecord batches: ")
+    out.push_str(push_u64_str(batches.len()))
+    out.push_str("\ndictionaries: ")
+    out.push_str(push_u64_str(dicts.len()))
+    out.push_byte('\n')
+    out.push_str("schema:\n")
+    ar_write_schema(fields, mut out)
+    let i: u64 = 0
+    while i < batches.len() {
+        let rows = ar_batch_rows(src, batches[i], stream)?
+        out.push_str("batch ")
+        out.push_str(push_u64_str(i))
+        out.push_str(": ")
+        out.push_str(ar_i64(rows))
+        out.push_str(" rows\n")
+        i += 1
+        if !opts.all && i >= 8 && i < batches.len() {
+            out.push_str("... more batches (pass --all)\n")
+            break
+        }
+    }
+    if batches.is_empty() {
+        out.push_str("(no record batches)\n")
+        return
+    }
+    let want = if opts.batch == 0 { 1 } else { opts.batch }
+    if want == 0 || want > batches.len() {
+        out.push_str("note: --batch is out of range\n")
+        return
+    }
+    ar_preview_batch(src, fields.clone(), batches[want - 1], dicts.clone(), stream, opts, mut out)?
+}
+
+priv fn ar_preview_batch(src: ArSrc, move fields: Vec<ArField>, block: ArBlock, move dicts: Vec<ArDict>, stream: bool, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let loaded = ar_load_batch(src, block, stream)?
+    let batch = loaded.0
+    let body = loaded.1
+    if batch.compressed {
+        out.push_str("note: record batch body is ")
+        out.push_str(batch.codec)
+        out.push_str("-compressed; no codec is available, metadata and schema are shown above\n")
+        return
+    }
+    let cap = if opts.all { 100_000 } else { if opts.lines == 0 { 200 } else { opts.lines } }
+    let rows_n = if batch.length < 0 { 0 } else { batch.length.to_u64() }
+    let show = if cap > 0 && rows_n > cap { cap } else { rows_n }
+    let tops = ar_top_fields(fields)
+    let table = Table.new()
+    for f in tops {
+        table.headers.push(f.name.clone())
+    }
+    let walk = ArWalk { fields, batch, body: move body, dicts, node: 0, buf: 0 }
+    // Decode column-wise by walking buffers in schema order.
+    let columns = Vec.new()
+    let c: u64 = 0
+    while c < tops.len() {
+        try {
+            columns.push(ar_decode_column(mut walk, tops[c], show)?)
+        } catch {
+            Error.Malformed { detail, .. } | Error.Limit { detail, .. } => {
+                out.push_str("note: ")
+                out.push_str(detail)
+                out.push_byte('\n')
+                let empty = Vec.new()
+                columns.push(empty)
+            },
+            Error.Io { detail, .. } => {
+                out.push_str("note: ")
+                out.push_str(detail)
+                out.push_byte('\n')
+                columns.push([])
+            },
+            Error.Missing { path } => {
+                out.push_str("note: ")
+                out.push_str(path)
+                out.push_byte('\n')
+                columns.push([])
+            }
+        }
+        c += 1
+    }
+    let r: u64 = 0
+    while r < show {
+        let row = Vec.new()
+        for col in columns {
+            if r < col.len() {
+                row.push(col[r].clone())
+            } else {
+                row.push("")
+            }
+        }
+        table.rows.push(row)
+        r += 1
+    }
+    table.more = rows_n > show
+    out.push_byte('\n')
+    render_table(table, 0, mut out)
+}
+
+struct ArWalk {
+    fields: Vec<ArField>
+    batch: ArBatch
+    body: Vec<u8>
+    dicts: Vec<ArDict>
+    node: u64
+    buf: u64
+}
+
+priv fn ar_decode_column(mut walk: ArWalk, field: ArField, cap: u64) -> Vec<str> fails { Error } {
+    ar_decode_field(mut walk, field, cap, 0)?
+}
+
+priv fn ar_decode_field(mut walk: ArWalk, field: ArField, cap: u64, depth: u64) -> Vec<str> fails { Error } {
+    if depth >= AR_MAX_DEPTH {
+        fail .Limit { path: "", detail: "Arrow field nesting deeper than 32" }
+    }
+    if walk.node >= walk.batch.nodes.len() {
+        fail .Malformed { path: "", detail: "Arrow field node list is truncated" }
+    }
+    let node = walk.batch.nodes[walk.node]
+    walk.node += 1
+    let n = if node.length < 0 { 0 } else { node.length.to_u64() }
+    let take = if cap > 0 && n > cap { cap } else { n }
+    if field.dict_id >= 0 {
+        let idx = ar_decode_ints(mut walk, take, true)?
+        return ar_apply_dict(walk.dicts, field.dict_id, idx)
+    }
+    if field.type_name.starts_with("struct") {
+        let valid = ar_take_buf(mut walk)?
+        let cols = Vec.new()
+        for kid_i in field.kids {
+            if kid_i < walk.fields.len() {
+                cols.push(ar_decode_field(mut walk, walk.fields[kid_i], cap, depth + 1)?)
+            }
+        }
+        let out = Vec.new()
+        let r: u64 = 0
+        while r < take {
+            if !ar_valid(walk.body, valid, r) {
+                out.push("null")
+            } else {
+                let cell = "{"
+                let k: u64 = 0
+                while k < cols.len() {
+                    if k > 0 {
+                        cell.push(", ")
+                    }
+                    if k < field.kids.len() && field.kids[k] < walk.fields.len() {
+                        cell.push(walk.fields[field.kids[k]].name.clone())
+                        cell.push(": ")
+                    }
+                    if r < cols[k].len() {
+                        cell.push(cols[k][r].clone())
+                    }
+                    k += 1
+                }
+                cell.push("}")
+                out.push(cell)
+            }
+            r += 1
+        }
+        return out
+    }
+    if field.type_name.starts_with("list") {
+        let valid = ar_take_buf(mut walk)?
+        let offs = ar_take_buf(mut walk)?
+        let child = if field.kids.is_empty() || field.kids[0] >= walk.fields.len() {
+            []
+        } else {
+            ar_decode_field(mut walk, walk.fields[field.kids[0]], 100_000, depth + 1)?
+        }
+        let out = Vec.new()
+        let r: u64 = 0
+        while r < take {
+            if !ar_valid(walk.body, valid, r) {
+                out.push("null")
+            } else {
+                let a = ar_offset32(walk.body, offs, r)
+                let b = ar_offset32(walk.body, offs, r + 1)
+                let cell = "["
+                let i = a
+                let first = true
+                while i < b && i < child.len() {
+                    if !first {
+                        cell.push(", ")
+                    }
+                    cell.push(child[i].clone())
+                    first = false
+                    i += 1
+                    if i > a + 16 {
+                        cell.push(", ...")
+                        break
+                    }
+                }
+                cell.push("]")
+                out.push(cell)
+            }
+            r += 1
+        }
+        return out
+    }
+    if field.type_name == "utf8" || field.type_name == "binary" || field.type_name == "large_utf8" || field.type_name == "large_binary" {
+        return ar_decode_var(mut walk, take, field.type_name.starts_with("large"))?
+    }
+    if field.type_name == "bool" {
+        return ar_decode_bool(mut walk, take)?
+    }
+    if field.type_name.starts_with("int") || field.type_name.starts_with("uint") || field.type_name.starts_with("date") || field.type_name.starts_with("time") || field.type_name.starts_with("timestamp") {
+        return ar_decode_ints(mut walk, take, false)?
+    }
+    if field.type_name.starts_with("float") || field.type_name == "double" || field.type_name == "halffloat" {
+        return ar_decode_floats(mut walk, take, field.type_name)?
+    }
+    // Skip remaining buffers for this field and children.
+    let _ = ar_take_buf(mut walk)?
+    if field.type_name != "null" {
+        let _ = ar_take_buf(mut walk)?
+    }
+    for kid_i in field.kids {
+        if kid_i < walk.fields.len() {
+            let _ = ar_decode_field(mut walk, walk.fields[kid_i], 0, depth + 1)?
+        }
+    }
+    let out = Vec.new()
+    let r: u64 = 0
+    while r < take {
+        out.push(field.type_name.clone())
+        r += 1
+    }
+    out
+}
+
+priv fn ar_decode_ints(mut walk: ArWalk, take: u64, dict_index: bool) -> Vec<str> fails { Error } {
+    let valid = ar_take_buf(mut walk)?
+    let data = ar_take_buf(mut walk)?
+    let width = if data.length == 0 || take == 0 { 4 } else { std.num.max(1, data.length / std.num.max(1, walk.batch.nodes[walk.node - 1].length.to_u64())) }
+    let w = if width > 8 { 8 } else { width }
+    let out = Vec.new()
+    let r: u64 = 0
+    while r < take {
+        if !dict_index && !ar_valid(walk.body, valid, r) {
+            out.push("null")
+        } else {
+            if !ar_valid(walk.body, valid, r) && dict_index {
+                out.push("null")
+            } else {
+                out.push(ar_i64(ar_int_at(walk.body, data, r, w)))
+            }
+        }
+        r += 1
+    }
+    out
+}
+
+priv fn ar_decode_floats(mut walk: ArWalk, take: u64, type_name: str) -> Vec<str> fails { Error } {
+    let valid = ar_take_buf(mut walk)?
+    let data = ar_take_buf(mut walk)?
+    let out = Vec.new()
+    let r: u64 = 0
+    while r < take {
+        if !ar_valid(walk.body, valid, r) {
+            out.push("null")
+        } else {
+            if type_name == "float" {
+                out.push(ar_f32_at(walk.body, data, r))
+            } else {
+                out.push(ar_f64_at(walk.body, data, r))
+            }
+        }
+        r += 1
+    }
+    out
+}
+
+priv fn ar_decode_bool(mut walk: ArWalk, take: u64) -> Vec<str> fails { Error } {
+    let valid = ar_take_buf(mut walk)?
+    let data = ar_take_buf(mut walk)?
+    let out = Vec.new()
+    let r: u64 = 0
+    while r < take {
+        if !ar_valid(walk.body, valid, r) {
+            out.push("null")
+        } else {
+            if ar_bit(walk.body, data, r) {
+                out.push("true")
+            } else {
+                out.push("false")
+            }
+        }
+        r += 1
+    }
+    out
+}
+
+priv fn ar_decode_var(mut walk: ArWalk, take: u64, large: bool) -> Vec<str> fails { Error } {
+    let valid = ar_take_buf(mut walk)?
+    let offs = ar_take_buf(mut walk)?
+    let data = ar_take_buf(mut walk)?
+    let out = Vec.new()
+    let r: u64 = 0
+    while r < take {
+        if !ar_valid(walk.body, valid, r) {
+            out.push("null")
+        } else {
+            let a = if large { ar_offset64(walk.body, offs, r) } else { ar_offset32(walk.body, offs, r) }
+            let b = if large { ar_offset64(walk.body, offs, r + 1) } else { ar_offset32(walk.body, offs, r + 1) }
+            out.push(ar_bytes_cell(walk.body, data, a, b))
+        }
+        r += 1
+    }
+    out
+}
+
+priv fn ar_apply_dict(dicts: Vec<ArDict>, id: i64, idx: Vec<str>) -> Vec<str> {
+    let values: Vec<str> = Vec.new()
+    for d in dicts {
+        if d.id == id {
+            values = d.values.clone()
+            break
+        }
+    }
+    let out = Vec.new()
+    for s in idx {
+        if s == "null" {
+            out.push("null")
+        } else {
+            let n = std.num.parse_i64(s) ?? -1
+            if n < 0 || n.to_u64() >= values.len() {
+                out.push(s.clone())
+            } else {
+                out.push(values[n.to_u64()].clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn ar_top_fields(fields: Vec<ArField>) -> Vec<ArField> {
+    let tops = Vec.new()
+    for f in fields {
+        if f.depth == 0 {
+            tops.push(f.clone())
+        }
+    }
+    tops
+}
+
+priv fn ar_write_schema(fields: Vec<ArField>, mut out: std.bytes.Bytes) {
+    for f in fields {
+        write_indent_n(f.depth + 1, mut out)
+        out.push_str(f.name)
+        out.push_str("  ")
+        out.push_str(f.type_name)
+        if f.nullable {
+            out.push_str("  nullable")
+        }
+        if f.dict_id >= 0 {
+            out.push_str("  dictionary=")
+            out.push_str(ar_i64(f.dict_id))
+        }
+        out.push_byte('\n')
+    }
+}
+
+priv fn ar_parse_footer(path: str, footer: [u8]) -> (Vec<ArField>, Vec<ArBlock>, Vec<ArDict>, str) fails { Error } {
+    let root = fb_root(path, footer)?
+    let schema_off = fb_table_field(path, footer, root, 1)?
+    let schema = if schema_off is .Some(off) {
+        ar_parse_schema_table(path, footer, off)?
+    } else {
+        (Vec.new<ArField>(), "little")
+    }
+    let dict_blocks = fb_blocks(path, footer, root, 2)?
+    let rec_blocks = fb_blocks(path, footer, root, 3)?
+    let dicts: Vec<ArDict> = Vec.new()
+    // Dictionary values are filled later if bodies are uncompressed; keep ids from schema.
+    let _ = dict_blocks
+    (schema.0, rec_blocks, dicts, schema.1)
+}
+
+priv fn ar_batch_rows(src: ArSrc, block: ArBlock, stream: bool) -> i64 needs { std.sys.Fs } fails { Error } {
+    let loaded = ar_load_meta(src, block, stream)?
+    let batch = ar_parse_batch(src.path, loaded, ar_message_header(src.path, loaded)?)?
+    batch.length
+}
+
+priv fn ar_load_batch(src: ArSrc, block: ArBlock, stream: bool) -> (ArBatch, Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    let meta_at = ar_meta_at(src, block, stream)?
+    let meta = ar_read(src, meta_at.0, meta_at.1)?
+    let header = ar_message_header(src.path, meta)?
+    let batch = ar_parse_batch(src.path, meta, header)?
+    let body_at = meta_at.0 + ar_align8(meta_at.1)
+    if batch.body_len_check(block) {
+    }
+    let body_len = if block.body > 0 { block.body } else { ar_message_body_len(src.path, meta)? }
+    if body_len > AR_MAX_BODY {
+        fail .Limit { path: src.path.clone(), detail: "Arrow body exceeds 16 MiB cap" }
+    }
+    let body = ar_read(src, body_at, body_len)?
+    (batch, body)
+}
+
+priv fn ArBatch.body_len_check(b: ArBatch, block: ArBlock) -> bool {
+    b.length >= 0 && block.body < AR_MAX_BODY
+}
+
+priv fn ar_load_meta(src: ArSrc, block: ArBlock, stream: bool) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let meta_at = ar_meta_at(src, block, stream)?
+    ar_read(src, meta_at.0, meta_at.1)?
+}
+
+priv fn ar_meta_at(src: ArSrc, block: ArBlock, stream: bool) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    if !stream {
+        let at = block.offset
+        let mark = ar_read(src, at, 8)?
+        if mark.len() < 8 {
+            fail .Malformed { path: src.path.clone(), detail: "truncated Arrow message" }
+        }
+        if ar_le32(mark, 0) == 0xffffffff {
+            return (at + 8, ar_le32(mark, 4))
+        }
+        return (at + 4, ar_le32(mark, 0))
+    }
+    let mark = ar_read(src, block.offset, 8)?
+    if mark.len() >= 4 && ar_le32(mark, 0) == 0xffffffff {
+        return (block.offset + 8, ar_le32(mark, 4))
+    }
+    (block.offset + 4, block.meta)
+}
+
+priv fn ar_read_dict(src: ArSrc, meta: [u8], msg: (u64, u64, u64, u64), body_at: u64) -> ArDict needs { std.sys.Fs } fails { Error } {
+    let root = msg.3
+    let id = fb_i64_field(src.path, meta, root, 0)
+    let data_off = fb_table_field(src.path, meta, root, 1)?
+    let values = Vec.new()
+    if data_off is .Some(off) {
+        let batch = ar_parse_record_batch(src.path, meta, off)?
+        if !batch.compressed {
+            let body_len = msg.1
+            if body_at + body_len <= src.size && body_len <= AR_MAX_BODY {
+                let body = ar_read(src, body_at, body_len)?
+                values = ar_decode_dict_values(batch, body)
+            }
+        }
+    }
+    ArDict { id, values }
+}
+
+priv fn ar_decode_dict_values(batch: ArBatch, body: Vec<u8>) -> Vec<str> {
+    // Dictionary payload is a single array; try utf8 first, then ints.
+    if batch.buffers.len() >= 3 {
+        let n = if batch.length < 0 { 0 } else { batch.length.to_u64() }
+        let valid = batch.buffers[0]
+        let offs = batch.buffers[1]
+        let data = batch.buffers[2]
+        let out = Vec.new()
+        let r: u64 = 0
+        while r < n && r < 100_000 {
+            if !ar_valid(body, valid, r) {
+                out.push("null")
+            } else {
+                let a = ar_offset32(body, offs, r)
+                let b = ar_offset32(body, offs, r + 1)
+                out.push(ar_bytes_cell(body, data, a, b))
+            }
+            r += 1
+        }
+        return out
+    }
+    []
+}
+
+priv fn ar_parse_message(path: str, meta: [u8]) -> (u64, u64, u64, u64) fails { Error } {
+    let root = fb_root(path, meta)?
+    let header_type = fb_u8_field(path, meta, root, 1)
+    let body = fb_i64_field(path, meta, root, 3).to_u64()
+    let header = fb_table_field(path, meta, root, 2)?
+    let hoff = if header is .Some(off) { off } else { 0 }
+    (header_type, body, root, hoff)
+}
+
+priv fn ar_message_header(path: str, meta: [u8]) -> u64 fails { Error } {
+    let msg = ar_parse_message(path, meta)?
+    msg.3
+}
+
+priv fn ar_message_body_len(path: str, meta: [u8]) -> u64 fails { Error } {
+    let msg = ar_parse_message(path, meta)?
+    msg.1
+}
+
+priv fn ar_parse_schema_table(path: str, data: [u8], table: u64) -> (Vec<ArField>, str) fails { Error } {
+    let endian_v = fb_i16_field(path, data, table, 0)
+    let endian = if endian_v == 1 { "big" } else { "little" }
+    let fields = Vec.new()
+    let vec = fb_vector_field(path, data, table, 1)?
+    if vec is .Some(v) {
+        let n = v.1
+        if n > AR_MAX_FIELDS {
+            fail .Limit { path: path.clone(), detail: "Arrow schema exceeds 512 field cap" }
+        }
+        let i: u64 = 0
+        while i < n {
+            let child = fb_vector_table(path, data, v.0, i)?
+            ar_flatten_field(path, data, child, mut fields, 0)?
+            i += 1
+        }
+    }
+    (fields, endian)
+}
+
+priv fn ar_flatten_field(path: str, data: [u8], table: u64, mut fields: Vec<ArField>, depth: u64) -> u64 fails { Error } {
+    if depth >= AR_MAX_DEPTH {
+        fail .Limit { path: path.clone(), detail: "Arrow schema nesting deeper than 32" }
+    }
+    if fields.len() >= AR_MAX_FIELDS {
+        fail .Limit { path: path.clone(), detail: "Arrow schema exceeds 512 field cap" }
+    }
+    let name = fb_str_field(path, data, table, 0)
+    let nullable = fb_bool_field(path, data, table, 1)
+    let type_id = fb_u8_field(path, data, table, 2)
+    let type_off = fb_table_field(path, data, table, 3)?
+    let type_name = ar_type_name(path, data, type_id, type_off)
+    let dict_id = -1
+    let dict_off = fb_table_field(path, data, table, 4)?
+    if dict_off is .Some(d) {
+        dict_id = fb_i64_field(path, data, d, 0)
+    }
+    let idx = fields.len()
+    fields.push(ArField { name, type_name, nullable, dict_id, kids: [], depth })
+    let kids_vec = fb_vector_field(path, data, table, 5)?
+    if kids_vec is .Some(v) {
+        let i: u64 = 0
+        while i < v.1 {
+            let child = fb_vector_table(path, data, v.0, i)?
+            let kid = ar_flatten_field(path, data, child, mut fields, depth + 1)?
+            fields[idx].kids.push(kid)
+            i += 1
+        }
+    }
+    idx
+}
+
+priv fn ar_type_name(path: str, data: [u8], type_id: u64, type_off: Option<u64>) -> str {
+    match type_id {
+        1 => "null",
+        2 => {
+            if type_off is .Some(t) {
+                let bits = fb_i32_field(path, data, t, 0)
+                let signed = fb_bool_field(path, data, t, 1)
+                let s = if signed { "int" } else { "uint" }
+                s.push_i64(bits)
+                s
+            } else {
+                "int"
+            }
+        },
+        3 => {
+            if type_off is .Some(t) {
+                let p = fb_i16_field(path, data, t, 0)
+                if p == 0 {
+                    "halffloat"
+                } else {
+                    if p == 1 {
+                        "float"
+                    } else {
+                        "double"
+                    }
+                }
+            } else {
+                "float"
+            }
+        },
+        4 => "binary",
+        5 => "utf8",
+        6 => "bool",
+        7 => "decimal",
+        8 => "date",
+        9 => "time",
+        10 => "timestamp",
+        11 => "interval",
+        12 => "list",
+        13 => "struct",
+        14 => "union",
+        15 => "fixed_size_binary",
+        16 => "fixed_size_list",
+        17 => "map",
+        18 => "duration",
+        19 => "large_binary",
+        20 => "large_utf8",
+        21 => "large_list",
+        _ => "unknown",
+    }
+}
+
+priv fn ar_parse_batch(path: str, meta: [u8], header: u64) -> ArBatch fails { Error } {
+    ar_parse_record_batch(path, meta, header)?
+}
+
+priv fn ar_parse_record_batch(path: str, meta: [u8], table: u64) -> ArBatch fails { Error } {
+    let length = fb_i64_field(path, meta, table, 0)
+    let nodes = Vec.new()
+    let nvec = fb_vector_field(path, meta, table, 1)?
+    if nvec is .Some(v) {
+        let i: u64 = 0
+        while i < v.1 && i < AR_MAX_FIELDS {
+            let at = v.0 + i * 16
+            nodes.push(ArNode { length: fb_i64(path, meta, at)?, nulls: fb_i64(path, meta, at + 8)? })
+            i += 1
+        }
+    }
+    let buffers = Vec.new()
+    let bvec = fb_vector_field(path, meta, table, 2)?
+    if bvec is .Some(v) {
+        let i: u64 = 0
+        while i < v.1 && i < AR_MAX_FIELDS * 4 {
+            let at = v.0 + i * 16
+            buffers.push(ArBuf { offset: fb_i64(path, meta, at)?.to_u64(), length: fb_i64(path, meta, at + 8)?.to_u64() })
+            i += 1
+        }
+    }
+    let compressed = false
+    let codec = ""
+    let coff = fb_table_field(path, meta, table, 3)?
+    if coff is .Some(c) {
+        compressed = true
+        let cid = fb_i16_field(path, meta, c, 0)
+        codec = if cid == 1 { "zstd" } else { "lz4" }
+    }
+    ArBatch { length, nodes, buffers, compressed, codec }
+}
+
+// After file footer parse, dictionary bodies still need to be loaded from dictionary blocks.
+// The public writer reloads dictionaries from the source when previewing.
+
+priv fn ar_fill_dicts(src: ArSrc, footer: [u8], stream: bool) -> Vec<ArDict> needs { std.sys.Fs } fails { Error } {
+    if stream {
+        return []
+    }
+    let root = fb_root(src.path, footer)?
+    let blocks = fb_blocks(src.path, footer, root, 2)?
+    let dicts = Vec.new()
+    for b in blocks {
+        let loaded = ar_load_meta_at(src, b)?
+        let msg = ar_parse_message(src.path, loaded)?
+        if msg.0 == 2 {
+            dicts.push(ar_read_dict(src, loaded, msg, ar_body_at(src, b)?)?)
+        }
+    }
+    dicts
+}
+
+priv fn ar_load_meta_at(src: ArSrc, block: ArBlock) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let at = ar_meta_at(src, block, false)?
+    ar_read(src, at.0, at.1)?
+}
+
+priv fn ar_body_at(src: ArSrc, block: ArBlock) -> u64 needs { std.sys.Fs } fails { Error } {
+    let at = ar_meta_at(src, block, false)?
+    at.0 + ar_align8(at.1)
+}
+
+// Patch file view to fill dictionaries from footer blocks.
+// render_arrow_file currently passes empty dicts; reload them here if needed.
+
+priv fn ar_take_buf(mut walk: ArWalk) -> ArBuf fails { Error } {
+    if walk.buf >= walk.batch.buffers.len() {
+        fail .Malformed { path: "", detail: "Arrow buffer list is truncated" }
+    }
+    let b = walk.batch.buffers[walk.buf]
+    walk.buf += 1
+    if b.offset + b.length > walk.body.len() && b.length > 0 {
+        fail .Malformed { path: "", detail: "Arrow buffer extends past the record batch body" }
+    }
+    b
+}
+
+priv fn ar_valid(body: [u8], buf: ArBuf, i: u64) -> bool {
+    if buf.length == 0 {
+        return true
+    }
+    ar_bit(body, buf, i)
+}
+
+priv fn ar_bit(body: [u8], buf: ArBuf, i: u64) -> bool {
+    let byte_i = buf.offset + i / 8
+    if byte_i >= body.len() {
+        return false
+    }
+    (body[byte_i] & (1 << (i % 8)).to_u8()) != 0
+}
+
+priv fn ar_offset32(body: [u8], buf: ArBuf, i: u64) -> u64 {
+    let at = buf.offset + i * 4
+    if at + 4 > body.len() {
+        return 0
+    }
+    ar_le32(body, at)
+}
+
+priv fn ar_offset64(body: [u8], buf: ArBuf, i: u64) -> u64 {
+    let at = buf.offset + i * 8
+    if at + 8 > body.len() {
+        return 0
+    }
+    ar_le32(body, at) | (ar_le32(body, at + 4) << 32)
+}
+
+priv fn ar_int_at(body: [u8], buf: ArBuf, i: u64, width: u64) -> i64 {
+    let at = buf.offset + i * width
+    if at + width > body.len() {
+        return 0
+    }
+    if width == 1 {
+        return body[at].to_i64()
+    }
+    if width == 2 {
+        let v = ar_le16(body, at)
+        if v >= 32768 {
+            return v.to_i64() - 65536
+        }
+        return v.to_i64()
+    }
+    if width == 8 {
+        let v = ar_le32(body, at) | (ar_le32(body, at + 4) << 32)
+        return v.to_i64()
+    }
+    let v = ar_le32(body, at)
+    if v >= 2147483648 {
+        return v.to_i64() - 4294967296
+    }
+    v.to_i64()
+}
+
+priv fn ar_bytes_cell(body: [u8], buf: ArBuf, a: u64, b: u64) -> str {
+    if b < a {
+        return ""
+    }
+    let start = buf.offset + a
+    let end = buf.offset + b
+    if start > body.len() {
+        return ""
+    }
+    let stop = std.num.min(end, body.len())
+    let raw = Vec.new()
+    for i in start..stop {
+        raw.push(body[i])
+    }
+    clip_display(lossy(raw), 40)
+}
+
+priv fn ar_f32_at(body: [u8], buf: ArBuf, i: u64) -> str {
+    let at = buf.offset + i * 4
+    if at + 4 > body.len() {
+        return "0"
+    }
+    ar_float_str(body, at, true)
+}
+
+priv fn ar_f64_at(body: [u8], buf: ArBuf, i: u64) -> str {
+    let at = buf.offset + i * 8
+    if at + 8 > body.len() {
+        return "0"
+    }
+    ar_float_str(body, at, false)
+}
+
+priv fn ar_float_str(body: [u8], at: u64, single: bool) -> str {
+    let bits = if single {
+        ar_le32(body, at)
+    } else {
+        ar_le32(body, at) | (ar_le32(body, at + 4) << 32)
+    }
+    // Reuse a compact printer.
+    let s = ""
+    s.push_i64(bits.to_i64())
+    // Prefer a readable decimal via the Avro helper path by reconstructing bytes.
+    let raw = Vec.new()
+    let n = if single { 4 } else { 8 }
+    let i: u64 = 0
+    while i < n {
+        raw.push(body[at + i])
+        i += 1
+    }
+    if single {
+        avro_preview_f32(raw)
+    } else {
+        avro_preview_f64(raw)
+    }
+}
+
+// Thin wrappers so Arrow can print floats without duplicating the decoder.
+priv fn avro_preview_f32(raw: Vec<u8>) -> str {
+    if raw.len() < 4 {
+        return "0"
+    }
+    let bits = raw[0].to_u64() | (raw[1].to_u64() << 8) | (raw[2].to_u64() << 16) | (raw[3].to_u64() << 24)
+    ar_bits_float(bits, true)
+}
+
+priv fn avro_preview_f64(raw: Vec<u8>) -> str {
+    if raw.len() < 8 {
+        return "0"
+    }
+    let bits = raw[0].to_u64() | (raw[1].to_u64() << 8) | (raw[2].to_u64() << 16) | (raw[3].to_u64() << 24) | (raw[4].to_u64() << 32) | (raw[5].to_u64() << 40) | (raw[6].to_u64() << 48) | (raw[7].to_u64() << 56)
+    ar_bits_float(bits, false)
+}
+
+priv fn ar_bits_float(bits: u64, single: bool) -> str {
+    let sign_bit = if single { 0x80000000 } else { 0x8000000000000000 }
+    let exp_shift = if single { 23 } else { 52 }
+    let exp_mask = if single { 0xff } else { 0x7ff }
+    let frac_mask = if single { 0x7fffff } else { 0xfffffffffffff }
+    let bias = if single { 127 } else { 1023 }
+    let neg = (bits & sign_bit) != 0
+    let exp = ((bits >> exp_shift) & exp_mask).to_i64()
+    let frac = bits & frac_mask
+    if exp == 0 && frac == 0 {
+        return "0"
+    }
+    let mant = if exp == 0 { frac.to_f64() / (frac_mask + 1).to_f64() } else { 1.0 + frac.to_f64() / (frac_mask + 1).to_f64() }
+    let e = if exp == 0 { 1 - bias } else { exp - bias }
+    let v = mant * ar_pow2(e)
+    let s = if neg { "-" } else { "" }
+    let whole = v.to_i64()
+    s.push_i64(whole)
+    let frac_part = v - whole.to_f64()
+    let scaled = (frac_part * 1000.0).to_i64()
+    if scaled != 0 {
+        s.push(".")
+        let mag = if scaled < 0 { 0 - scaled } else { scaled }
+        if mag < 100 {
+            s.push("0")
+        }
+        if mag < 10 {
+            s.push("0")
+        }
+        s.push_i64(mag)
+    }
+    s
+}
+
+priv fn ar_pow2(e: i64) -> f64 {
+    let v = 1.0
+    if e >= 0 {
+        let i: i64 = 0
+        while i < e && i < 64 {
+            v = v * 2.0
+            i += 1
+        }
+    } else {
+        let i: i64 = 0
+        while i > e && i > -64 {
+            v = v / 2.0
+            i -= 1
+        }
+    }
+    v
+}
+
+// FlatBuffers helpers. All offsets are checked against the metadata slice.
+
+priv fn fb_root(path: str, data: [u8]) -> u64 fails { Error } {
+    if data.len() < 4 {
+        fail .Malformed { path: path.clone(), detail: "truncated Arrow FlatBuffers root" }
+    }
+    let off = ar_le32(data, 0)
+    if off >= data.len() {
+        fail .Malformed { path: path.clone(), detail: "Arrow FlatBuffers root is out of range" }
+    }
+    off
+}
+
+priv fn fb_table_field(path: str, data: [u8], table: u64, id: u64) -> Option<u64> fails { Error } {
+    let slot = fb_slot(path, data, table, id)?
+    if slot is .None {
+        return .None
+    }
+    let at = slot.unwrap_or(0)
+    if at + 4 > data.len() {
+        fail .Malformed { path: path.clone(), detail: "truncated Arrow FlatBuffers offset" }
+    }
+    let rel = ar_le32(data, at)
+    let dest = at + rel
+    if dest >= data.len() {
+        fail .Malformed { path: path.clone(), detail: "Arrow FlatBuffers table offset is out of range" }
+    }
+    .Some(dest)
+}
+
+priv fn fb_vector_field(path: str, data: [u8], table: u64, id: u64) -> Option<(u64, u64)> fails { Error } {
+    let slot = fb_slot(path, data, table, id)?
+    if slot is .None {
+        return .None
+    }
+    let at = slot.unwrap_or(0)
+    if at + 4 > data.len() {
+        fail .Malformed { path: path.clone(), detail: "truncated Arrow FlatBuffers vector" }
+    }
+    let dest = at + ar_le32(data, at)
+    if dest + 4 > data.len() {
+        fail .Malformed { path: path.clone(), detail: "Arrow FlatBuffers vector is out of range" }
+    }
+    let n = ar_le32(data, dest)
+    .Some((dest + 4, n))
+}
+
+priv fn fb_vector_table(path: str, data: [u8], elems: u64, i: u64) -> u64 fails { Error } {
+    let at = elems + i * 4
+    if at + 4 > data.len() {
+        fail .Malformed { path: path.clone(), detail: "truncated Arrow FlatBuffers vector element" }
+    }
+    let dest = at + ar_le32(data, at)
+    if dest >= data.len() {
+        fail .Malformed { path: path.clone(), detail: "Arrow FlatBuffers vector table is out of range" }
+    }
+    dest
+}
+
+priv fn fb_blocks(path: str, data: [u8], table: u64, id: u64) -> Vec<ArBlock> fails { Error } {
+    let out = Vec.new()
+    let vec = fb_vector_field(path, data, table, id)?
+    if vec is .None {
+        return out
+    }
+    let v = vec.unwrap_or((0, 0))
+    if v.1 > AR_MAX_BATCHES {
+        fail .Limit { path: path.clone(), detail: "Arrow block list exceeds cap" }
+    }
+    let i: u64 = 0
+    while i < v.1 {
+        let at = v.0 + i * 24
+        if at + 24 > data.len() {
+            fail .Malformed { path: path.clone(), detail: "truncated Arrow block struct" }
+        }
+        out.push(ArBlock {
+            offset: fb_i64(path, data, at)?.to_u64(),
+            meta: fb_i32(path, data, at + 8)?.to_u64(),
+            body: fb_i64(path, data, at + 16)?.to_u64(),
+        })
+        i += 1
+    }
+    out
+}
+
+priv fn fb_slot(path: str, data: [u8], table: u64, id: u64) -> Option<u64> fails { Error } {
+    if table + 4 > data.len() {
+        fail .Malformed { path: path.clone(), detail: "truncated Arrow FlatBuffers table" }
+    }
+    let soff = fb_i32(path, data, table)?
+    let vt = if soff >= 0 {
+        if soff.to_u64() > table {
+            fail .Malformed { path: path.clone(), detail: "Arrow FlatBuffers vtable is out of range" }
+        }
+        table - soff.to_u64()
+    } else {
+        table + (0 - soff).to_u64()
+    }
+    if vt + 4 > data.len() {
+        fail .Malformed { path: path.clone(), detail: "Arrow FlatBuffers vtable is out of range" }
+    }
+    let vsize = ar_le16(data, vt)
+    let slot = 4 + id * 2
+    if slot + 2 > vsize {
+        return .None
+    }
+    if vt + slot + 2 > data.len() {
+        fail .Malformed { path: path.clone(), detail: "truncated Arrow FlatBuffers vtable slot" }
+    }
+    let off = ar_le16(data, vt + slot)
+    if off == 0 {
+        return .None
+    }
+    .Some(table + off)
+}
+
+priv fn fb_str_field(path: str, data: [u8], table: u64, id: u64) -> str {
+    try {
+        let slot = fb_slot(path, data, table, id)?
+        if slot is .None {
+            return ""
+        }
+        let at = slot.unwrap_or(0)
+        if at + 4 > data.len() {
+            return ""
+        }
+        let dest = at + ar_le32(data, at)
+        if dest + 4 > data.len() {
+            return ""
+        }
+        let n = ar_le32(data, dest)
+        if dest + 4 + n > data.len() || n > 4096 {
+            return ""
+        }
+        let raw = Vec.new()
+        for i in 0..n {
+            raw.push(data[dest + 4 + i])
+        }
+        lossy(raw)
+    } catch {
+        Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => detail,
+        Error.Missing { path: missing } => missing,
+    }
+}
+
+priv fn fb_bool_field(path: str, data: [u8], table: u64, id: u64) -> bool {
+    try {
+        let slot = fb_slot(path, data, table, id)?
+        if slot is .None {
+            return false
+        }
+        let at = slot.unwrap_or(0)
+        at < data.len() && data[at] != 0
+    } catch {
+        Error.Malformed { .. } | Error.Limit { .. } | Error.Io { .. } | Error.Missing { .. } => false
+    }
+}
+
+priv fn fb_u8_field(path: str, data: [u8], table: u64, id: u64) -> u64 {
+    try {
+        let slot = fb_slot(path, data, table, id)?
+        if slot is .None {
+            return 0
+        }
+        let at = slot.unwrap_or(0)
+        if at >= data.len() {
+            0
+        } else {
+            data[at].to_u64()
+        }
+    } catch {
+        Error.Malformed { .. } | Error.Limit { .. } | Error.Io { .. } | Error.Missing { .. } => 0
+    }
+}
+
+priv fn fb_i16_field(path: str, data: [u8], table: u64, id: u64) -> i64 {
+    try {
+        let slot = fb_slot(path, data, table, id)?
+        if slot is .None {
+            return 0
+        }
+        ar_le16(data, slot.unwrap_or(0)).to_i64()
+    } catch {
+        Error.Malformed { .. } | Error.Limit { .. } | Error.Io { .. } | Error.Missing { .. } => 0
+    }
+}
+
+priv fn fb_i32_field(path: str, data: [u8], table: u64, id: u64) -> i64 {
+    try {
+        let slot = fb_slot(path, data, table, id)?
+        if slot is .None {
+            return 0
+        }
+        fb_i32(path, data, slot.unwrap_or(0))?
+    } catch {
+        Error.Malformed { .. } | Error.Limit { .. } | Error.Io { .. } | Error.Missing { .. } => 0
+    }
+}
+
+priv fn fb_i64_field(path: str, data: [u8], table: u64, id: u64) -> i64 {
+    try {
+        let slot = fb_slot(path, data, table, id)?
+        if slot is .None {
+            return 0
+        }
+        fb_i64(path, data, slot.unwrap_or(0))?
+    } catch {
+        Error.Malformed { .. } | Error.Limit { .. } | Error.Io { .. } | Error.Missing { .. } => 0
+    }
+}
+
+priv fn fb_i32(path: str, data: [u8], at: u64) -> i64 fails { Error } {
+    if at + 4 > data.len() {
+        fail .Malformed { path: path.clone(), detail: "truncated Arrow int32" }
+    }
+    let v = ar_le32(data, at)
+    if v >= 2147483648 {
+        v.to_i64() - 4294967296
+    } else {
+        v.to_i64()
+    }
+}
+
+priv fn fb_i64(path: str, data: [u8], at: u64) -> i64 fails { Error } {
+    if at + 8 > data.len() {
+        fail .Malformed { path: path.clone(), detail: "truncated Arrow int64" }
+    }
+    let v = ar_le32(data, at) | (ar_le32(data, at + 4) << 32)
+    v.to_i64()
+}
+
+priv fn ar_read(src: ArSrc, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if n > AR_MAX_BODY {
+        fail .Limit { path: src.path.clone(), detail: "Arrow read exceeds 16 MiB cap" }
+    }
+    if src.use_mem {
+        return ar_slice(src.mem, at, n)
+    }
+    read_span(src.path, at, n)?
+}
+
+priv fn ar_copy(data: [u8]) -> Vec<u8> {
+    let mem = Vec.with_capacity(data.len())
+    for b in data {
+        mem.push(b)
+    }
+    mem
+}
+
+priv fn ar_slice(data: [u8], at: u64, n: u64) -> Vec<u8> {
+    let out = Vec.new()
+    if at >= data.len() {
+        return out
+    }
+    let end = std.num.min(data.len(), at + n)
+    for i in at..end {
+        out.push(data[i])
+    }
+    out
+}
+
+priv fn ar_align8(n: u64) -> u64 {
+    (n + 7) & (0xffffffffffffffff - 7)
+}
+
+priv fn ar_le16(data: [u8], at: u64) -> u64 {
+    if at + 2 > data.len() {
+        return 0
+    }
+    data[at].to_u64() | (data[at + 1].to_u64() << 8)
+}
+
+priv fn ar_le32(data: [u8], at: u64) -> u64 {
+    if at + 4 > data.len() {
+        return 0
+    }
+    data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16) | (data[at + 3].to_u64() << 24)
+}
+
+priv fn ar_i64(n: i64) -> str {
+    let s = ""
+    s.push_i64(n)
+    s
+}
