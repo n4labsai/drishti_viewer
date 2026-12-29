@@ -1,0 +1,770 @@
+namespace drishti
+
+const FLAC_MAX_BLOCKS: u64 = 128
+const FLAC_META_CAP: u64 = 1_048_576
+const FLAC_SAMPLE_BUDGET: u64 = 65_536
+const FLAC_FRAME_BUDGET: u64 = 64
+
+struct FlacInfo {
+    sample_rate: u64
+    channels: u64
+    bits: u64
+    total_samples: u64
+    md5: str
+    min_block: u64
+    max_block: u64
+    audio_at: u64
+    tags: Vec<str>
+    notes: Vec<str>
+    cover: AudCover
+}
+
+struct FlacBits {
+    data: Vec<u8>
+    bit: u64
+}
+
+pub fn render_flac_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Host } fails { Error } {
+    let src = aud_src_path(path)?
+    render_flac_src(src, opts, mut out)?
+}
+
+pub fn render_flac_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let src = aud_src_bytes(path, data)
+    render_flac_src(src, opts, mut out)?
+}
+
+pub fn flac_cover(path: str) -> AudCover needs { std.sys.Fs } fails { Error } {
+    let src = aud_src_path(path)?
+    let info = parse_flac(src)?
+    info.cover
+}
+
+pub fn flac_prefix_peaks(path: str, cols: u64) -> Vec<(i64, i64)> needs { std.sys.Fs } fails { Error } {
+    let src = aud_src_path(path)?
+    let info = parse_flac(src)?
+    flac_decode_peaks(src, info, cols)?
+}
+
+priv fn render_flac_src(src: AudSrc, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if src.size < 8 {
+        fail .Malformed { path: src.path.clone(), detail: "truncated FLAC file: shorter than fLaC + STREAMINFO" }
+    }
+    let info = parse_flac(src)?
+    if !opts.plain {
+        let extra = human_size(src.size)
+        extra.push("  ")
+        extra.push(aud_duration_str(info.total_samples, info.sample_rate))
+        header_line(mut out, src.path, .Flac, extra, opts.color)
+    }
+    out.push_str("format: FLAC\nsample rate: ")
+    out.push_str(push_u64_str(info.sample_rate))
+    out.push_str(" Hz\nchannels: ")
+    out.push_str(push_u64_str(info.channels))
+    out.push_str("\nbit depth: ")
+    out.push_str(push_u64_str(info.bits))
+    out.push_str("\ntotal samples: ")
+    out.push_str(push_u64_str(info.total_samples))
+    out.push_str("\nduration: ")
+    out.push_str(aud_duration_str(info.total_samples, info.sample_rate))
+    out.push_str("\nmd5: ")
+    out.push_str(info.md5)
+    out.push_byte('\n')
+    for tag in info.tags {
+        out.push_str("tag: ")
+        out.push_str(tag)
+        out.push_byte('\n')
+    }
+    if info.cover.bytes.len() > 0 {
+        out.push_str("cover: ")
+        out.push_str(info.cover.mime)
+        out.push_str("  ")
+        out.push_str(human_size(info.cover.bytes.len()))
+        out.push_byte('\n')
+    }
+    for note in info.notes {
+        out.push_str("note: ")
+        out.push_str(note)
+        out.push_byte('\n')
+    }
+    if !opts.preview {
+        return
+    }
+    let cols = if opts.width < 8 { 8 } else { std.num.min(opts.width, 256) }
+    try {
+        let peaks = flac_decode_peaks(src, info, cols)?
+        if peaks.is_empty() {
+            out.push_str("note: FLAC prefix decode produced no samples\n")
+        } else {
+            out.push_str("waveform:\n")
+            aud_write_wave(peaks, opts, mut out)
+        }
+    } catch {
+        Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+            out.push_str("note: ")
+            out.push_str(detail)
+            out.push_byte('\n')
+        },
+        Error.Missing { path } => {
+            out.push_str("note: ")
+            out.push_str(path)
+            out.push_byte('\n')
+        }
+    }
+}
+
+priv fn parse_flac(src: AudSrc) -> FlacInfo needs { std.sys.Fs } fails { Error } {
+    let mag = aud_read(src, 0, 4)?
+    if !starts_with_bytes(mag, b"fLaC") {
+        fail .Malformed { path: src.path.clone(), detail: "not a FLAC file: missing fLaC magic" }
+    }
+    let info = FlacInfo {
+        sample_rate: 0,
+        channels: 0,
+        bits: 0,
+        total_samples: 0,
+        md5: "",
+        min_block: 0,
+        max_block: 0,
+        audio_at: 4,
+        tags: [],
+        notes: [],
+        cover: AudCover { mime: "", bytes: [] },
+    }
+    let at: u64 = 4
+    let n: u64 = 0
+    let saw_streaminfo = false
+    while n < FLAC_MAX_BLOCKS && at + 4 <= src.size {
+        let hdr = aud_read(src, at, 4)?
+        if hdr.len() < 4 {
+            info.notes.push("truncated FLAC metadata header")
+            break
+        }
+        let last = (hdr[0] & 0x80) != 0
+        let btype = (hdr[0] & 0x7f).to_u64()
+        let ln = aud_be24(hdr, 1)
+        if ln > src.size || at + 4 + ln > src.size {
+            fail .Malformed { path: src.path.clone(), detail: "truncated FLAC metadata block" }
+        }
+        if ln > FLAC_META_CAP {
+            fail .Limit { path: src.path.clone(), detail: "FLAC metadata block exceeds 1 MiB cap" }
+        }
+        if n == 0 && btype != 0 {
+            fail .Malformed { path: src.path.clone(), detail: "FLAC STREAMINFO must be the first metadata block" }
+        }
+        if btype == 0 {
+            flac_read_streaminfo(src, at + 4, ln, mut info)?
+            saw_streaminfo = true
+        } else {
+            if btype == 3 {
+                let points = ln / 18
+                let line = "seektable points="
+                line.push_u64(points)
+                info.notes.push(line)
+            } else {
+                if btype == 4 {
+                    flac_read_comment(src, at + 4, ln, mut info)?
+                } else {
+                    if btype == 5 {
+                        flac_read_cuesheet(src, at + 4, ln, mut info)?
+                    } else {
+                        if btype == 6 {
+                            flac_read_picture(src, at + 4, ln, mut info)?
+                        } else {
+                            if btype == 1 {
+                                info.notes.push("padding block present")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        at += 4 + ln
+        n += 1
+        if last {
+            break
+        }
+    }
+    if n >= FLAC_MAX_BLOCKS {
+        info.notes.push("metadata walk stopped at 128 blocks")
+    }
+    if !saw_streaminfo {
+        fail .Malformed { path: src.path.clone(), detail: "FLAC file missing STREAMINFO" }
+    }
+    info.audio_at = at
+    info
+}
+
+priv fn flac_read_streaminfo(src: AudSrc, at: u64, ln: u64, mut info: FlacInfo) needs { std.sys.Fs } fails { Error } {
+    if ln < 34 {
+        fail .Malformed { path: src.path.clone(), detail: "FLAC STREAMINFO shorter than 34 bytes" }
+    }
+    let body = aud_read(src, at, 34)?
+    if body.len() < 34 {
+        fail .Malformed { path: src.path.clone(), detail: "truncated FLAC STREAMINFO" }
+    }
+    info.min_block = aud_be16(body, 0)
+    info.max_block = aud_be16(body, 2)
+    let packed = aud_be64(body, 10)
+    info.sample_rate = packed >> 44
+    info.channels = ((packed >> 41) & 7) + 1
+    info.bits = ((packed >> 36) & 31) + 1
+    info.total_samples = packed & 0xfffffffff
+    info.md5 = aud_hex(body, 18, 16)
+    if info.sample_rate == 0 {
+        info.notes.push("STREAMINFO sample rate is 0")
+    }
+}
+
+priv fn aud_be64(data: [u8], at: u64) -> u64 {
+    (aud_be32(data, at) << 32) | aud_be32(data, at + 4)
+}
+
+priv fn flac_read_comment(src: AudSrc, at: u64, ln: u64, mut info: FlacInfo) needs { std.sys.Fs } fails { Error } {
+    let body = aud_read(src, at, ln)?
+    if body.len() < 8 {
+        info.notes.push("truncated VORBIS_COMMENT")
+        return
+    }
+    let vlen = aud_le32(body, 0)
+    if 4 + vlen + 4 > body.len() {
+        info.notes.push("truncated VORBIS_COMMENT vendor")
+        return
+    }
+    let vendor = aud_utf8_or_latin(body, 4, vlen)
+    if !vendor.is_empty() {
+        let line = "vendor="
+        line.push(vendor)
+        info.tags.push(line)
+    }
+    let count = aud_le32(body, 4 + vlen)
+    let i = 8 + vlen
+    let seen: u64 = 0
+    while seen < count && seen < 64 && i + 4 <= body.len() {
+        let n = aud_le32(body, i)
+        if i + 4 + n > body.len() {
+            info.notes.push("truncated VORBIS_COMMENT entry")
+            break
+        }
+        info.tags.push(aud_utf8_or_latin(body, i + 4, n))
+        i += 4 + n
+        seen += 1
+    }
+}
+
+priv fn flac_read_picture(src: AudSrc, at: u64, ln: u64, mut info: FlacInfo) needs { std.sys.Fs } fails { Error } {
+    let body = aud_read(src, at, ln)?
+    if body.len() < 32 {
+        info.notes.push("truncated PICTURE block")
+        return
+    }
+    let mime_len = aud_be32(body, 4)
+    if 8 + mime_len + 4 > body.len() {
+        info.notes.push("truncated PICTURE mime")
+        return
+    }
+    let mime = aud_ascii(body, 8, mime_len)
+    let desc_at = 8 + mime_len
+    let desc_len = aud_be32(body, desc_at)
+    let data_len_at = desc_at + 4 + desc_len + 16
+    if data_len_at + 4 > body.len() {
+        info.notes.push("truncated PICTURE header")
+        return
+    }
+    let data_len = aud_be32(body, data_len_at)
+    let data_at = data_len_at + 4
+    if data_len > AUD_COVER_CAP {
+        info.notes.push("PICTURE image exceeds 1 MiB cap")
+        info.cover.mime = mime
+        return
+    }
+    if data_at + data_len > body.len() {
+        info.notes.push("truncated PICTURE payload")
+        return
+    }
+    info.cover.mime = mime
+    info.cover.bytes = aud_slice(body, data_at, data_len)
+}
+
+priv fn flac_read_cuesheet(src: AudSrc, at: u64, ln: u64, mut info: FlacInfo) needs { std.sys.Fs } fails { Error } {
+    if ln < 396 {
+        info.notes.push("truncated CUESHEET")
+        return
+    }
+    let body = aud_read(src, at, std.num.min(ln, 396))?
+    if body.len() < 396 {
+        info.notes.push("truncated CUESHEET")
+        return
+    }
+    let catalog = aud_ascii(body, 0, 128)
+    let tracks = body[395].to_u64()
+    let line = "cuesheet"
+    if !catalog.is_empty() {
+        line.push(" catalog=")
+        line.push(catalog)
+    }
+    line.push(" tracks=")
+    line.push_u64(tracks)
+    info.notes.push(line)
+}
+
+@overflow(wrap)
+priv fn flac_decode_peaks(src: AudSrc, info: FlacInfo, cols: u64) -> Vec<(i64, i64)> needs { std.sys.Fs } fails { Error } {
+    let peaks = Vec.new()
+    if cols == 0 || info.audio_at >= src.size || info.channels == 0 {
+        return peaks
+    }
+    let take = std.num.min(65_536, src.size - info.audio_at)
+    let buf = aud_read(src, info.audio_at, take)?
+    let samples = Vec.new()
+    let at: u64 = 0
+    let frames: u64 = 0
+    while frames < FLAC_FRAME_BUDGET && samples.len() < FLAC_SAMPLE_BUDGET && at + 6 < buf.len() {
+        let sync = flac_find_sync(buf, at)
+        if sync is .None {
+            break
+        }
+        let start = sync ?? at
+        let decoded = flac_decode_frame(buf, start, info)
+        if decoded.0.is_empty() {
+            at = start + 2
+            frames += 1
+            continue
+        }
+        for s in decoded.0 {
+            if samples.len() >= FLAC_SAMPLE_BUDGET {
+                break
+            }
+            samples.push(s)
+        }
+        if decoded.1 <= start {
+            at = start + 2
+        } else {
+            at = decoded.1
+        }
+        frames += 1
+    }
+    if samples.is_empty() {
+        return peaks
+    }
+    let c: u64 = 0
+    while c < cols {
+        let start = c * samples.len() / cols
+        let end = (c + 1) * samples.len() / cols
+        let mut_min: i64 = 0
+        let mut_max: i64 = 0
+        let mut_seen = false
+        let i = start
+        while i < end && i < samples.len() {
+            let sample = samples[i]
+            if !mut_seen {
+                mut_min = sample
+                mut_max = sample
+                mut_seen = true
+            } else {
+                if sample < mut_min {
+                    mut_min = sample
+                }
+                if sample > mut_max {
+                    mut_max = sample
+                }
+            }
+            i += 1
+        }
+        peaks.push((mut_min, mut_max))
+        c += 1
+    }
+    peaks
+}
+
+priv fn flac_find_sync(buf: [u8], start: u64) -> Option<u64> {
+    let i = start
+    while i + 2 < buf.len() {
+        if buf[i] == 0xff && (buf[i + 1] & 0xfe) == 0xf8 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn flac_decode_frame(buf: [u8], start: u64, info: FlacInfo) -> (Vec<i64>, u64) {
+    let empty: Vec<i64> = Vec.new()
+    let bits = FlacBits { data: aud_copy(buf), bit: start * 8 }
+    if flac_bits_left(bits) < 48 {
+        return (empty, start)
+    }
+    let sync = flac_read_bits(mut bits, 14)
+    if sync != 0x3ffe {
+        return (empty, start)
+    }
+    let _reserved = flac_read_bits(mut bits, 1)
+    let _blocking = flac_read_bits(mut bits, 1)
+    let bs_code = flac_read_bits(mut bits, 4)
+    let sr_code = flac_read_bits(mut bits, 4)
+    let ch_code = flac_read_bits(mut bits, 4)
+    let ss_code = flac_read_bits(mut bits, 3)
+    let _r2 = flac_read_bits(mut bits, 1)
+    let _num = flac_read_utf8(mut bits)
+    let block = flac_block_size(bs_code, mut bits)
+    let _sr = flac_sample_rate(sr_code, mut bits, info.sample_rate)
+    let _crc = flac_read_bits(mut bits, 8)
+    if block == 0 || block > 65535 {
+        return (empty, start)
+    }
+    let channels = if ch_code < 8 { ch_code + 1 } else { 2 }
+    let bps = flac_bps(ss_code, info.bits)
+    if bps == 0 {
+        return (empty, start)
+    }
+    let left = Vec.new()
+    let ch: u64 = 0
+    while ch < channels {
+        let extra = if (ch_code == 8 && ch == 1) || (ch_code == 9 && ch == 0) || (ch_code == 10 && ch == 1) { 1 } else { 0 }
+        let sub = flac_read_subframe(mut bits, block, bps + extra)
+        if sub.is_empty() {
+            return (empty, start)
+        }
+        if ch == 0 {
+            for s in sub {
+                left.push(s)
+            }
+        }
+        ch += 1
+    }
+    // Byte-align and skip CRC-16.
+    if bits.bit % 8 != 0 {
+        bits.bit += 8 - (bits.bit % 8)
+    }
+    bits.bit += 16
+    let next = (bits.bit + 7) / 8
+    let out = Vec.new()
+    for s in left {
+        out.push(flac_scale(s, bps))
+    }
+    (out, next)
+}
+
+priv fn flac_pow2(n: u64) -> i64 {
+    let v: i64 = 1
+    let i: u64 = 0
+    while i < n && i < 62 {
+        v = v * 2
+        i += 1
+    }
+    v
+}
+
+priv fn flac_scale(sample: i64, bps: u64) -> i64 {
+    if bps == 16 {
+        return sample
+    }
+    if bps < 16 {
+        let shift = 16 - bps
+        return sample * flac_pow2(shift)
+    }
+    let shift = bps - 16
+    sample / flac_pow2(shift)
+}
+
+priv fn flac_block_size(code: u64, mut bits: FlacBits) -> u64 {
+    match code {
+        1 => 192,
+        2 => 576,
+        3 => 1152,
+        4 => 2304,
+        5 => 4608,
+        6 => flac_read_bits(mut bits, 8) + 1,
+        7 => flac_read_bits(mut bits, 16) + 1,
+        8 => 256,
+        9 => 512,
+        10 => 1024,
+        11 => 2048,
+        12 => 4096,
+        13 => 8192,
+        14 => 16384,
+        15 => 32768,
+        _ => 0,
+    }
+}
+
+priv fn flac_sample_rate(code: u64, mut bits: FlacBits, fallback: u64) -> u64 {
+    match code {
+        1 => 88200,
+        2 => 176400,
+        3 => 192000,
+        4 => 8000,
+        5 => 16000,
+        6 => 22050,
+        7 => 24000,
+        8 => 32000,
+        9 => 44100,
+        10 => 48000,
+        11 => 96000,
+        12 => flac_read_bits(mut bits, 8) * 1000,
+        13 => flac_read_bits(mut bits, 16),
+        14 => flac_read_bits(mut bits, 16) * 10,
+        _ => fallback,
+    }
+}
+
+priv fn flac_bps(code: u64, fallback: u64) -> u64 {
+    match code {
+        1 => 8,
+        2 => 12,
+        4 => 16,
+        5 => 20,
+        6 => 24,
+        7 => 32,
+        _ => fallback,
+    }
+}
+
+priv fn flac_read_subframe(mut bits: FlacBits, block: u64, bps: u64) -> Vec<i64> {
+    let out = Vec.new()
+    if flac_bits_left(bits) < 8 {
+        return out
+    }
+    let _pad = flac_read_bits(mut bits, 1)
+    let typ = flac_read_bits(mut bits, 6)
+    let wasted_flag = flac_read_bits(mut bits, 1)
+    let wasted: u64 = 0
+    if wasted_flag == 1 {
+        while flac_bits_left(bits) > 0 && flac_read_bits(mut bits, 1) == 0 {
+            wasted += 1
+            if wasted > 32 {
+                return out
+            }
+        }
+        wasted += 1
+    }
+    let use_bps = if bps > wasted { bps - wasted } else { bps }
+    if typ == 0 {
+        let v = flac_read_signed(mut bits, use_bps)
+        let i: u64 = 0
+        while i < block {
+            out.push(v)
+            i += 1
+        }
+        return out
+    }
+    if typ == 1 {
+        let i: u64 = 0
+        while i < block {
+            out.push(flac_read_signed(mut bits, use_bps))
+            i += 1
+        }
+        return out
+    }
+    if typ >= 8 && typ <= 12 {
+        let order = typ - 8
+        return flac_fixed(mut bits, block, use_bps, order)
+    }
+    if typ >= 32 {
+        let order = typ - 31
+        return flac_lpc(mut bits, block, use_bps, order)
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn flac_fixed(mut bits: FlacBits, block: u64, bps: u64, order: u64) -> Vec<i64> {
+    let out = Vec.new()
+    let i: u64 = 0
+    while i < order {
+        out.push(flac_read_signed(mut bits, bps))
+        i += 1
+    }
+    let residual = flac_read_residual(mut bits, block, order)
+    if residual.len() + order != block && residual.len() != block - order {
+        return Vec.new()
+    }
+    let n: u64 = 0
+    while n < residual.len() {
+        let r = residual[n]
+        let pred = flac_fixed_pred(out, order)
+        out.push(pred + r)
+        n += 1
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn flac_fixed_pred(samples: Vec<i64>, order: u64) -> i64 {
+    let n = samples.len()
+    if order == 0 || n == 0 {
+        return 0
+    }
+    if order == 1 {
+        return samples[n - 1]
+    }
+    if order == 2 && n >= 2 {
+        return 2 * samples[n - 1] - samples[n - 2]
+    }
+    if order == 3 && n >= 3 {
+        return 3 * samples[n - 1] - 3 * samples[n - 2] + samples[n - 3]
+    }
+    if order == 4 && n >= 4 {
+        return 4 * samples[n - 1] - 6 * samples[n - 2] + 4 * samples[n - 3] - samples[n - 4]
+    }
+    samples[n - 1]
+}
+
+@overflow(wrap)
+priv fn flac_lpc(mut bits: FlacBits, block: u64, bps: u64, order: u64) -> Vec<i64> {
+    let out = Vec.new()
+    if order == 0 || order > 32 {
+        return out
+    }
+    let i: u64 = 0
+    while i < order {
+        out.push(flac_read_signed(mut bits, bps))
+        i += 1
+    }
+    let prec = flac_read_bits(mut bits, 4) + 1
+    if prec == 16 {
+        return out
+    }
+    let shift = flac_read_signed(mut bits, 5)
+    let coeffs = Vec.new()
+    let c: u64 = 0
+    while c < order {
+        coeffs.push(flac_read_signed(mut bits, prec))
+        c += 1
+    }
+    let residual = flac_read_residual(mut bits, block, order)
+    let n: u64 = 0
+    while n < residual.len() {
+        let sum: i64 = 0
+        let k: u64 = 0
+        while k < order && out.len() > k {
+            sum += coeffs[k] * out[out.len() - 1 - k]
+            k += 1
+        }
+        let pred = if shift >= 0 { sum / flac_pow2(shift.to_u64()) } else { sum * flac_pow2((0 - shift).to_u64()) }
+        out.push(pred + residual[n])
+        n += 1
+    }
+    out
+}
+
+priv fn flac_read_residual(mut bits: FlacBits, block: u64, order: u64) -> Vec<i64> {
+    let out = Vec.new()
+    if block < order {
+        return out
+    }
+    let method = flac_read_bits(mut bits, 2)
+    if method > 1 {
+        return out
+    }
+    let part_bits = if method == 0 { 4 } else { 5 }
+    let escape = if method == 0 { 15 } else { 31 }
+    let order_p = flac_read_bits(mut bits, 4)
+    let parts = 1 << order_p
+    let total = block - order
+    let p: u64 = 0
+    while p < parts {
+        let rice = flac_read_bits(mut bits, part_bits)
+        let count = if order_p == 0 {
+            total
+        } else {
+            if p == 0 {
+                if block / parts > order { block / parts - order } else { 0 }
+            } else {
+                block / parts
+            }
+        }
+        let i: u64 = 0
+        while i < count {
+            if rice == escape {
+                let raw_bits = flac_read_bits(mut bits, 5)
+                out.push(flac_read_signed(mut bits, raw_bits))
+            } else {
+                out.push(flac_read_rice(mut bits, rice))
+            }
+            i += 1
+        }
+        p += 1
+    }
+    out
+}
+
+priv fn flac_read_rice(mut bits: FlacBits, k: u64) -> i64 {
+    let q: u64 = 0
+    while flac_bits_left(bits) > 0 && flac_read_bits(mut bits, 1) == 0 {
+        q += 1
+        if q > 1_000_000 {
+            break
+        }
+    }
+    let r = if k == 0 { 0 } else { flac_read_bits(mut bits, k) }
+    let u = (q << k) | r
+    if (u & 1) == 1 {
+        0 - ((u >> 1).to_i64()) - 1
+    } else {
+        (u >> 1).to_i64()
+    }
+}
+
+priv fn flac_read_utf8(mut bits: FlacBits) -> u64 {
+    // Frame/sample numbers are byte-aligned UTF-8-like values; skip the encoded integer.
+    if bits.bit % 8 != 0 {
+        bits.bit += 8 - (bits.bit % 8)
+    }
+    let b = flac_read_bits(mut bits, 8)
+    if b < 0x80 {
+        return b
+    }
+    let n: u64 = 0
+    let mask = 0x80
+    while (b & mask) != 0 && n < 6 {
+        mask = mask >> 1
+        n += 1
+    }
+    let i: u64 = 1
+    while i < n {
+        let _ = flac_read_bits(mut bits, 8)
+        i += 1
+    }
+    0
+}
+
+priv fn flac_read_signed(mut bits: FlacBits, n: u64) -> i64 {
+    if n == 0 {
+        return 0
+    }
+    let v = flac_read_bits(mut bits, n)
+    let sign = 1 << (n - 1)
+    if (v & sign) != 0 {
+        v.to_i64() - (1 << n).to_i64()
+    } else {
+        v.to_i64()
+    }
+}
+
+priv fn flac_read_bits(mut bits: FlacBits, n: u64) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let byte_at = bits.bit / 8
+        if byte_at >= bits.data.len() {
+            return v
+        }
+        let bit_in = 7 - (bits.bit % 8)
+        let b = (bits.data[byte_at] >> bit_in.to_u8()) & 1
+        v = (v << 1) | b.to_u64()
+        bits.bit += 1
+        i += 1
+    }
+    v
+}
+
+priv fn flac_bits_left(bits: FlacBits) -> u64 {
+    let total = bits.data.len() * 8
+    if bits.bit >= total {
+        0
+    } else {
+        total - bits.bit
+    }
+}

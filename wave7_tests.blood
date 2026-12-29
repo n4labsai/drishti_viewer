@@ -1,0 +1,176 @@
+namespace drishti
+
+fn render_wave7(path: str, opts: Options) -> str needs { std.sys.Fs, std.sys.Host } fails { Error, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    render_path(path, opts, mut out)?
+    out.to_str()?
+}
+
+test "detects mp3 flac ogg and opus by magic and extension" {
+    assert detect("tone.mp3", b"ID3\x03", false) == .Mp3
+    assert detect("blob.bin", b"ID3\x04", false) == .Mp3
+    assert detect("tone.mp3", b"\xff\xfb\x90\x00", false) == .Mp3
+    assert detect("blob.bin", b"\xff\xfb\x90\x00xxxx", false) == .Mp3
+    assert detect("tone.flac", b"fLaC\x00", false) == .Flac
+    assert detect("blob.bin", b"fLaC\x00", false) == .Flac
+    assert detect("tone.ogg", b"OggS\x00", false) == .Ogg
+    assert detect("blob.bin", b"OggS........\x01vorbis", false) == .Ogg
+    assert detect("tone.opus", b"OggS........OpusHead", false) == .Opus
+    assert detect("notes.mp3", b"xxxx", false) == .Mp3
+    assert detect("notes.flac", b"xxxx", false) == .Flac
+    assert detect("notes.ogg", b"xxxx", false) == .Ogg
+    assert detect("notes.opus", b"xxxx", false) == .Opus
+}
+
+test "detects wave 7 fixtures from disk" {
+    provide { std.sys.Host } {
+        assert detect_path("fixtures/sample.mp3")? == .Mp3
+        assert detect_path("fixtures/sample.flac")? == .Flac
+        assert detect_path("fixtures/sample.ogg")? == .Ogg
+        assert detect_path("fixtures/sample.opus")? == .Opus
+        assert detect_path("fixtures/sample_cbr.mp3")? == .Mp3
+    }
+}
+
+test "mp3 viewer shows mpeg header id3 tags cover and duration" {
+    provide { std.sys.Host } {
+        let text = render_wave7("fixtures/sample.mp3", Options { color: false, all: true, width: 40, ..Options.defaults() })?
+        assert text.contains("[mp3]")
+        assert text.contains("MPEG")
+        assert text.contains("Layer 3")
+        assert text.contains("sample rate:")
+        assert text.contains("duration:")
+        assert text.contains("title=Drishti tone")
+        assert text.contains("artist=N4 Labs")
+        assert text.contains("cover:")
+        assert text.contains("id3v1.title=Drishti tone")
+        let v24 = render_wave7("fixtures/sample_id3v24.mp3", Options { color: false, all: true, ..Options.defaults() })?
+        assert v24.contains("title=Drishti v24")
+        assert v24.contains("extended header")
+        let v22 = render_wave7("fixtures/sample_id3v22.mp3", Options { color: false, all: true, ..Options.defaults() })?
+        assert v22.contains("title=Drishti v22")
+        let unsync = render_wave7("fixtures/sample_unsync.mp3", Options { color: false, all: true, ..Options.defaults() })?
+        assert unsync.contains("unsynchronisation")
+        let v1 = render_wave7("fixtures/sample_id3v1.mp3", Options { color: false, all: true, ..Options.defaults() })?
+        assert v1.contains("id3v1.title=ID3v1 title")
+        let cbr = render_wave7("fixtures/sample_cbr.mp3", Options { color: false, all: true, ..Options.defaults() })?
+        assert cbr.contains("128 kbps")
+        assert cbr.contains("44100")
+        assert cbr.contains("duration:")
+        let vbr = render_wave7("fixtures/sample_vbr.mp3", Options { color: false, all: true, ..Options.defaults() })?
+        assert vbr.contains("vbr: Xing")
+        assert vbr.contains("frames: 40")
+    }
+}
+
+test "flac viewer shows streaminfo comments picture seektable and cuesheet" {
+    provide { std.sys.Host } {
+        let text = render_wave7("fixtures/sample.flac", Options { color: false, all: true, width: 40, ..Options.defaults() })?
+        assert text.contains("[flac]")
+        assert text.contains("FLAC")
+        assert text.contains("sample rate: 22050")
+        assert text.contains("channels: 1")
+        assert text.contains("bit depth: 16")
+        assert text.contains("duration:")
+        assert text.contains("md5:")
+        let meta = render_wave7("fixtures/sample_meta.flac", Options { color: false, all: true, ..Options.defaults() })?
+        assert meta.contains("TITLE=Drishti tone")
+        assert meta.contains("ARTIST=N4 Labs")
+        assert meta.contains("seektable")
+        assert meta.contains("cuesheet")
+        assert meta.contains("cover:")
+        assert meta.contains("md5: 000102030405060708090a0b0c0d0e0f")
+    }
+}
+
+test "ogg viewer shows vorbis opus tags duration and logical streams" {
+    provide { std.sys.Host } {
+        let vorbis = render_wave7("fixtures/sample.ogg", Options { color: false, all: true, width: 40, ..Options.defaults() })?
+        assert vorbis.contains("[ogg]")
+        assert vorbis.contains("Vorbis")
+        assert vorbis.contains("sample rate: 22050")
+        assert vorbis.contains("duration:")
+        let tagged = render_wave7("fixtures/sample_tags.ogg", Options { color: false, all: true, ..Options.defaults() })?
+        assert tagged.contains("TITLE=Drishti tone")
+        assert tagged.contains("ARTIST=N4 Labs")
+        assert tagged.contains("0.249s") || tagged.contains("0.250s")
+        let opus = render_wave7("fixtures/sample.opus", Options { color: false, all: true, ..Options.defaults() })?
+        assert opus.contains("[opus]")
+        assert opus.contains("Opus")
+        assert opus.contains("duration:")
+        let otags = render_wave7("fixtures/sample_tags.opus", Options { color: false, all: true, ..Options.defaults() })?
+        assert otags.contains("TITLE=Drishti opus")
+        let multi = render_wave7("fixtures/sample_multi.ogg", Options { color: false, all: true, ..Options.defaults() })?
+        assert multi.contains("serial=")
+        assert multi.contains("logical streams=2")
+    }
+}
+
+test "truncated and corrupt wave 7 files fail softly" {
+    provide { std.sys.Host } {
+        let paths = [
+            "fixtures/truncated.mp3",
+            "fixtures/corrupt.mp3",
+            "fixtures/truncated.flac",
+            "fixtures/corrupt.flac",
+            "fixtures/truncated.ogg",
+            "fixtures/corrupt.ogg",
+            "fixtures/corrupt_crc.ogg",
+        ]
+        for path in paths {
+            let text = ""
+            try {
+                text = render_wave7(path, Options { color: false, all: true, ..Options.defaults() })?
+            } catch {
+                Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                    text = detail
+                },
+                Error.Missing { path: missing } => {
+                    text = missing
+                },
+                std.Malformed { .. } => {
+                    text = "truncated"
+                }
+            }
+            assert text.contains("MP3") || text.contains("FLAC") || text.contains("OGG") || text.contains("truncated") || text.contains("CRC") || text.contains("note:") || text.contains("missing") || text.contains("ID3") || text.contains("zero-length") || text.contains("STREAMINFO") || text.contains("magic")
+        }
+    }
+}
+
+test "gui badges cover mp3 flac ogg and opus" {
+    assert gui_badge(.Mp3, false) == "MP3"
+    assert gui_badge(.Flac, false) == "FLAC"
+    assert gui_badge(.Ogg, false) == "OGG"
+    assert gui_badge(.Opus, false) == "OPUS"
+    assert gui_badge_for_path("fixtures/sample.mp3", .Mp3, false) == "MP3"
+    assert gui_badge_for_path("fixtures/sample.flac", .Flac, false) == "FLAC"
+    assert gui_badge_for_path("fixtures/sample.ogg", .Ogg, false) == "OGG"
+    assert gui_badge_for_path("fixtures/sample.opus", .Opus, false) == "OPUS"
+}
+
+test "fuzz-ish truncation of wave 7 fixtures does not crash" {
+    provide { std.sys.Host } {
+        let paths = ["fixtures/sample.mp3", "fixtures/sample.flac", "fixtures/sample.ogg", "fixtures/sample.opus"]
+        for path in paths {
+            let data = read_all(path)?
+            let n = std.num.min(data.len(), 24)
+            let i: u64 = 0
+            while i < n {
+                let cut = data[0..i]
+                let kind = detect(path, cut, false)
+                let out = std.bytes.Bytes.new()
+                try {
+                    render_bytes(path, cut, kind, Options { color: false, all: true, ..Options.defaults() }, mut out)?
+                } catch {
+                    Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                        assert detail.len() < 1_000_000
+                    },
+                    Error.Missing { path: missing } => {
+                        assert !missing.is_empty()
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+}

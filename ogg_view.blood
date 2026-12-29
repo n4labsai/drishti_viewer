@@ -1,0 +1,416 @@
+namespace drishti
+
+const OGG_MAX_PAGES: u64 = 256
+const OGG_SCAN: u64 = 65_536
+const OGG_TAIL: u64 = 131_072
+const OGG_MAX_STREAMS: u64 = 16
+
+@derive(Copy)
+struct OggPage {
+    flags: u64
+    granule: u64
+    serial: u64
+    seq: u64
+    body_at: u64
+    body_len: u64
+    next: u64
+    crc_ok: bool
+}
+
+struct OggInfo {
+    codec: str
+    sample_rate: u64
+    channels: u64
+    duration_samples: u64
+    duration_rate: u64
+    pre_skip: u64
+    tags: Vec<str>
+    notes: Vec<str>
+    streams: Vec<str>
+}
+
+pub fn render_ogg_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Host } fails { Error } {
+    let src = aud_src_path(path)?
+    let kind = ogg_kind_of(src)?
+    render_ogg_src(src, kind, opts, mut out)?
+    let cols = if opts.width < 8 { 8 } else { opts.width }
+    aud_preview_wave(path, src, cols, opts, mut out, [])
+}
+
+pub fn render_ogg_bytes(path: str, data: [u8], kind: Kind, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let src = aud_src_bytes(path, data)
+    render_ogg_src(src, kind, opts, mut out)?
+    if opts.preview {
+        out.push_str("note: waveform preview needs a file path and ffmpeg for OGG\n")
+    }
+}
+
+pub fn ogg_kind_from_prefix(prefix: [u8]) -> Kind {
+    if ogg_has(prefix, b"OpusHead") {
+        return .Opus
+    }
+    .Ogg
+}
+
+priv fn ogg_kind_of(src: AudSrc) -> Kind needs { std.sys.Fs } fails { Error } {
+    let take = std.num.min(512, src.size)
+    let prefix = aud_read(src, 0, take)?
+    ogg_kind_from_prefix(prefix)
+}
+
+priv fn ogg_has(data: [u8], magic: [u8]) -> bool {
+    if data.len() < magic.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i + magic.len() <= data.len() {
+        if bytes_eq_at(data, i, magic) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn render_ogg_src(src: AudSrc, kind: Kind, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if src.size < 27 {
+        fail .Malformed { path: src.path.clone(), detail: "truncated OGG file: shorter than a page header" }
+    }
+    let info = parse_ogg(src)?
+    let show = if kind is .Opus || info.codec == "opus" { Kind.Opus } else { Kind.Ogg }
+    if !opts.plain {
+        let extra = human_size(src.size)
+        extra.push("  ")
+        extra.push(aud_duration_str(info.duration_samples, info.duration_rate))
+        header_line(mut out, src.path, show, extra, opts.color)
+    }
+    out.push_str("format: ")
+    out.push_str(if info.codec == "opus" { "OGG Opus" } else { "OGG Vorbis" })
+    out.push_byte('\n')
+    out.push_str("codec: ")
+    out.push_str(info.codec)
+    out.push_str("\nsample rate: ")
+    out.push_str(push_u64_str(info.sample_rate))
+    out.push_str(" Hz")
+    if info.codec == "opus" {
+        out.push_str("  decode=48000 Hz")
+    }
+    out.push_str("\nchannels: ")
+    out.push_str(push_u64_str(info.channels))
+    out.push_str("\nduration: ")
+    out.push_str(aud_duration_str(info.duration_samples, info.duration_rate))
+    out.push_byte('\n')
+    if info.pre_skip > 0 {
+        out.push_str("pre-skip: ")
+        out.push_str(push_u64_str(info.pre_skip))
+        out.push_byte('\n')
+    }
+    for stream in info.streams {
+        out.push_str("stream: ")
+        out.push_str(stream)
+        out.push_byte('\n')
+    }
+    for tag in info.tags {
+        out.push_str("tag: ")
+        out.push_str(tag)
+        out.push_byte('\n')
+    }
+    for note in info.notes {
+        out.push_str("note: ")
+        out.push_str(note)
+        out.push_byte('\n')
+    }
+}
+
+priv fn parse_ogg(src: AudSrc) -> OggInfo needs { std.sys.Fs } fails { Error } {
+    let info = OggInfo {
+        codec: "unknown",
+        sample_rate: 0,
+        channels: 0,
+        duration_samples: 0,
+        duration_rate: 0,
+        pre_skip: 0,
+        tags: [],
+        notes: [],
+        streams: [],
+    }
+    let first = ogg_read_page(src, 0)?
+    if first.seq == 0 && first.body_len == 0 && first.flags == 0 {
+        fail .Malformed { path: src.path.clone(), detail: "zero-length OGG page" }
+    }
+    if !first.crc_ok {
+        info.notes.push("CRC failure on first OGG page")
+    }
+    ogg_read_ident(src, first, mut info)?
+    ogg_collect_streams(src, mut info)?
+    ogg_duration_from_tail(src, mut info)?
+    info
+}
+
+priv fn ogg_read_page(src: AudSrc, at: u64) -> OggPage needs { std.sys.Fs } fails { Error } {
+    if at + 27 > src.size {
+        fail .Malformed { path: src.path.clone(), detail: "truncated OGG page header" }
+    }
+    let hdr = aud_read(src, at, 27)?
+    if hdr.len() < 27 || !starts_with_bytes(hdr, b"OggS") {
+        fail .Malformed { path: src.path.clone(), detail: "not an OGG file: missing OggS magic" }
+    }
+    if hdr[4] != 0 {
+        fail .Malformed { path: src.path.clone(), detail: "unsupported OGG version" }
+    }
+    let nsegs = hdr[26].to_u64()
+    if at + 27 + nsegs > src.size {
+        fail .Malformed { path: src.path.clone(), detail: "truncated OGG segment table" }
+    }
+    let table = aud_read(src, at + 27, nsegs)?
+    let body_len: u64 = 0
+    for s in table {
+        body_len += s.to_u64()
+    }
+    if body_len > 65_280 {
+        fail .Limit { path: src.path.clone(), detail: "OGG page body exceeds 64 KiB cap" }
+    }
+    if at + 27 + nsegs + body_len > src.size {
+        fail .Malformed { path: src.path.clone(), detail: "truncated OGG page body" }
+    }
+    let page_len = 27 + nsegs + body_len
+    let raw = aud_read(src, at, page_len)?
+    let crc_ok = ogg_crc_ok(raw)
+    OggPage {
+        flags: hdr[5].to_u64(),
+        granule: aud_le64(hdr, 6),
+        serial: aud_le32(hdr, 14),
+        seq: aud_le32(hdr, 18),
+        body_at: at + 27 + nsegs,
+        body_len,
+        next: at + page_len,
+        crc_ok,
+    }
+}
+
+priv fn ogg_read_ident(src: AudSrc, first: OggPage, mut info: OggInfo) needs { std.sys.Fs } fails { Error } {
+    if first.body_len == 0 {
+        fail .Malformed { path: src.path.clone(), detail: "zero-length OGG identification page" }
+    }
+    let body = aud_read(src, first.body_at, first.body_len)?
+    if starts_with_bytes(body, b"OpusHead") {
+        if body.len() < 19 {
+            fail .Malformed { path: src.path.clone(), detail: "truncated OpusHead" }
+        }
+        info.codec = "opus"
+        info.channels = body[9].to_u64()
+        info.pre_skip = aud_le16(body, 10)
+        info.sample_rate = aud_le32(body, 12)
+        info.duration_rate = 48000
+        ogg_read_following_tags(src, first.next, true, mut info)?
+        return
+    }
+    if body.len() >= 16 && body[0] == 1 && bytes_eq_at(body, 1, b"vorbis") {
+        info.codec = "vorbis"
+        info.channels = body[11].to_u64()
+        info.sample_rate = aud_le32(body, 12)
+        info.duration_rate = info.sample_rate
+        ogg_read_following_tags(src, first.next, false, mut info)?
+        return
+    }
+    info.notes.push("unknown OGG logical stream codec")
+}
+
+priv fn ogg_read_following_tags(src: AudSrc, at: u64, opus: bool, mut info: OggInfo) needs { std.sys.Fs } fails { Error } {
+    if at + 27 > src.size {
+        info.notes.push("missing OGG comment header")
+        return
+    }
+    let page = ogg_read_page(src, at)?
+    if !page.crc_ok {
+        info.notes.push("CRC failure on OGG comment page")
+    }
+    if page.body_len == 0 {
+        info.notes.push("zero-length OGG comment page")
+        return
+    }
+    let body = aud_read(src, page.body_at, std.num.min(page.body_len, 65_536))?
+    if opus {
+        if !starts_with_bytes(body, b"OpusTags") {
+            info.notes.push("missing OpusTags")
+            return
+        }
+        ogg_read_vocomment(body, 8, mut info)
+        return
+    }
+    if body.len() < 7 || body[0] != 3 || !bytes_eq_at(body, 1, b"vorbis") {
+        info.notes.push("missing Vorbis comment header")
+        return
+    }
+    ogg_read_vocomment(body, 7, mut info)
+}
+
+priv fn ogg_read_vocomment(body: [u8], start: u64, mut info: OggInfo) {
+    if start + 8 > body.len() {
+        info.notes.push("truncated Vorbis comment")
+        return
+    }
+    let vlen = aud_le32(body, start)
+    if start + 4 + vlen + 4 > body.len() {
+        info.notes.push("truncated Vorbis comment vendor")
+        return
+    }
+    let vendor = aud_utf8_or_latin(body, start + 4, vlen)
+    if !vendor.is_empty() {
+        let line = "vendor="
+        line.push(vendor)
+        info.tags.push(line)
+    }
+    let count = aud_le32(body, start + 4 + vlen)
+    let i = start + 8 + vlen
+    let seen: u64 = 0
+    while seen < count && seen < 64 && i + 4 <= body.len() {
+        let n = aud_le32(body, i)
+        if n > 1_048_576 || i + 4 + n > body.len() {
+            info.notes.push("truncated Vorbis comment entry")
+            break
+        }
+        info.tags.push(aud_utf8_or_latin(body, i + 4, n))
+        i += 4 + n
+        seen += 1
+    }
+}
+
+priv fn ogg_collect_streams(src: AudSrc, mut info: OggInfo) needs { std.sys.Fs } fails { Error } {
+    let take = std.num.min(OGG_SCAN, src.size)
+    let buf = aud_read(src, 0, take)?
+    let seen = Vec.new()
+    let at: u64 = 0
+    let pages: u64 = 0
+    while pages < OGG_MAX_PAGES && at + 27 <= buf.len() {
+        if !bytes_eq_at(buf, at, b"OggS") {
+            at += 1
+            continue
+        }
+        let nsegs = buf[at + 26].to_u64()
+        if at + 27 + nsegs > buf.len() {
+            break
+        }
+        let body_len: u64 = 0
+        let s: u64 = 0
+        while s < nsegs {
+            body_len += buf[at + 27 + s].to_u64()
+            s += 1
+        }
+        let serial = aud_le32(buf, at + 14)
+        if !ogg_seen_serial(seen, serial) && seen.len() < OGG_MAX_STREAMS {
+            seen.push(serial)
+            let line = "serial="
+            line.push_u64(serial)
+            let payload_at = at + 27 + nsegs
+            if payload_at + 8 <= buf.len() {
+                if bytes_eq_at(buf, payload_at, b"OpusHead") {
+                    line.push(" opus")
+                } else {
+                    if payload_at + 7 <= buf.len() && buf[payload_at] == 1 && bytes_eq_at(buf, payload_at + 1, b"vorbis") {
+                        line.push(" vorbis")
+                    }
+                }
+            }
+            info.streams.push(line)
+        }
+        let step = 27 + nsegs + body_len
+        if step == 0 {
+            info.notes.push("zero-length OGG page skipped")
+            at += 1
+        } else {
+            at += step
+        }
+        pages += 1
+    }
+    if info.streams.len() > 1 {
+        let line = "logical streams="
+        line.push_u64(info.streams.len())
+        info.notes.push(line)
+    }
+}
+
+priv fn ogg_seen_serial(seen: Vec<u64>, serial: u64) -> bool {
+    for s in seen {
+        if s == serial {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ogg_duration_from_tail(src: AudSrc, mut info: OggInfo) needs { std.sys.Fs } fails { Error } {
+    let tail = std.num.min(OGG_TAIL, src.size)
+    let start = src.size - tail
+    let buf = aud_read(src, start, tail)?
+    let last_granule: u64 = 0
+    let found = false
+    let i = if buf.len() >= 27 { buf.len() - 27 } else { 0 }
+    let steps: u64 = 0
+    while steps <= buf.len() {
+        if bytes_eq_at(buf, i, b"OggS") {
+            let nsegs = if i + 27 <= buf.len() { buf[i + 26].to_u64() } else { 0 }
+            if i + 27 + nsegs <= buf.len() {
+                let granule = aud_le64(buf, i + 6)
+                if granule != 0xffffffffffffffff {
+                    last_granule = granule
+                    found = true
+                    break
+                }
+            }
+        }
+        if i == 0 {
+            break
+        }
+        i -= 1
+        steps += 1
+    }
+    if !found {
+        info.notes.push("could not find last OGG granule in the file tail")
+        return
+    }
+    if info.codec == "opus" {
+        if last_granule > info.pre_skip {
+            info.duration_samples = last_granule - info.pre_skip
+        } else {
+            info.duration_samples = last_granule
+        }
+        info.duration_rate = 48000
+        return
+    }
+    info.duration_samples = last_granule
+    if info.duration_rate == 0 {
+        info.duration_rate = info.sample_rate
+    }
+}
+
+@overflow(wrap)
+priv fn ogg_crc_ok(page: [u8]) -> bool {
+    if page.len() < 27 {
+        return false
+    }
+    let expect = aud_le32(page, 22)
+    let crc: u64 = 0
+    let i: u64 = 0
+    while i < page.len() {
+        let b = if i >= 22 && i < 26 { 0 } else { page[i] }
+        crc = ogg_crc_byte(crc, b.to_u64())
+        i += 1
+    }
+    crc == expect
+}
+
+@overflow(wrap)
+priv fn ogg_crc_byte(crc: u64, b: u64) -> u64 {
+    let c = crc ^ (b << 24)
+    let i: u64 = 0
+    while i < 8 {
+        if (c & 0x80000000) != 0 {
+            c = (c << 1) ^ 0x04c11db7
+        } else {
+            c = c << 1
+        }
+        i += 1
+    }
+    c & 0xffffffff
+}

@@ -69,17 +69,21 @@ Wave 5 viewers are written in Blood. INI uses a dedicated parser with text fallb
 
 Wave 6 viewers are written in Blood. Arrow parses the IPC footer and FlatBuffers schema with depth and length guards. Avro decodes the object container and reuses the Wave 5 Snappy decoder plus the existing inflate path. WAV walks RIFF chunks and samples peaks with an early-stop budget so large files stay cheap.
 
+### Wave 7
+
+| Format | Status |
+| --- | --- |
+| MP3 (`.mp3`) | implemented: ID3v2.2/2.3/2.4 with unsynchronisation and extended headers, ID3v1, APIC cover detection, MPEG frame header, Xing/Info/VBRI or CBR duration, frame-count early stop, optional ffmpeg waveform and `--play` |
+| FLAC (`.flac`) | implemented: `fLaC` marker, STREAMINFO, Vorbis comments, PICTURE, SEEKTABLE, CUESHEET summary, duration, bounded pure-Blood prefix decode for waveform peaks |
+| OGG Vorbis / Opus (`.ogg`, `.oga`, `.opus`) | implemented: page parse with CRC, Vorbis identification/comment headers, OpusHead/OpusTags, granule duration from the file tail, multiple logical streams listed |
+
+Wave 7 viewers are written in Blood. MP3, FLAC, and OGG seek through tags and headers with size caps so hostile files fail safely. FLAC waveform peaks decode a bounded prefix in Blood. MP3, Vorbis, and Opus peaks use ffmpeg when present and otherwise print a clear note. `--play` shells out to a system player when one is installed.
+
 ## Upcoming waves
 
-### Audio
+### Audio / video
 
-- MP3
-- FLAC
-- OGG
 - M4A
-
-### Video
-
 - MP4
 - MKV
 - WebM
@@ -102,4 +106,4 @@ Wave 6 viewers are written in Blood. Arrow parses the IPC footer and FlatBuffers
 - hex dump
 - eml
 
-Audio and video files are already detected. Dedicated viewers land in the waves above.
+M4A and video files are already detected. Dedicated viewers land in the waves above.

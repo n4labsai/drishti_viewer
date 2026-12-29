@@ -1,0 +1,671 @@
+namespace drishti
+
+const MP3_MAX_TAGS: u64 = 4
+const MP3_MAX_FRAMES: u64 = 64
+const MP3_TAG_CAP: u64 = 1_048_576
+const MP3_SCAN: u64 = 8192
+
+struct Mp3Info {
+    version: str
+    layer: u64
+    bitrate: u64
+    sample_rate: u64
+    channels: u64
+    channel_mode: str
+    frames: u64
+    samples_per_frame: u64
+    audio_at: u64
+    audio_len: u64
+    vbr: str
+    tags: Vec<str>
+    notes: Vec<str>
+    cover: AudCover
+}
+
+pub fn render_mp3_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Host } fails { Error } {
+    let src = aud_src_path(path)?
+    render_mp3_src(src, opts, mut out)?
+    let cols = if opts.width < 8 { 8 } else { opts.width }
+    aud_preview_wave(path, src, cols, opts, mut out, [])
+}
+
+pub fn render_mp3_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let src = aud_src_bytes(path, data)
+    render_mp3_src(src, opts, mut out)?
+    if opts.preview {
+        out.push_str("note: waveform preview needs a file path and ffmpeg for MP3\n")
+    }
+}
+
+priv fn render_mp3_src(src: AudSrc, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if src.size < 4 {
+        fail .Malformed { path: src.path.clone(), detail: "truncated MP3 file: shorter than a frame header" }
+    }
+    let info = parse_mp3(src)?
+    if !opts.plain {
+        let extra = human_size(src.size)
+        extra.push("  ")
+        extra.push(mp3_duration_str(info))
+        header_line(mut out, src.path, .Mp3, extra, opts.color)
+    }
+    out.push_str("format: MPEG ")
+    out.push_str(info.version)
+    out.push_str(" Layer ")
+    out.push_str(push_u64_str(info.layer))
+    out.push_byte('\n')
+    out.push_str("bitrate: ")
+    out.push_str(push_u64_str(info.bitrate / 1000))
+    out.push_str(" kbps\nsample rate: ")
+    out.push_str(push_u64_str(info.sample_rate))
+    out.push_str(" Hz\nchannels: ")
+    out.push_str(push_u64_str(info.channels))
+    out.push_str("  ")
+    out.push_str(info.channel_mode)
+    out.push_str("\nduration: ")
+    out.push_str(mp3_duration_str(info))
+    out.push_byte('\n')
+    if !info.vbr.is_empty() {
+        out.push_str("vbr: ")
+        out.push_str(info.vbr)
+        out.push_byte('\n')
+    }
+    if info.frames > 0 {
+        out.push_str("frames: ")
+        out.push_str(push_u64_str(info.frames))
+        out.push_byte('\n')
+    }
+    for tag in info.tags {
+        out.push_str("tag: ")
+        out.push_str(tag)
+        out.push_byte('\n')
+    }
+    if info.cover.bytes.len() > 0 {
+        out.push_str("cover: ")
+        out.push_str(info.cover.mime)
+        out.push_str("  ")
+        out.push_str(human_size(info.cover.bytes.len()))
+        out.push_byte('\n')
+    }
+    for note in info.notes {
+        out.push_str("note: ")
+        out.push_str(note)
+        out.push_byte('\n')
+    }
+}
+
+pub fn mp3_cover(path: str) -> AudCover needs { std.sys.Fs } fails { Error } {
+    let src = aud_src_path(path)?
+    let info = parse_mp3(src)?
+    info.cover
+}
+
+priv fn parse_mp3(src: AudSrc) -> Mp3Info needs { std.sys.Fs } fails { Error } {
+    let info = Mp3Info {
+        version: "",
+        layer: 0,
+        bitrate: 0,
+        sample_rate: 0,
+        channels: 0,
+        channel_mode: "",
+        frames: 0,
+        samples_per_frame: 0,
+        audio_at: 0,
+        audio_len: src.size,
+        vbr: "",
+        tags: [],
+        notes: [],
+        cover: AudCover { mime: "", bytes: [] },
+    }
+    let at: u64 = 0
+    let tags: u64 = 0
+    while tags < MP3_MAX_TAGS && at + 10 <= src.size {
+        let head = aud_read(src, at, 10)?
+        if head.len() < 10 || !starts_with_bytes(head, b"ID3") {
+            break
+        }
+        at = mp3_read_id3(src, at, head, mut info)?
+        tags += 1
+    }
+    if tags >= MP3_MAX_TAGS {
+        info.notes.push("stopped after 4 ID3 tags")
+    }
+    let frame_at = mp3_find_frame(src, at)?
+    if frame_at is .None {
+        if src.size >= 128 {
+            mp3_read_id3v1(src, mut info)?
+        }
+        if info.tags.is_empty() {
+            fail .Malformed { path: src.path.clone(), detail: "not an MP3 file: no MPEG frame sync" }
+        }
+        info.notes.push("no MPEG frame header found")
+        return info
+    }
+    let start = frame_at ?? at
+    info.audio_at = start
+    if src.size >= 128 {
+        mp3_read_id3v1(src, mut info)?
+        let tail = aud_read(src, src.size - 128, 3)?
+        if starts_with_bytes(tail, b"TAG") && info.audio_len >= 128 {
+            info.audio_len = src.size - 128 - start
+        } else {
+            info.audio_len = src.size - start
+        }
+    } else {
+        info.audio_len = src.size - start
+    }
+    let hdr = aud_read(src, start, 4)?
+    mp3_parse_header(hdr, mut info, src.path)?
+    mp3_read_vbr(src, start, mut info)?
+    if info.frames == 0 {
+        mp3_count_frames(src, start, mut info)?
+    }
+    info
+}
+
+priv fn mp3_read_id3(src: AudSrc, at: u64, head: [u8], mut info: Mp3Info) -> u64 needs { std.sys.Fs } fails { Error } {
+    let ver = head[3].to_u64()
+    if ver < 2 || ver > 4 {
+        info.notes.push("unsupported ID3 version")
+        return at + 10
+    }
+    let flags = head[5]
+    let size = aud_synchsafe(head, 6)
+    if size > src.size || at + 10 + size > src.size {
+        fail .Malformed { path: src.path.clone(), detail: "truncated ID3 tag: declared size exceeds file" }
+    }
+    if size > 16_777_216 {
+        fail .Limit { path: src.path.clone(), detail: "ID3 tag exceeds 16 MiB cap" }
+    }
+    let take = std.num.min(size, MP3_TAG_CAP)
+    let mut_body = aud_read(src, at + 10, take)?
+    if (flags & 0x80) != 0 {
+        mut_body = mp3_unsync(mut_body)
+        info.notes.push("ID3 unsynchronisation applied")
+    }
+    let body_at: u64 = 0
+    if (flags & 0x40) != 0 {
+        body_at = mp3_skip_ext(mut_body, ver, mut info)
+    }
+    mp3_parse_frames(mut_body, body_at, ver, mut info)
+    if size > take {
+        info.notes.push("ID3 tag preview capped at 1 MiB")
+    }
+    at + 10 + size
+}
+
+priv fn mp3_unsync(data: [u8]) -> Vec<u8> {
+    let out = Vec.new()
+    let i: u64 = 0
+    while i < data.len() {
+        out.push(data[i])
+        if data[i] == 0xff && i + 1 < data.len() && data[i + 1] == 0 {
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn mp3_skip_ext(body: [u8], ver: u64, mut info: Mp3Info) -> u64 {
+    if body.len() < 6 {
+        info.notes.push("truncated ID3 extended header")
+        return 0
+    }
+    if ver == 4 {
+        let sz = aud_synchsafe(body, 0)
+        if sz < 6 || sz > body.len() {
+            info.notes.push("bogus ID3v2.4 extended header size")
+            return 0
+        }
+        info.notes.push("ID3 extended header")
+        return sz
+    }
+    let sz = aud_be32(body, 0)
+    if sz + 4 > body.len() {
+        info.notes.push("bogus ID3v2.3 extended header size")
+        return 0
+    }
+    info.notes.push("ID3 extended header")
+    sz + 4
+}
+
+priv fn mp3_parse_frames(body: [u8], start: u64, ver: u64, mut info: Mp3Info) {
+    let at = start
+    let seen: u64 = 0
+    while seen < MP3_MAX_FRAMES {
+        if ver == 2 {
+            if at + 6 > body.len() {
+                break
+            }
+            if body[at] == 0 {
+                break
+            }
+            let id = aud_ascii(body, at, 3)
+            let sz = aud_be24(body, at + 3)
+            if sz == 0 || at + 6 + sz > body.len() {
+                info.notes.push("truncated ID3v2.2 frame")
+                break
+            }
+            mp3_take_frame(id, body, at + 6, sz, ver, mut info)
+            at += 6 + sz
+        } else {
+            if at + 10 > body.len() {
+                break
+            }
+            if body[at] == 0 {
+                break
+            }
+            let id = aud_ascii(body, at, 4)
+            let sz = if ver == 4 { aud_synchsafe(body, at + 4) } else { aud_be32(body, at + 4) }
+            if sz == 0 || at + 10 + sz > body.len() {
+                info.notes.push("truncated ID3 frame")
+                break
+            }
+            mp3_take_frame(id, body, at + 10, sz, ver, mut info)
+            at += 10 + sz
+        }
+        seen += 1
+    }
+    if seen >= MP3_MAX_FRAMES {
+        info.notes.push("ID3 frame walk stopped at 64 frames")
+    }
+}
+
+priv fn mp3_take_frame(id: str, body: [u8], at: u64, sz: u64, ver: u64, mut info: Mp3Info) {
+    if id == "TIT2" || id == "TT2" {
+        info.tags.push(mp3_text_tag("title", body, at, sz))
+        return
+    }
+    if id == "TPE1" || id == "TP1" {
+        info.tags.push(mp3_text_tag("artist", body, at, sz))
+        return
+    }
+    if id == "TALB" || id == "TAL" {
+        info.tags.push(mp3_text_tag("album", body, at, sz))
+        return
+    }
+    if id == "TYER" || id == "TYE" || id == "TDRC" {
+        info.tags.push(mp3_text_tag("year", body, at, sz))
+        return
+    }
+    if id == "TRCK" || id == "TRK" {
+        info.tags.push(mp3_text_tag("track", body, at, sz))
+        return
+    }
+    if id == "TCON" || id == "TCO" {
+        info.tags.push(mp3_text_tag("genre", body, at, sz))
+        return
+    }
+    if id == "COMM" || id == "COM" {
+        info.tags.push(mp3_text_tag("comment", body, at, sz))
+        return
+    }
+    if id == "APIC" || id == "PIC" {
+        mp3_read_apic(body, at, sz, ver, mut info)
+    }
+}
+
+priv fn mp3_text_tag(key: str, body: [u8], at: u64, sz: u64) -> str {
+    let line = key.clone()
+    line.push("=")
+    if sz == 0 {
+        return line
+    }
+    let enc = body[at]
+    if enc == 1 || enc == 2 {
+        line.push(mp3_utf16(body, at + 1, sz - 1))
+    } else {
+        line.push(aud_utf8_or_latin(body, at + 1, sz - 1))
+    }
+    line
+}
+
+priv fn mp3_utf16(body: [u8], at: u64, n: u64) -> str {
+    let s = ""
+    let i: u64 = 0
+    let start = at
+    let be = false
+    if n >= 2 && body[at] == 0xfe && body[at + 1] == 0xff {
+        be = true
+        i = 2
+    } else {
+        if n >= 2 && body[at] == 0xff && body[at + 1] == 0xfe {
+            i = 2
+        }
+    }
+    while i + 1 < n && start + i + 1 < body.len() {
+        let cp = if be {
+            (body[start + i].to_u64() << 8) | body[start + i + 1].to_u64()
+        } else {
+            body[start + i].to_u64() | (body[start + i + 1].to_u64() << 8)
+        }
+        if cp == 0 {
+            break
+        }
+        if cp >= 32 && cp < 127 {
+            s.push_scalar(cp.to_u32())
+        }
+        i += 2
+    }
+    s
+}
+
+priv fn mp3_read_apic(body: [u8], at: u64, sz: u64, ver: u64, mut info: Mp3Info) {
+    if sz < 4 || at >= body.len() {
+        return
+    }
+    let i = at + 1
+    let mime = ""
+    if ver == 2 {
+        mime = aud_ascii(body, i, 3)
+        i += 3
+    } else {
+        while i < at + sz && i < body.len() && body[i] != 0 {
+            if body[i] >= 32 && body[i] < 127 {
+                mime.push_scalar(body[i].to_u32())
+            }
+            i += 1
+        }
+        if i < body.len() {
+            i += 1
+        }
+    }
+    if i >= at + sz || i >= body.len() {
+        info.notes.push("truncated APIC frame")
+        return
+    }
+    i += 1
+    let enc = body[at]
+    if enc == 1 || enc == 2 {
+        while i + 1 < at + sz && i + 1 < body.len() {
+            if body[i] == 0 && body[i + 1] == 0 {
+                i += 2
+                break
+            }
+            i += 2
+        }
+    } else {
+        while i < at + sz && i < body.len() && body[i] != 0 {
+            i += 1
+        }
+        if i < body.len() {
+            i += 1
+        }
+    }
+    if i >= at + sz {
+        info.notes.push("APIC has no image payload")
+        return
+    }
+    let img_len = at + sz - i
+    if img_len > AUD_COVER_CAP {
+        info.notes.push("APIC image exceeds 1 MiB cap")
+        info.cover.mime = mime
+        return
+    }
+    info.cover.mime = mime
+    info.cover.bytes = aud_slice(body, i, img_len)
+}
+
+priv fn mp3_read_id3v1(src: AudSrc, mut info: Mp3Info) needs { std.sys.Fs } fails { Error } {
+    if src.size < 128 {
+        return
+    }
+    let tag = aud_read(src, src.size - 128, 128)?
+    if tag.len() < 128 || !starts_with_bytes(tag, b"TAG") {
+        return
+    }
+    let title = aud_ascii(tag, 3, 30)
+    let artist = aud_ascii(tag, 33, 30)
+    let album = aud_ascii(tag, 63, 30)
+    let year = aud_ascii(tag, 93, 4)
+    if !title.is_empty() {
+        let line = "id3v1.title="
+        line.push(title)
+        info.tags.push(line)
+    }
+    if !artist.is_empty() {
+        let line = "id3v1.artist="
+        line.push(artist)
+        info.tags.push(line)
+    }
+    if !album.is_empty() {
+        let line = "id3v1.album="
+        line.push(album)
+        info.tags.push(line)
+    }
+    if !year.is_empty() {
+        let line = "id3v1.year="
+        line.push(year)
+        info.tags.push(line)
+    }
+}
+
+priv fn mp3_find_frame(src: AudSrc, start: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let take = std.num.min(MP3_SCAN, if src.size > start { src.size - start } else { 0 })
+    if take < 4 {
+        return .None
+    }
+    let buf = aud_read(src, start, take)?
+    let i: u64 = 0
+    while i + 4 <= buf.len() {
+        if mp3_header_ok(buf, i) {
+            return .Some(start + i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn looks_mpeg_frame(prefix: [u8]) -> bool {
+    if prefix.len() < 4 {
+        return false
+    }
+    mp3_header_ok(prefix, 0)
+}
+
+priv fn mp3_header_ok(data: [u8], at: u64) -> bool {
+    if at + 4 > data.len() {
+        return false
+    }
+    if data[at] != 0xff || (data[at + 1] & 0xe0) != 0xe0 {
+        return false
+    }
+    let ver = (data[at + 1] >> 3) & 3
+    let layer = (data[at + 1] >> 1) & 3
+    let br = (data[at + 2] >> 4) & 15
+    let sr = (data[at + 2] >> 2) & 3
+    ver != 1 && layer != 0 && br != 0 && br != 15 && sr != 3
+}
+
+priv fn mp3_parse_header(hdr: [u8], mut info: Mp3Info, path: str) fails { Error } {
+    if hdr.len() < 4 || !mp3_header_ok(hdr, 0) {
+        fail .Malformed { path: path.clone(), detail: "bogus MPEG frame header" }
+    }
+    let ver_bits = (hdr[1] >> 3) & 3
+    let layer_bits = (hdr[1] >> 1) & 3
+    info.version = match ver_bits {
+        0 => "2.5",
+        2 => "2",
+        _ => "1",
+    }
+    info.layer = match layer_bits {
+        1 => 3,
+        2 => 2,
+        _ => 1,
+    }
+    let br_idx = ((hdr[2] >> 4) & 15).to_u64()
+    let sr_idx = ((hdr[2] >> 2) & 3).to_u64()
+    info.bitrate = mp3_bitrate(ver_bits.to_u64(), info.layer, br_idx)
+    info.sample_rate = mp3_rate(ver_bits.to_u64(), sr_idx)
+    let mode = (hdr[3] >> 6) & 3
+    info.channel_mode = match mode {
+        0 => "stereo",
+        1 => "joint stereo",
+        2 => "dual channel",
+        _ => "mono",
+    }
+    info.channels = if mode == 3 { 1 } else { 2 }
+    if info.layer == 1 {
+        info.samples_per_frame = 384
+    } else {
+        if info.layer == 3 && ver_bits != 3 {
+            info.samples_per_frame = 576
+        } else {
+            info.samples_per_frame = 1152
+        }
+    }
+    if info.bitrate == 0 || info.sample_rate == 0 {
+        fail .Malformed { path: path.clone(), detail: "bogus MPEG bitrate or sample rate" }
+    }
+}
+
+priv fn mp3_bitrate(ver: u64, layer: u64, idx: u64) -> u64 {
+    if idx == 0 || idx > 14 {
+        return 0
+    }
+    if ver == 3 {
+        if layer == 1 {
+            let t: [u64] = [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448]
+            return t[idx] * 1000
+        }
+        if layer == 2 {
+            let t: [u64] = [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384]
+            return t[idx] * 1000
+        }
+        let t: [u64] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+        return t[idx] * 1000
+    }
+    if layer == 1 {
+        let t: [u64] = [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256]
+        return t[idx] * 1000
+    }
+    let t: [u64] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+    t[idx] * 1000
+}
+
+priv fn mp3_rate(ver: u64, idx: u64) -> u64 {
+    if idx > 2 {
+        return 0
+    }
+    if ver == 3 {
+        let t: [u64] = [44100, 48000, 32000]
+        return t[idx]
+    }
+    if ver == 2 {
+        let t: [u64] = [22050, 24000, 16000]
+        return t[idx]
+    }
+    let t: [u64] = [11025, 12000, 8000]
+    t[idx]
+}
+
+priv fn mp3_frame_size(info: Mp3Info, padding: u64) -> u64 {
+    if info.sample_rate == 0 {
+        return 0
+    }
+    if info.layer == 1 {
+        return (12 * info.bitrate / info.sample_rate + padding) * 4
+    }
+    let coeff = if info.layer == 3 && info.version != "1" { 72 } else { 144 }
+    coeff * info.bitrate / info.sample_rate + padding
+}
+
+priv fn mp3_read_vbr(src: AudSrc, start: u64, mut info: Mp3Info) needs { std.sys.Fs } fails { Error } {
+    let take = std.num.min(192, if src.size > start { src.size - start } else { 0 })
+    if take < 16 {
+        return
+    }
+    let buf = aud_read(src, start, take)?
+    let xing = mp3_find_magic(buf, b"Xing")
+    let info_at = mp3_find_magic(buf, b"Info")
+    let vbri = mp3_find_magic(buf, b"VBRI")
+    if xing is .Some(at) {
+        mp3_take_xing(buf, at, "Xing", mut info)
+        return
+    }
+    if info_at is .Some(at) {
+        mp3_take_xing(buf, at, "Info", mut info)
+        return
+    }
+    if vbri is .Some(at) {
+        if at + 18 <= buf.len() {
+            info.frames = aud_be32(buf, at + 14)
+            info.vbr = "VBRI"
+        }
+    }
+}
+
+priv fn mp3_find_magic(buf: [u8], magic: [u8]) -> Option<u64> {
+    if buf.len() < magic.len() {
+        return .None
+    }
+    let i: u64 = 0
+    while i + magic.len() <= buf.len() {
+        if bytes_eq_at(buf, i, magic) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn mp3_take_xing(buf: [u8], at: u64, label: str, mut info: Mp3Info) {
+    if at + 8 > buf.len() {
+        return
+    }
+    let flags = aud_be32(buf, at + 4)
+    info.vbr = label.clone()
+    if (flags & 1) != 0 && at + 12 <= buf.len() {
+        info.frames = aud_be32(buf, at + 8)
+    }
+}
+
+priv fn mp3_count_frames(src: AudSrc, start: u64, mut info: Mp3Info) needs { std.sys.Fs } fails { Error } {
+    let at = start
+    let n: u64 = 0
+    while n < 256 && at + 4 <= src.size {
+        let hdr = aud_read(src, at, 4)?
+        if hdr.len() < 4 || !mp3_header_ok(hdr, 0) {
+            break
+        }
+        let pad = ((hdr[2] >> 1) & 1).to_u64()
+        let sz = mp3_frame_size(info, pad)
+        if sz < 4 {
+            break
+        }
+        at += sz
+        n += 1
+    }
+    if n >= 256 {
+        info.notes.push("frame count stopped at 256 frames")
+        if info.audio_len > 0 && info.bitrate > 0 {
+            let est = info.audio_len * 8 / (info.bitrate / 1000) / 1000
+            info.notes.push("CBR duration uses bitrate estimate after early stop")
+            let _ = est
+        }
+    }
+    if info.frames == 0 {
+        info.frames = n
+    }
+}
+
+priv fn mp3_duration_str(info: Mp3Info) -> str {
+    if info.sample_rate == 0 {
+        return "0s"
+    }
+    let stopped = false
+    for n in info.notes {
+        if n.contains("early stop") {
+            stopped = true
+        }
+    }
+    if info.frames > 0 && info.samples_per_frame > 0 && (!stopped || !info.vbr.is_empty()) {
+        return aud_duration_str(info.frames * info.samples_per_frame, info.sample_rate)
+    }
+    if info.bitrate > 0 && info.audio_len > 0 {
+        let samples = info.audio_len * 8 * info.sample_rate / info.bitrate
+        return aud_duration_str(samples, info.sample_rate)
+    }
+    "0s"
+}
