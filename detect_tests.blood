@@ -37,7 +37,10 @@ test "rtf magic and odf epub mimetype prefixes" {
 
 test "pdf and media magic" {
     assert detect("doc", b"%PDF-1.7", false) == .Pdf
-    assert detect("song", b"ID3....", false) == .Audio
+    assert detect("song", b"ID3....", false) == .Mp3
+    assert detect("song", b"fLaC....", false) == .Flac
+    assert detect("song", b"OggS............OpusHead", false) == .Opus
+    assert detect("song", b"OggS............vorbis", false) == .Ogg
     assert detect("clip", b"\x00\x00\x00\x18ftypisom", false) == .Video
     assert detect("tone", b"RIFF\x00\x00\x00\x00WAVE", false) == .Wav
 }

@@ -74,8 +74,17 @@ priv fn magic_kind(prefix: [u8]) -> Option<Kind> {
     if starts_with_bytes(prefix, b"PK\x03\x04") || starts_with_bytes(prefix, b"PK\x05\x06") || starts_with_bytes(prefix, b"PK\x07\x08") {
         return .Some(.Zip)
     }
-    if starts_with_bytes(prefix, b"ID3") || starts_with_bytes(prefix, b"fLaC") || starts_with_bytes(prefix, b"OggS") {
-        return .Some(.Audio)
+    if starts_with_bytes(prefix, b"ID3") {
+        return .Some(.Mp3)
+    }
+    if looks_mpeg_frame(prefix) {
+        return .Some(.Mp3)
+    }
+    if starts_with_bytes(prefix, b"fLaC") {
+        return .Some(.Flac)
+    }
+    if starts_with_bytes(prefix, b"OggS") {
+        return .Some(ogg_kind_from_prefix(prefix))
     }
     if starts_with_bytes(prefix, b"RIFF") && bytes_eq_at(prefix, 8, b"WAVE") {
         return .Some(.Wav)
@@ -345,10 +354,12 @@ priv fn kind_from_ext(ext: str) -> Option<Kind> {
         "ods" => .Some(.Ods),
         "odp" => .Some(.Odp),
         "epub" => .Some(.Epub),
-        "mp3" => .Some(.Audio),
+        "mp3" => .Some(.Mp3),
         "wav" => .Some(.Wav),
-        "flac" => .Some(.Audio),
-        "ogg" => .Some(.Audio),
+        "flac" => .Some(.Flac),
+        "ogg" => .Some(.Ogg),
+        "oga" => .Some(.Ogg),
+        "opus" => .Some(.Opus),
         "m4a" => .Some(.Audio),
         "aac" => .Some(.Audio),
         "mp4" => .Some(.Video),

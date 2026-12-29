@@ -1,0 +1,431 @@
+namespace drishti
+
+const AUD_MAX_PEAKS: u64 = 256
+const AUD_PCM_LIMIT: u64 = 96_000
+const AUD_COVER_CAP: u64 = 1_048_576
+const AUD_READ_CAP: u64 = 1_048_576
+
+pub struct AudSrc {
+    pub path: str
+    pub mem: Vec<u8>
+    pub size: u64
+    pub use_mem: bool
+}
+
+pub struct AudCover {
+    pub mime: str
+    pub bytes: Vec<u8>
+}
+
+pub fn aud_src_path(path: str) -> AudSrc needs { std.sys.Fs } fails { Error } {
+    let st = stat_path(path)?
+    AudSrc { path: path.clone(), mem: [], size: st.len, use_mem: false }
+}
+
+pub fn aud_src_bytes(path: str, data: [u8]) -> AudSrc {
+    AudSrc { path: path.clone(), mem: aud_copy(data), size: data.len(), use_mem: true }
+}
+
+pub fn aud_read(src: AudSrc, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if n > AUD_READ_CAP {
+        fail .Limit { path: src.path.clone(), detail: "audio read exceeds 1 MiB cap" }
+    }
+    if src.use_mem {
+        return aud_slice(src.mem, at, n)
+    }
+    read_span(src.path, at, n)?
+}
+
+pub fn aud_copy(data: [u8]) -> Vec<u8> {
+    let mem = Vec.with_capacity(data.len())
+    for b in data {
+        mem.push(b)
+    }
+    mem
+}
+
+pub fn aud_slice(data: [u8], at: u64, n: u64) -> Vec<u8> {
+    let out = Vec.new()
+    if at >= data.len() {
+        return out
+    }
+    let end = std.num.min(data.len(), at + n)
+    for i in at..end {
+        out.push(data[i])
+    }
+    out
+}
+
+pub fn aud_le16(data: [u8], at: u64) -> u64 {
+    if at + 2 > data.len() {
+        return 0
+    }
+    data[at].to_u64() | (data[at + 1].to_u64() << 8)
+}
+
+pub fn aud_le32(data: [u8], at: u64) -> u64 {
+    if at + 4 > data.len() {
+        return 0
+    }
+    data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16) | (data[at + 3].to_u64() << 24)
+}
+
+pub fn aud_le64(data: [u8], at: u64) -> u64 {
+    aud_le32(data, at) | (aud_le32(data, at + 4) << 32)
+}
+
+pub fn aud_be16(data: [u8], at: u64) -> u64 {
+    if at + 2 > data.len() {
+        return 0
+    }
+    (data[at].to_u64() << 8) | data[at + 1].to_u64()
+}
+
+pub fn aud_be32(data: [u8], at: u64) -> u64 {
+    if at + 4 > data.len() {
+        return 0
+    }
+    (data[at].to_u64() << 24) | (data[at + 1].to_u64() << 16) | (data[at + 2].to_u64() << 8) | data[at + 3].to_u64()
+}
+
+pub fn aud_be24(data: [u8], at: u64) -> u64 {
+    if at + 3 > data.len() {
+        return 0
+    }
+    (data[at].to_u64() << 16) | (data[at + 1].to_u64() << 8) | data[at + 2].to_u64()
+}
+
+pub fn aud_synchsafe(data: [u8], at: u64) -> u64 {
+    if at + 4 > data.len() {
+        return 0
+    }
+    ((data[at].to_u64() & 0x7f) << 21) | ((data[at + 1].to_u64() & 0x7f) << 14) | ((data[at + 2].to_u64() & 0x7f) << 7) | (data[at + 3].to_u64() & 0x7f)
+}
+
+pub fn aud_ascii(data: [u8], at: u64, n: u64) -> str {
+    let s = ""
+    let i: u64 = 0
+    while i < n && at + i < data.len() {
+        let b = data[at + i]
+        if b == 0 {
+            break
+        }
+        if b >= 32 && b < 127 {
+            s.push_scalar(b.to_u32())
+        }
+        i += 1
+    }
+    s
+}
+
+pub fn aud_utf8_or_latin(data: [u8], at: u64, n: u64) -> str {
+    let raw = aud_slice(data, at, n)
+    let trimmed = Vec.new()
+    for b in raw {
+        if b == 0 {
+            break
+        }
+        trimmed.push(b)
+    }
+    lossy(trimmed)
+}
+
+pub fn aud_duration_str(samples: u64, rate: u64) -> str {
+    if rate == 0 {
+        return "0s"
+    }
+    let ms = samples * 1000 / rate
+    let s = ""
+    s.push_u64(ms / 1000)
+    s.push(".")
+    let frac = ms % 1000
+    if frac < 100 {
+        s.push("0")
+    }
+    if frac < 10 {
+        s.push("0")
+    }
+    s.push_u64(frac)
+    s.push("s")
+    s
+}
+
+pub fn aud_hex(data: [u8], at: u64, n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let s = ""
+    let i: u64 = 0
+    while i < n && at + i < data.len() {
+        let b = data[at + i]
+        s.push_scalar(digits.byte((b >> 4).to_u64()).to_u32())
+        s.push_scalar(digits.byte((b & 15).to_u64()).to_u32())
+        i += 1
+    }
+    s
+}
+
+pub fn aud_write_wave(peaks: Vec<(i64, i64)>, opts: Options, mut out: std.bytes.Bytes) {
+    let glyphs = " .:-=+*#%@"
+    for p in peaks {
+        let amp = aud_amp(p.0, p.1)
+        let idx = amp * (glyphs.len() - 1) / 1000
+        out.push_byte(glyphs.byte(idx))
+    }
+    out.push_byte('\n')
+    if opts.color {
+        out.push_str("peaks ")
+        let shown: u64 = 0
+        for p in peaks {
+            if shown >= 8 {
+                break
+            }
+            if shown > 0 {
+                out.push_str(" ")
+            }
+            out.push_str(aud_i64(p.0))
+            out.push_str("..")
+            out.push_str(aud_i64(p.1))
+            shown += 1
+        }
+        if peaks.len() > 8 {
+            out.push_str(" ...")
+        }
+        out.push_byte('\n')
+    }
+}
+
+pub fn aud_raster(peaks: Vec<(i64, i64)>, width: u64, height: u64) -> (u32, u32, Vec<u8>) {
+    let w = if width < 8 { 8 } else { width }
+    let h = if height < 16 { 16 } else { height }
+    let pixels: Vec<u8> = Vec.with_capacity(w * h * 4)
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            pixels.push(0x0d)
+            pixels.push(0x11)
+            pixels.push(0x17)
+            pixels.push(0xff)
+            x += 1
+        }
+        y += 1
+    }
+    if peaks.is_empty() {
+        return (w.to_u32(), h.to_u32(), pixels)
+    }
+    let mid = h / 2
+    let i: u64 = 0
+    while i < peaks.len() && i < w {
+        let p = peaks[i]
+        let top_amp = aud_amp(0, p.1)
+        let bot_amp = aud_amp(p.0, 0)
+        let up = top_amp * (mid - 1) / 1000
+        let dn = bot_amp * (h - mid - 1) / 1000
+        let yy = if up > mid { 0 } else { mid - up }
+        while yy <= mid + dn && yy < h {
+            let at = (yy * w + i) * 4
+            if at + 3 < pixels.len() {
+                pixels[at] = 0xe1
+                pixels[at + 1] = 0x1d
+                pixels[at + 2] = 0x48
+            }
+            yy += 1
+        }
+        i += 1
+    }
+    (w.to_u32(), h.to_u32(), pixels)
+}
+
+pub fn aud_peaks_from_pcm16(pcm: [u8], cols: u64) -> Vec<(i64, i64)> {
+    let peaks = Vec.new()
+    if cols == 0 || pcm.len() < 2 {
+        return peaks
+    }
+    let frames = pcm.len() / 2
+    let c: u64 = 0
+    while c < cols {
+        let start = c * frames / cols
+        let end = (c + 1) * frames / cols
+        let mut_min: i64 = 0
+        let mut_max: i64 = 0
+        let mut_seen = false
+        let i = start
+        while i < end && i < frames {
+            let sample = aud_le_i16(pcm, i * 2)
+            if !mut_seen {
+                mut_min = sample
+                mut_max = sample
+                mut_seen = true
+            } else {
+                if sample < mut_min {
+                    mut_min = sample
+                }
+                if sample > mut_max {
+                    mut_max = sample
+                }
+            }
+            i += 1
+        }
+        peaks.push((mut_min, mut_max))
+        c += 1
+    }
+    peaks
+}
+
+pub fn aud_le_i16(data: [u8], at: u64) -> i64 {
+    let v = aud_le16(data, at)
+    if v >= 32768 {
+        v.to_i64() - 65536
+    } else {
+        v.to_i64()
+    }
+}
+
+priv fn aud_amp(lo: i64, hi: i64) -> u64 {
+    let a = if lo < 0 { 0 - lo } else { lo }
+    let b = if hi < 0 { 0 - hi } else { hi }
+    let m = if a > b { a } else { b }
+    if m <= 0 {
+        return 0
+    }
+    if m >= 32767 {
+        return 1000
+    }
+    (m.to_u64() * 1000) / 32767
+}
+
+priv fn aud_i64(n: i64) -> str {
+    let s = ""
+    s.push_i64(n)
+    s
+}
+
+pub fn audio_play_file(path: str) -> str needs { std.sys.Host } {
+    let players = ["ffplay", "mpv", "mpg123", "ogg123", "flac", "aplay", "paplay", "afplay"]
+    for name in players {
+        if aud_try_play(name, path) {
+            return ""
+        }
+    }
+    "note: no system audio player found (tried ffplay, mpv, mpg123, ogg123, flac, aplay, paplay, afplay)"
+}
+
+priv fn aud_try_play(name: str, path: str) -> bool needs { std.sys.Host } {
+    let cmd = std.sys.command(name)
+    if name == "ffplay" {
+        std.sys.arg(mut cmd, "-nodisp")
+        std.sys.arg(mut cmd, "-autoexit")
+        std.sys.arg(mut cmd, "-loglevel")
+        std.sys.arg(mut cmd, "quiet")
+    }
+    if name == "mpv" {
+        std.sys.arg(mut cmd, "--no-video")
+        std.sys.arg(mut cmd, "--really-quiet")
+    }
+    std.sys.arg(mut cmd, path)
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => false
+    }
+}
+
+pub fn aud_ffmpeg_pcm(path: str) -> Vec<u8> needs { std.sys.Host } {
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.arg(mut cmd, "-nostdin")
+    std.sys.arg(mut cmd, "-hide_banner")
+    std.sys.arg(mut cmd, "-v")
+    std.sys.arg(mut cmd, "error")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, "-t")
+    std.sys.arg(mut cmd, "6")
+    std.sys.arg(mut cmd, "-ac")
+    std.sys.arg(mut cmd, "1")
+    std.sys.arg(mut cmd, "-ar")
+    std.sys.arg(mut cmd, "8000")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "s16le")
+    std.sys.arg(mut cmd, "-")
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    try {
+        let got = std.sys.run_bytes(cmd, AUD_PCM_LIMIT)?
+        if got.spawn is .Some(_) {
+            return []
+        }
+        got.stdout
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+}
+
+pub fn aud_preview_wave(path: str, src: AudSrc, cols: u64, opts: Options, mut out: std.bytes.Bytes, flac_peaks: Vec<(i64, i64)>) needs { std.sys.Fs, std.sys.Host } {
+    if !opts.preview {
+        return
+    }
+    let width = if cols < 8 { 8 } else { std.num.min(cols, AUD_MAX_PEAKS) }
+    if !flac_peaks.is_empty() {
+        out.push_str("waveform:\n")
+        aud_write_wave(flac_peaks, opts, mut out)
+        return
+    }
+    if src.use_mem {
+        out.push_str("note: waveform preview needs a file path and ffmpeg for this format\n")
+        return
+    }
+    let pcm = aud_ffmpeg_pcm(path)
+    if pcm.len() < 2 {
+        out.push_str("note: no waveform decoder found (install ffmpeg for MP3/Vorbis/Opus peaks)\n")
+        return
+    }
+    let peaks = aud_peaks_from_pcm16(pcm, width)
+    out.push_str("waveform:\n")
+    aud_write_wave(peaks, opts, mut out)
+}
+
+pub fn audio_gui_raster(path: str, kind: Kind, width: u64, height: u64) -> (u32, u32, Vec<u8>) needs { std.sys.Fs, std.sys.Host } fails { Error } {
+    let cover = audio_cover_bytes(path, kind)?
+    if cover.bytes.len() > 8 && cover.bytes.len() <= AUD_COVER_CAP {
+        let decoded = false
+        let cw: u32 = 0
+        let ch: u32 = 0
+        let cpix: Vec<u8> = []
+        try {
+            let img = image.decode(cover.bytes, image.Caps.default())?
+            let pixels = img.w.to_u64() * img.h.to_u64()
+            if pixels > 0 && pixels <= image.DEFAULT_MAX_PIXELS {
+                decoded = true
+                cw = img.w
+                ch = img.h
+                cpix = img.pixels
+            }
+        } catch {
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+                decoded = false
+            }
+        }
+        if decoded {
+            return (cw, ch, cpix)
+        }
+    }
+    if kind is .Flac {
+        let peaks = flac_prefix_peaks(path, width)?
+        if !peaks.is_empty() {
+            return aud_raster(peaks, width, height)
+        }
+    }
+    let pcm = aud_ffmpeg_pcm(path)
+    let peaks = aud_peaks_from_pcm16(pcm, width)
+    aud_raster(peaks, width, height)
+}
+
+pub fn audio_cover_bytes(path: str, kind: Kind) -> AudCover needs { std.sys.Fs } fails { Error } {
+    if kind is .Mp3 {
+        return mp3_cover(path)?
+    }
+    if kind is .Flac {
+        return flac_cover(path)?
+    }
+    AudCover { mime: "", bytes: [] }
+}
+

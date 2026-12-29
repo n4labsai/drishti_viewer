@@ -77,6 +77,11 @@ pub fn gui_badge_for_path(path: str, kind: Kind, is_dir: bool) -> str {
         "feather" => "FTHR",
         "avro" => "AVRO",
         "wav" => "WAV",
+        "mp3" => "MP3",
+        "flac" => "FLAC",
+        "ogg" => "OGG",
+        "oga" => "OGG",
+        "opus" => "OPUS",
         "xsd" => "XML",
         "xsl" => "XML",
         "xslt" => "XML",
@@ -123,6 +128,10 @@ pub fn gui_badge(kind: Kind, is_dir: bool) -> str {
         .Arrow => "ARRW",
         .Avro => "AVRO",
         .Wav => "WAV",
+        .Mp3 => "MP3",
+        .Flac => "FLAC",
+        .Ogg => "OGG",
+        .Opus => "OPUS",
     }
 }
 
@@ -426,6 +435,21 @@ priv fn gui_read_doc(path: str, part: u64) -> GuiDoc needs { std.sys.Fs, std.sys
     if kind is .Wav {
         try {
             let raster = wav_gui_raster(path, 320, 96)?
+            doc.image_w = raster.0
+            doc.image_h = raster.1
+            doc.pixels = raster.2
+        } catch {
+            Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                doc.error = detail
+            },
+            Error.Missing { path: missing } => {
+                doc.error = missing
+            }
+        }
+    }
+    if kind is .Mp3 || kind is .Flac || kind is .Ogg || kind is .Opus {
+        try {
+            let raster = audio_gui_raster(path, kind, 320, 96)?
             doc.image_w = raster.0
             doc.image_h = raster.1
             doc.pixels = raster.2

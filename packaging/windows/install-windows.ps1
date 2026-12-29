@@ -21,7 +21,7 @@ Set-ItemProperty -Path $prog -Name "(default)" -Value "Drishti File"
 New-Item -Path "$prog\shell\open\command" -Force | Out-Null
 Set-ItemProperty -Path "$prog\shell\open\command" -Name "(default)" -Value "`"$exe`" --gui `"%1`""
 
-$exts = @(".txt", ".md", ".csv", ".tsv", ".json", ".pdf", ".rtf", ".zip", ".epub", ".xlsx", ".docx", ".pptx", ".odt", ".ods", ".odp", ".png", ".jpg", ".jpeg", ".gif", ".webp")
+$exts = @(".txt", ".md", ".csv", ".tsv", ".json", ".pdf", ".rtf", ".zip", ".epub", ".xlsx", ".docx", ".pptx", ".odt", ".ods", ".odp", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".wav", ".mp3", ".flac", ".ogg", ".opus")
 foreach ($ext in $exts) {
     $key = "HKCU:\Software\Classes\$ext\OpenWithProgids"
     New-Item -Path $key -Force | Out-Null

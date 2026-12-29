@@ -36,6 +36,10 @@ pub enum Kind {
     Arrow
     Avro
     Wav
+    Mp3
+    Flac
+    Ogg
+    Opus
 }
 
 pub fn Kind.label(k: Kind) -> str {
@@ -72,6 +76,10 @@ pub fn Kind.label(k: Kind) -> str {
         .Arrow => "arrow",
         .Avro => "avro",
         .Wav => "wav",
+        .Mp3 => "mp3",
+        .Flac => "flac",
+        .Ogg => "ogg",
+        .Opus => "opus",
     }
 }
 
@@ -79,6 +87,13 @@ pub fn Kind.is_v1(k: Kind) -> bool {
     match k {
         .Audio | .Video => false,
         _ => true,
+    }
+}
+
+pub fn Kind.is_wave_audio(k: Kind) -> bool {
+    match k {
+        .Wav | .Mp3 | .Flac | .Ogg | .Opus => true,
+        _ => false,
     }
 }
 
