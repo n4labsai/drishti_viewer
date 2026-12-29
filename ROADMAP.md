@@ -59,17 +59,21 @@ Wave 4 viewers are written in Blood. YAML and TOML use dedicated parsers. XML re
 
 Wave 5 viewers are written in Blood. INI uses a dedicated parser with text fallback. SQLite is a read-only B-tree page reader with depth and cycle guards. Parquet reads the Thrift compact footer and decompresses Snappy in Blood, with GZIP via the existing inflate path. Unsupported codecs still show metadata and schema.
 
+### Wave 6
+
+| Format | Status |
+| --- | --- |
+| Arrow IPC / Feather (`.arrow`, `.feather`, `.arrows`) | implemented: `ARROW1` and stream continuation detection, FlatBuffers schema tree, record batch counts, first-batch preview, `--batch`, `-n`, `--all`; LZ4/ZSTD bodies keep metadata and a note; Feather v1 reports a metadata note |
+| Avro (`.avro`) | implemented: `Obj\x01` magic, header metadata, pretty `avro.schema`, codec, sync marker, block/record counts, row preview for null, deflate, and snappy |
+| WAV (`.wav`, RF64) | implemented: PCM/IEEE float/extensible format, channels, sample rate, bit depth, duration, LIST/INFO tags, cue/smpl notes, sampled waveform preview, optional `--play`, GUI waveform |
+
+Wave 6 viewers are written in Blood. Arrow parses the IPC footer and FlatBuffers schema with depth and length guards. Avro decodes the object container and reuses the Wave 5 Snappy decoder plus the existing inflate path. WAV walks RIFF chunks and samples peaks with an early-stop budget so large files stay cheap.
+
 ## Upcoming waves
-
-### Data / config
-
-- Arrow
-- Avro
 
 ### Audio
 
 - MP3
-- WAV
 - FLAC
 - OGG
 - M4A

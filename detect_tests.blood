@@ -39,6 +39,7 @@ test "pdf and media magic" {
     assert detect("doc", b"%PDF-1.7", false) == .Pdf
     assert detect("song", b"ID3....", false) == .Audio
     assert detect("clip", b"\x00\x00\x00\x18ftypisom", false) == .Video
+    assert detect("tone", b"RIFF\x00\x00\x00\x00WAVE", false) == .Wav
 }
 
 test "extension fallback for text families" {

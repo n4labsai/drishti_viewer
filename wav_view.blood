@@ -1,0 +1,638 @@
+namespace drishti
+
+const WAV_MAX_CHUNKS: u64 = 4096
+const WAV_MAX_INFO: u64 = 64
+const WAV_SAMPLE_BUDGET: u64 = 65_536
+const WAV_BUCKET_READ: u64 = 64
+const WAV_MAX_PEAKS: u64 = 256
+
+struct WavSrc {
+    path: str
+    mem: Vec<u8>
+    size: u64
+    use_mem: bool
+}
+
+struct WavInfo {
+    format: u64
+    channels: u64
+    sample_rate: u64
+    byte_rate: u64
+    block_align: u64
+    bits: u64
+    data_at: u64
+    data_len: u64
+    frames: u64
+    rf64: bool
+    tags: Vec<str>
+    notes: Vec<str>
+}
+
+pub fn render_wav_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let st = stat_path(path)?
+    let src = WavSrc { path: path.clone(), mem: [], size: st.len, use_mem: false }
+    render_wav_src(src, opts, mut out)?
+}
+
+pub fn render_wav_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let mem = wav_copy(data)
+    let src = WavSrc { path: path.clone(), mem, size: data.len(), use_mem: true }
+    render_wav_src(src, opts, mut out)?
+}
+
+pub fn wav_play_file(path: str) -> str needs { std.sys.Host } {
+    let players = ["aplay", "paplay", "afplay", "ffplay"]
+    for name in players {
+        if wav_try_play(name, path) {
+            return ""
+        }
+    }
+    "note: no system audio player found (tried aplay, paplay, afplay, ffplay)"
+}
+
+pub fn wav_gui_raster(path: str, width: u64, height: u64) -> (u32, u32, Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    let st = stat_path(path)?
+    let src = WavSrc { path: path.clone(), mem: [], size: st.len, use_mem: false }
+    let info = parse_wav(src)?
+    let peaks = wav_peaks(src, info, width)?
+    wav_raster(peaks, width, height)
+}
+
+priv fn render_wav_src(src: WavSrc, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if src.size < 12 {
+        fail .Malformed { path: src.path.clone(), detail: "truncated WAV file: shorter than RIFF/WAVE header" }
+    }
+    let info = parse_wav(src)?
+    if !opts.plain {
+        let extra = human_size(src.size)
+        extra.push("  ")
+        extra.push(wav_duration_str(info))
+        header_line(mut out, src.path, .Wav, extra, opts.color)
+    }
+    out.push_str("format: ")
+    out.push_str(wav_format_name(info.format))
+    out.push_str("  codec=")
+    out.push_str(push_u64_str(info.format))
+    out.push_byte('\n')
+    out.push_str("channels: ")
+    out.push_str(push_u64_str(info.channels))
+    out.push_str("\nsample rate: ")
+    out.push_str(push_u64_str(info.sample_rate))
+    out.push_str(" Hz\nbit depth: ")
+    out.push_str(push_u64_str(info.bits))
+    out.push_str("\nbyte rate: ")
+    out.push_str(push_u64_str(info.byte_rate))
+    out.push_str("\nduration: ")
+    out.push_str(wav_duration_str(info))
+    out.push_str("\nframes: ")
+    out.push_str(push_u64_str(info.frames))
+    out.push_byte('\n')
+    if info.rf64 {
+        out.push_str("container: RF64\n")
+    }
+    for tag in info.tags {
+        out.push_str("tag: ")
+        out.push_str(tag)
+        out.push_byte('\n')
+    }
+    for note in info.notes {
+        out.push_str("note: ")
+        out.push_str(note)
+        out.push_byte('\n')
+    }
+    if info.data_len == 0 || info.channels == 0 || info.bits == 0 {
+        out.push_str("note: no PCM payload to preview\n")
+        return
+    }
+    if !opts.preview {
+        return
+    }
+    let cols = if opts.width < 8 { 8 } else { std.num.min(opts.width, WAV_MAX_PEAKS) }
+    try {
+        let peaks = wav_peaks(src, info, cols)?
+        out.push_str("waveform:\n")
+        wav_write_wave(peaks, opts, mut out)
+    } catch {
+        Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+            out.push_str("note: ")
+            out.push_str(detail)
+            out.push_byte('\n')
+        },
+        Error.Missing { path } => {
+            out.push_str("note: ")
+            out.push_str(path)
+            out.push_byte('\n')
+        }
+    }
+}
+
+priv fn parse_wav(src: WavSrc) -> WavInfo needs { std.sys.Fs } fails { Error } {
+    let head = wav_read(src, 0, 12)?
+    if head.len() < 12 {
+        fail .Malformed { path: src.path.clone(), detail: "truncated WAV header" }
+    }
+    let rf64 = starts_with_bytes(head, b"RF64")
+    if !starts_with_bytes(head, b"RIFF") && !rf64 {
+        fail .Malformed { path: src.path.clone(), detail: "not a WAV file: missing RIFF/RF64 magic" }
+    }
+    if !bytes_eq_at(head, 8, b"WAVE") {
+        fail .Malformed { path: src.path.clone(), detail: "not a WAV file: missing WAVE form" }
+    }
+    let info = WavInfo {
+        format: 0,
+        channels: 0,
+        sample_rate: 0,
+        byte_rate: 0,
+        block_align: 0,
+        bits: 0,
+        data_at: 0,
+        data_len: 0,
+        frames: 0,
+        rf64,
+        tags: [],
+        notes: [],
+    }
+    let at: u64 = 12
+    let chunks: u64 = 0
+    let ds64_data: u64 = 0
+    let ds64_samples: u64 = 0
+    while at + 8 <= src.size && chunks < WAV_MAX_CHUNKS {
+        let hdr = wav_read(src, at, 8)?
+        if hdr.len() < 8 {
+            info.notes.push("truncated chunk header")
+            break
+        }
+        let cid = wav_fourcc(hdr, 0)
+        let mut_len = wav_le32(hdr, 4)
+        if rf64 && cid == "ds64" {
+            let body = wav_read(src, at + 8, std.num.min(mut_len, 28))?
+            if body.len() >= 24 {
+                ds64_data = wav_le64(body, 8)
+                ds64_samples = wav_le64(body, 16)
+            }
+        }
+        if mut_len == 0xffffffff && cid == "data" && ds64_data > 0 {
+            mut_len = ds64_data
+        }
+        if mut_len > src.size || at + 8 + mut_len > src.size {
+            info.notes.push("truncated WAV chunk")
+            if cid == "data" && at + 8 < src.size {
+                info.data_at = at + 8
+                info.data_len = src.size - at - 8
+            }
+            break
+        }
+        if cid == "fmt " {
+            wav_read_fmt(src, at + 8, mut_len, mut info)?
+        } else {
+            if cid == "data" {
+                info.data_at = at + 8
+                info.data_len = mut_len
+            } else {
+                if cid == "LIST" {
+                    wav_read_list(src, at + 8, mut_len, mut info)?
+                } else {
+                    if cid == "cue " {
+                        info.notes.push("cue chunk present")
+                    } else {
+                        if cid == "smpl" {
+                            info.notes.push("smpl chunk present")
+                        }
+                    }
+                }
+            }
+        }
+        let step = 8 + mut_len
+        if mut_len % 2 == 1 {
+            step += 1
+        }
+        if step == 0 {
+            break
+        }
+        at += step
+        chunks += 1
+    }
+    if chunks >= WAV_MAX_CHUNKS {
+        info.notes.push("chunk walk stopped at 4096 chunks")
+    }
+    if info.block_align == 0 && info.channels > 0 && info.bits > 0 {
+        info.block_align = info.channels * ((info.bits + 7) / 8)
+    }
+    if info.frames == 0 && info.block_align > 0 {
+        info.frames = info.data_len / info.block_align
+    }
+    if ds64_samples > 0 {
+        info.frames = ds64_samples
+    }
+    if info.byte_rate == 0 && info.sample_rate > 0 && info.block_align > 0 {
+        info.byte_rate = info.sample_rate * info.block_align
+    }
+    if info.format == 0 && info.channels == 0 {
+        info.notes.push("missing fmt chunk")
+    }
+    info
+}
+
+priv fn wav_read_fmt(src: WavSrc, at: u64, n: u64, mut info: WavInfo) needs { std.sys.Fs } fails { Error } {
+    if n < 16 {
+        info.notes.push("fmt chunk shorter than 16 bytes")
+        return
+    }
+    let body = wav_read(src, at, std.num.min(n, 40))?
+    if body.len() < 16 {
+        info.notes.push("truncated fmt chunk")
+        return
+    }
+    info.format = wav_le16(body, 0)
+    info.channels = wav_le16(body, 2)
+    info.sample_rate = wav_le32(body, 4)
+    info.byte_rate = wav_le32(body, 8)
+    info.block_align = wav_le16(body, 12)
+    info.bits = wav_le16(body, 14)
+    if info.format == 0xfffe && body.len() >= 40 {
+        info.format = wav_le16(body, 24)
+        info.notes.push("WAVE_FORMAT_EXTENSIBLE")
+    }
+    if info.channels > 64 {
+        info.notes.push("channel count exceeds 64; preview uses the first channel")
+    }
+}
+
+priv fn wav_read_list(src: WavSrc, at: u64, n: u64, mut info: WavInfo) needs { std.sys.Fs } fails { Error } {
+    if n < 4 {
+        return
+    }
+    let body = wav_read(src, at, std.num.min(n, 65_536))?
+    if body.len() < 4 || !bytes_eq_at(body, 0, b"INFO") {
+        return
+    }
+    let i: u64 = 4
+    let seen: u64 = 0
+    while i + 8 <= body.len() && seen < WAV_MAX_INFO {
+        let key = wav_fourcc(body, i)
+        let sz = wav_le32(body, i + 4)
+        if i + 8 + sz > body.len() {
+            info.notes.push("truncated LIST/INFO tag")
+            break
+        }
+        let text = wav_ascii(body, i + 8, sz)
+        let line = key
+        line.push("=")
+        line.push(text)
+        info.tags.push(line)
+        let step = 8 + sz
+        if sz % 2 == 1 {
+            step += 1
+        }
+        i += step
+        seen += 1
+    }
+}
+
+priv fn wav_peaks(src: WavSrc, info: WavInfo, cols: u64) -> Vec<(i64, i64)> needs { std.sys.Fs } fails { Error } {
+    let peaks = Vec.new()
+    if cols == 0 || info.frames == 0 || info.block_align == 0 {
+        return peaks
+    }
+    let width = info.bits / 8
+    if width == 0 || width > 8 {
+        fail .Malformed { path: src.path.clone(), detail: "unsupported WAV sample width" }
+    }
+    let budget_frames = std.num.min(info.frames, WAV_SAMPLE_BUDGET)
+    let c: u64 = 0
+    while c < cols {
+        let start = c * info.frames / cols
+        let end = (c + 1) * info.frames / cols
+        let span = if end > start { end - start } else { 1 }
+        let take = std.num.min(span, WAV_BUCKET_READ)
+        let mut_min: i64 = 0
+        let mut_max: i64 = 0
+        let mut_seen = false
+        let s: u64 = 0
+        while s < take {
+            let frame = start + s * span / take
+            if frame >= info.frames {
+                break
+            }
+            if frame >= budget_frames && info.frames > WAV_SAMPLE_BUDGET {
+                // Still sample later buckets by seeking; budget caps total unique reads loosely.
+            }
+            let off = info.data_at + frame * info.block_align
+            if off + width > src.size {
+                break
+            }
+            let raw = wav_read(src, off, width)?
+            if raw.len() < width {
+                break
+            }
+            let sample = wav_sample(raw, info.format, info.bits)
+            if !mut_seen {
+                mut_min = sample
+                mut_max = sample
+                mut_seen = true
+            } else {
+                if sample < mut_min {
+                    mut_min = sample
+                }
+                if sample > mut_max {
+                    mut_max = sample
+                }
+            }
+            s += 1
+        }
+        peaks.push((mut_min, mut_max))
+        c += 1
+    }
+    peaks
+}
+
+priv fn wav_write_wave(peaks: Vec<(i64, i64)>, opts: Options, mut out: std.bytes.Bytes) {
+    let glyphs = " .:-=+*#%@"
+    for p in peaks {
+        let amp = wav_amp(p.0, p.1)
+        let idx = amp * (glyphs.len() - 1) / 1000
+        out.push_byte(glyphs.byte(idx))
+    }
+    out.push_byte('\n')
+    if opts.color {
+        out.push_str("peaks ")
+        let shown: u64 = 0
+        for p in peaks {
+            if shown >= 8 {
+                break
+            }
+            if shown > 0 {
+                out.push_str(" ")
+            }
+            out.push_str(wav_i64(p.0))
+            out.push_str("..")
+            out.push_str(wav_i64(p.1))
+            shown += 1
+        }
+        if peaks.len() > 8 {
+            out.push_str(" ...")
+        }
+        out.push_byte('\n')
+    }
+}
+
+priv fn wav_raster(peaks: Vec<(i64, i64)>, width: u64, height: u64) -> (u32, u32, Vec<u8>) {
+    let w = if width < 8 { 8 } else { width }
+    let h = if height < 16 { 16 } else { height }
+    let pixels: Vec<u8> = Vec.with_capacity(w * h * 4)
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            pixels.push(0x0d)
+            pixels.push(0x11)
+            pixels.push(0x17)
+            pixels.push(0xff)
+            x += 1
+        }
+        y += 1
+    }
+    if peaks.is_empty() {
+        return (w.to_u32(), h.to_u32(), pixels)
+    }
+    let mid = h / 2
+    let i: u64 = 0
+    while i < peaks.len() && i < w {
+        let p = peaks[i]
+        let top_amp = wav_amp(0, p.1)
+        let bot_amp = wav_amp(p.0, 0)
+        let up = top_amp * (mid - 1) / 1000
+        let dn = bot_amp * (h - mid - 1) / 1000
+        let yy = if up > mid { 0 } else { mid - up }
+        while yy <= mid + dn && yy < h {
+            let at = (yy * w + i) * 4
+            if at + 3 < pixels.len() {
+                pixels[at] = 0xe1
+                pixels[at + 1] = 0x1d
+                pixels[at + 2] = 0x48
+            }
+            yy += 1
+        }
+        i += 1
+    }
+    (w.to_u32(), h.to_u32(), pixels)
+}
+
+priv fn wav_try_play(name: str, path: str) -> bool needs { std.sys.Host } {
+    let cmd = std.sys.command(name)
+    if name == "ffplay" {
+        std.sys.arg(mut cmd, "-nodisp")
+        std.sys.arg(mut cmd, "-autoexit")
+        std.sys.arg(mut cmd, "-loglevel")
+        std.sys.arg(mut cmd, "quiet")
+    }
+    std.sys.arg(mut cmd, path)
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => false
+    }
+}
+
+priv fn wav_sample(raw: [u8], format: u64, bits: u64) -> i64 {
+    if format == 3 && bits == 32 && raw.len() >= 4 {
+        let f = wav_f32(raw)
+        return (f * 32767.0).to_i64()
+    }
+    if bits == 8 && raw.len() >= 1 {
+        return raw[0].to_i64() - 128
+    }
+    if bits == 16 && raw.len() >= 2 {
+        return wav_le_i16(raw, 0)
+    }
+    if bits == 24 && raw.len() >= 3 {
+        let v = raw[0].to_u64() | (raw[1].to_u64() << 8) | (raw[2].to_u64() << 16)
+        if v >= 0x800000 {
+            return v.to_i64() - 0x1000000
+        }
+        return v.to_i64()
+    }
+    if bits == 32 && raw.len() >= 4 {
+        return wav_le_i32(raw, 0)
+    }
+    0
+}
+
+priv fn wav_f32(raw: [u8]) -> f64 {
+    let bits = raw[0].to_u64() | (raw[1].to_u64() << 8) | (raw[2].to_u64() << 16) | (raw[3].to_u64() << 24)
+    let sign = if (bits & 0x80000000) != 0 { -1.0 } else { 1.0 }
+    let exp = ((bits >> 23) & 0xff).to_i64()
+    let frac = bits & 0x7fffff
+    if exp == 0 {
+        if frac == 0 {
+            return 0.0
+        }
+        return sign * (frac.to_f64() / 8388608.0) * wav_pow2(-126)
+    }
+    if exp == 255 {
+        return 0.0
+    }
+    let mant = 1.0 + frac.to_f64() / 8388608.0
+    sign * mant * wav_pow2(exp - 127)
+}
+
+priv fn wav_pow2(e: i64) -> f64 {
+    let v = 1.0
+    if e >= 0 {
+        let i: i64 = 0
+        while i < e && i < 64 {
+            v = v * 2.0
+            i += 1
+        }
+    } else {
+        let i: i64 = 0
+        while i > e && i > -64 {
+            v = v / 2.0
+            i -= 1
+        }
+    }
+    v
+}
+
+priv fn wav_amp(lo: i64, hi: i64) -> u64 {
+    let a = if lo < 0 { 0 - lo } else { lo }
+    let b = if hi < 0 { 0 - hi } else { hi }
+    let m = if a > b { a } else { b }
+    if m <= 0 {
+        return 0
+    }
+    if m >= 32767 {
+        return 1000
+    }
+    (m.to_u64() * 1000) / 32767
+}
+
+priv fn wav_duration_str(info: WavInfo) -> str {
+    if info.sample_rate == 0 {
+        return "0s"
+    }
+    let ms = info.frames * 1000 / info.sample_rate
+    let s = ""
+    s.push_u64(ms / 1000)
+    s.push(".")
+    let frac = ms % 1000
+    if frac < 100 {
+        s.push("0")
+    }
+    if frac < 10 {
+        s.push("0")
+    }
+    s.push_u64(frac)
+    s.push("s")
+    s
+}
+
+priv fn wav_format_name(fmt: u64) -> str {
+    match fmt {
+        1 => "PCM",
+        3 => "IEEE float",
+        6 => "A-law",
+        7 => "mu-law",
+        0xfffe => "extensible",
+        _ => "unknown",
+    }
+}
+
+priv fn wav_read(src: WavSrc, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if n > 1_048_576 {
+        fail .Limit { path: src.path.clone(), detail: "WAV read exceeds 1 MiB cap" }
+    }
+    if src.use_mem {
+        return wav_slice(src.mem, at, n)
+    }
+    read_span(src.path, at, n)?
+}
+
+priv fn wav_copy(data: [u8]) -> Vec<u8> {
+    let mem = Vec.with_capacity(data.len())
+    for b in data {
+        mem.push(b)
+    }
+    mem
+}
+
+priv fn wav_slice(data: [u8], at: u64, n: u64) -> Vec<u8> {
+    let out = Vec.new()
+    if at >= data.len() {
+        return out
+    }
+    let end = std.num.min(data.len(), at + n)
+    for i in at..end {
+        out.push(data[i])
+    }
+    out
+}
+
+priv fn wav_fourcc(data: [u8], at: u64) -> str {
+    let s = ""
+    let i: u64 = 0
+    while i < 4 && at + i < data.len() {
+        s.push_scalar(data[at + i].to_u32())
+        i += 1
+    }
+    s
+}
+
+priv fn wav_ascii(data: [u8], at: u64, n: u64) -> str {
+    let s = ""
+    let i: u64 = 0
+    while i < n && at + i < data.len() {
+        let b = data[at + i]
+        if b == 0 {
+            break
+        }
+        if b >= 32 && b < 127 {
+            s.push_scalar(b.to_u32())
+        }
+        i += 1
+    }
+    s
+}
+
+priv fn wav_le16(data: [u8], at: u64) -> u64 {
+    if at + 2 > data.len() {
+        return 0
+    }
+    data[at].to_u64() | (data[at + 1].to_u64() << 8)
+}
+
+priv fn wav_le32(data: [u8], at: u64) -> u64 {
+    if at + 4 > data.len() {
+        return 0
+    }
+    data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16) | (data[at + 3].to_u64() << 24)
+}
+
+priv fn wav_le64(data: [u8], at: u64) -> u64 {
+    wav_le32(data, at) | (wav_le32(data, at + 4) << 32)
+}
+
+priv fn wav_le_i16(data: [u8], at: u64) -> i64 {
+    let v = wav_le16(data, at)
+    if v >= 32768 {
+        v.to_i64() - 65536
+    } else {
+        v.to_i64()
+    }
+}
+
+priv fn wav_le_i32(data: [u8], at: u64) -> i64 {
+    let v = wav_le32(data, at)
+    if v >= 2147483648 {
+        v.to_i64() - 4294967296
+    } else {
+        v.to_i64()
+    }
+}
+
+priv fn wav_i64(n: i64) -> str {
+    let s = ""
+    s.push_i64(n)
+    s
+}

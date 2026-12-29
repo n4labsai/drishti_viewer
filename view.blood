@@ -27,6 +27,18 @@ pub fn render_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { s
         render_parquet_path(path, opts, mut out)?
         return
     }
+    if kind is .Arrow {
+        render_arrow_path(path, opts, mut out)?
+        return
+    }
+    if kind is .Avro {
+        render_avro_path(path, opts, mut out)?
+        return
+    }
+    if kind is .Wav {
+        render_wav_path(path, opts, mut out)?
+        return
+    }
     let data = read_all(path)?
     render_bytes(path, data, kind, opts, mut out)?
 }
@@ -44,6 +56,9 @@ pub fn render_bytes(path: str, data: [u8], kind: Kind, opts: Options, mut out: s
         .Ini => render_ini_bytes(path, data, opts, mut out)?,
         .Sqlite => render_sqlite_bytes(path, data, opts, mut out)?,
         .Parquet => render_parquet_bytes(path, data, opts, mut out)?,
+        .Arrow => render_arrow_bytes(path, data, opts, mut out)?,
+        .Avro => render_avro_bytes(path, data, opts, mut out)?,
+        .Wav => render_wav_bytes(path, data, opts, mut out)?,
         .Xlsx => render_xlsx_bytes(path, data, opts, mut out)?,
         .Docx => render_docx_bytes(path, data, opts, mut out)?,
         .Pdf => render_pdf_bytes(path, data, opts, mut out)?,
