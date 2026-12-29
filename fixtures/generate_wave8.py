@@ -231,6 +231,35 @@ def write_fragmented(path: Path) -> None:
     path.write_bytes(ftyp(b"iso5", [b"iso5", b"iso6", b"mp41"]) + moov + moof + mdat)
 
 
+def frag_video_trak(timescale: int = 25) -> bytes:
+    stbl = box(
+        b"stbl",
+        stsd_video(32, 24) + stts(0, 0) + stsc() + stsz(0, 8) + stco(),
+    )
+    minf = box(b"minf", fullbox(b"vmhd", b"\x00" * 8, flags=1) + dinf() + stbl)
+    mdia = box(b"mdia", mdhd(timescale, 0) + hdlr(b"vide", b"VideoHandler") + minf)
+    return box(b"trak", tkhd(1, 0, 32, 24, volume=0) + mdia)
+
+
+def write_frag_mehd(path: Path) -> None:
+    mehd = fullbox(b"mehd", struct.pack(">I", 2000))
+    trex = fullbox(b"trex", struct.pack(">IIIII", 1, 1, 0, 0, 0))
+    moov = box(b"moov", mvhd(1000, 0) + frag_video_trak(25) + box(b"mvex", mehd + trex))
+    moof = box(b"moof", fullbox(b"mfhd", struct.pack(">I", 1)))
+    path.write_bytes(ftyp(b"iso5", [b"iso5", b"mp41"]) + moov + moof + box(b"mdat", b"\x00" * 8))
+
+
+def write_frag_trun(path: Path) -> None:
+    trex = fullbox(b"trex", struct.pack(">IIIII", 1, 1, 0, 0, 0))
+    moov = box(b"moov", mvhd(1000, 0) + frag_video_trak(25) + box(b"mvex", trex))
+    tfhd = fullbox(b"tfhd", struct.pack(">II", 1, 1), flags=0x08)  # default sample duration
+    tfdt = fullbox(b"tfdt", struct.pack(">I", 0))
+    trun = fullbox(b"trun", struct.pack(">Ii", 50, 0), flags=0x001)  # 50 samples, use tfhd duration
+    traf = box(b"traf", tfhd + tfdt + trun)
+    moof = box(b"moof", fullbox(b"mfhd", struct.pack(">I", 1)) + traf)
+    path.write_bytes(ftyp(b"iso5", [b"iso5", b"mp41"]) + moov + moof + box(b"mdat", b"\x00" * 8))
+
+
 def write_largesize(path: Path) -> None:
     payload = b"M4A " + struct.pack(">I", 0) + b"M4A "
     ftyp_large = struct.pack(">I", 1) + b"ftyp" + struct.pack(">Q", 16 + len(payload)) + payload
@@ -363,6 +392,8 @@ def main() -> None:
     write_crafted_mp4(ROOT / "sample_crafted.mp4")
     write_crafted_mov(ROOT / "sample_crafted.mov")
     write_fragmented(ROOT / "sample_frag_crafted.mp4")
+    write_frag_mehd(ROOT / "sample_frag_mehd.mp4")
+    write_frag_trun(ROOT / "sample_frag_trun.mp4")
     write_largesize(ROOT / "sample_largesize.m4a")
     write_size0(ROOT / "sample_size0.m4a")
     write_chapters(ROOT / "sample_chapters.m4b")
