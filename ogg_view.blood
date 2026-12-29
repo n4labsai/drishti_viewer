@@ -31,31 +31,59 @@ struct OggInfo {
 
 pub fn render_ogg_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Host } fails { Error } {
     let src = aud_src_path(path)?
-    let kind = ogg_kind_of(src)?
-    render_ogg_src(src, kind, opts, mut out)?
+    render_ogg_src(src, opts, mut out)?
     let cols = if opts.width < 8 { 8 } else { opts.width }
     aud_preview_wave(path, src, cols, opts, mut out, [])
 }
 
 pub fn render_ogg_bytes(path: str, data: [u8], kind: Kind, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
     let src = aud_src_bytes(path, data)
-    render_ogg_src(src, kind, opts, mut out)?
+    let _ = kind
+    render_ogg_src(src, opts, mut out)?
     if opts.preview {
         out.push_str("note: waveform preview needs a file path and ffmpeg for OGG\n")
     }
 }
 
 pub fn ogg_kind_from_prefix(prefix: [u8]) -> Kind {
+    let first = ogg_first_codec(prefix)
+    if first is .Some(kind) {
+        return kind
+    }
     if ogg_has(prefix, b"OpusHead") {
         return .Opus
     }
     .Ogg
 }
 
-priv fn ogg_kind_of(src: AudSrc) -> Kind needs { std.sys.Fs } fails { Error } {
-    let take = std.num.min(512, src.size)
-    let prefix = aud_read(src, 0, take)?
-    ogg_kind_from_prefix(prefix)
+priv fn ogg_first_codec(prefix: [u8]) -> Option<Kind> {
+    if prefix.len() < 28 || !starts_with_bytes(prefix, b"OggS") {
+        return .None
+    }
+    let nsegs = prefix[26].to_u64()
+    let body_at = 27 + nsegs
+    if body_at >= prefix.len() {
+        return .None
+    }
+    let body_len: u64 = 0
+    let i: u64 = 0
+    while i < nsegs {
+        if 27 + i >= prefix.len() {
+            return .None
+        }
+        body_len += prefix[27 + i].to_u64()
+        i += 1
+    }
+    if body_len == 0 || body_at + 8 > prefix.len() {
+        return .None
+    }
+    if bytes_eq_at(prefix, body_at, b"OpusHead") {
+        return .Some(.Opus)
+    }
+    if body_at + 7 <= prefix.len() && prefix[body_at] == 1 && bytes_eq_at(prefix, body_at + 1, b"vorbis") {
+        return .Some(.Ogg)
+    }
+    .None
 }
 
 priv fn ogg_has(data: [u8], magic: [u8]) -> bool {
@@ -72,12 +100,12 @@ priv fn ogg_has(data: [u8], magic: [u8]) -> bool {
     false
 }
 
-priv fn render_ogg_src(src: AudSrc, kind: Kind, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+priv fn render_ogg_src(src: AudSrc, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
     if src.size < 27 {
         fail .Malformed { path: src.path.clone(), detail: "truncated OGG file: shorter than a page header" }
     }
     let info = parse_ogg(src)?
-    let show = if kind is .Opus || info.codec == "opus" { Kind.Opus } else { Kind.Ogg }
+    let show = if info.codec == "opus" { Kind.Opus } else { Kind.Ogg }
     if !opts.plain {
         let extra = human_size(src.size)
         extra.push("  ")

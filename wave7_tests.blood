@@ -28,6 +28,7 @@ test "detects wave 7 fixtures from disk" {
         assert detect_path("fixtures/sample.flac")? == .Flac
         assert detect_path("fixtures/sample.ogg")? == .Ogg
         assert detect_path("fixtures/sample.opus")? == .Opus
+        assert detect_path("fixtures/sample_multi.ogg")? == .Ogg
         assert detect_path("fixtures/sample_cbr.mp3")? == .Mp3
     }
 }
@@ -100,8 +101,13 @@ test "ogg viewer shows vorbis opus tags duration and logical streams" {
         assert opus.contains("duration:")
         let otags = render_wave7("fixtures/sample_tags.opus", Options { color: false, all: true, ..Options.defaults() })?
         assert otags.contains("TITLE=Drishti opus")
-        let multi = render_wave7("fixtures/sample_multi.ogg", Options { color: false, all: true, ..Options.defaults() })?
-        assert multi.contains("serial=")
+        let multi = render_wave7("fixtures/sample_multi.ogg", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert multi.contains("[ogg]")
+        assert !multi.contains("[opus]")
+        assert multi.contains("format: OGG Vorbis")
+        assert multi.contains("codec: vorbis")
+        assert multi.contains("serial=1 vorbis")
+        assert multi.contains("serial=2 opus")
         assert multi.contains("logical streams=2")
     }
 }
@@ -146,6 +152,21 @@ test "gui badges cover mp3 flac ogg and opus" {
     assert gui_badge_for_path("fixtures/sample.flac", .Flac, false) == "FLAC"
     assert gui_badge_for_path("fixtures/sample.ogg", .Ogg, false) == "OGG"
     assert gui_badge_for_path("fixtures/sample.opus", .Opus, false) == "OPUS"
+}
+
+test "multi-stream ogg header detect and badge follow the first logical stream" {
+    provide { std.sys.Host } {
+        assert detect_path("fixtures/sample_multi.ogg")? == .Ogg
+        assert detect("sample_multi.ogg", b"OggS", false) == .Ogg
+        let kind = detect_path("fixtures/sample_multi.ogg")?
+        assert gui_badge_for_path("fixtures/sample_multi.ogg", kind, false) == "OGG"
+        assert gui_badge_for_path("clip.ogg", .Opus, false) == "OPUS"
+        let text = render_wave7("fixtures/sample_multi.ogg", Options { color: false, preview: false, ..Options.defaults() })?
+        assert text.contains("[ogg]")
+        assert text.contains("format: OGG Vorbis")
+        assert text.contains("codec: vorbis")
+        assert !text.contains("[opus]")
+    }
 }
 
 test "fuzz-ish truncation of wave 7 fixtures does not crash" {
