@@ -42,7 +42,7 @@ pub struct Args {
     table: str = "",
     @cli.Command(long: "batch", help: "Arrow record batch number to preview")
     batch: u64 = 0,
-    @cli.Command(long: "play", help: "Play a WAV, MP3, FLAC, OGG, or Opus file with a system audio player")
+    @cli.Command(long: "play", help: "Play a WAV, MP3, FLAC, OGG, Opus, M4A, MP4, or MOV file with a system player")
     play: bool = false,
     @cli.Command(long: "gui", help: "Open the native desktop viewer")
     gui: bool = false,
@@ -89,7 +89,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
 }
 
 fn run() needs { std.sys.Host, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, GuiHost } fails { Error, std.sys.IoError, cli.Usage } {
-    let args = cli.try_parse_env_as<Args>("drishti", "0.5.0")?
+    let args = cli.try_parse_env_as<Args>("drishti", "0.6.0")?
     let fd: i32 = 1
     let tty = std.sys.Stdio.is_tty(fd)
     let opts = options_from(args, tty)
@@ -168,7 +168,15 @@ fn run() needs { std.sys.Host, terminal.HostSys, terminal.TermWakeCtlSys, std.os
                         std.sys.Stdio.write_err_bytes(b"\n")?
                     }
                 } else {
-                    std.sys.Stdio.write_err_bytes(b"drishti: --play is only supported for WAV, MP3, FLAC, OGG, and Opus files\n")?
+                    if kind.is_wave_video() {
+                        let note = video_play_file(args.path)
+                        if !note.is_empty() {
+                            std.sys.Stdio.write_err_bytes(std.bytes.of_str(note))?
+                            std.sys.Stdio.write_err_bytes(b"\n")?
+                        }
+                    } else {
+                        std.sys.Stdio.write_err_bytes(b"drishti: --play is only supported for WAV, MP3, FLAC, OGG, Opus, M4A, MP4, and MOV files\n")?
+                    }
                 }
             }
         } catch {

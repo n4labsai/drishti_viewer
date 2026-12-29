@@ -1,8 +1,8 @@
 # Drishti
 
-**See any file, instantly.** Drishti v0.5.0 is a fast, low-RAM, read-only universal viewer for text, source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, INI, SQLite, Parquet, Arrow/Feather, Avro, WAV, MP3, FLAC, OGG/Opus, Excel, Word, PowerPoint, PDF, RTF, OpenDocument, EPUB, images, directories, and zip archives.
+**See any file, instantly.** Drishti v0.6.0 is a fast, low-RAM, read-only universal viewer for text, source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, INI, SQLite, Parquet, Arrow/Feather, Avro, WAV, MP3, FLAC, OGG/Opus, M4A, MP4, MOV, Excel, Word, PowerPoint, PDF, RTF, OpenDocument, EPUB, images, directories, and zip archives.
 
-One native binary powers a CLI, a lean terminal TUI, and a studio-dark desktop GUI for **Linux X11**, **macOS AppKit**, and **experimental Windows Win32**. Waves 1–7 cover the formats above. Drishti is written in [Anomaly's Blood](https://github.com/anomalyco/blood).
+One native binary powers a CLI, a lean terminal TUI, and a studio-dark desktop GUI for **Linux X11**, **macOS AppKit**, and **experimental Windows Win32**. Waves 1–8 cover the formats above. Drishti is written in [Anomaly's Blood](https://github.com/anomalyco/blood).
 
 [MIT License](LICENSE) · [Benchmarks](BENCHMARKS.md) · [Roadmap](ROADMAP.md)
 
@@ -116,6 +116,9 @@ After a successful build, these commands work on every platform:
 ./drishti fixtures/sample.flac
 ./drishti fixtures/sample.ogg
 ./drishti fixtures/sample.opus
+./drishti fixtures/sample.m4a
+./drishti fixtures/sample.mp4
+./drishti fixtures/sample.mov
 ./drishti --gui fixtures/sample_art.png
 ```
 
@@ -126,7 +129,7 @@ After a successful build, these commands work on every platform:
 | CLI `drishti FILE` | Fast stdout render, `--detect`, sheet/page/slide/chapter flags |
 | TUI `drishti --interactive` | Keyboard browser, no sidebar, low RAM |
 | GUI `drishti --gui` | 15% collapsible folder sidebar, 85% viewer, 5% live telemetry HUD |
-| Formats | Text/source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, INI, SQLite, Parquet, Arrow/Feather, Avro, WAV, MP3, FLAC, OGG/Opus, XLSX, ODS, PDF, DOCX, PPTX, ODT, ODP, RTF, EPUB, ZIP, PNG/JPEG/GIF/WebP |
+| Formats | Text/source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, INI, SQLite, Parquet, Arrow/Feather, Avro, WAV, MP3, FLAC, OGG/Opus, M4A, MP4, MOV, XLSX, ODS, PDF, DOCX, PPTX, ODT, ODP, RTF, EPUB, ZIP, PNG/JPEG/GIF/WebP |
 | Desktop | Linux `.desktop` + MIME types, macOS `Drishti.app`, Windows Explorer Open With |
 
 ## Usage
@@ -155,7 +158,7 @@ drishti [OPTIONS] [PATH]
 | `--depth N` | Collapse XML deeper than N levels |
 | `--table NAME` | Preview one SQLite table |
 | `--batch N` | Preview Arrow record batch N (1-based) |
-| `--play` | Play WAV, MP3, FLAC, OGG, or Opus with a system player if present |
+| `--play` | Play WAV, MP3, FLAC, OGG, Opus, M4A, MP4, or MOV with a system player if present |
 | `--detect` | Print the detected format and exit |
 | `--interactive` | Open the terminal browser |
 | `--gui` | Open the native desktop viewer |
@@ -262,8 +265,10 @@ powershell -File packaging\windows\install-windows.ps1
 | MP3 (`.mp3`) | Wave 7 | ID3v2.2/2.3/2.4 and ID3v1 tags, APIC cover art, MPEG header, Xing/Info/VBRI or CBR duration, optional ffmpeg waveform |
 | FLAC (`.flac`) | Wave 7 | STREAMINFO, Vorbis comments, picture, seektable, cuesheet, duration, pure-Blood prefix waveform |
 | OGG / Opus (`.ogg`, `.oga`, `.opus`) | Wave 7 | Page CRC, Vorbis/Opus headers and comments, granule duration from the file tail, logical streams, optional ffmpeg waveform |
-| Audio | planned | M4A is detected today |
-| Video | planned | Detected today |
+| M4A (`.m4a`, `.m4b`) | Wave 8 | ISO BMFF boxes, AAC/ALAC sample entry, iTunes ilst tags, cover art, chapters, duration, optional ffmpeg waveform |
+| MP4 / MOV (`.mp4`, `.m4v`, `.mov`) | Wave 8 | Per-track table, codecs, dimensions, frame rate, tags, fragmented and moov-at-end files, optional ffmpeg storyboard |
+| Audio | planned | AAC elementary streams stay detected |
+| Video | planned | MKV, WebM, and AVI stay detected |
 
 Unknown binary files are identified and reported; they are not dumped as text.
 
@@ -273,7 +278,7 @@ PDF text extraction covers uncompressed, FlateDecode, ASCII85Decode, and ASCIIHe
 
 Detection runs first: magic bytes, then extension, then a text/binary sniff. RTF is recognized by the `{\rtf` header. SQLite is recognized by the `SQLite format 3` header, Parquet by `PAR1`, Arrow by `ARROW1` or the IPC stream continuation marker, Avro by `Obj\x01`, and WAV by `RIFF`/`RF64` plus `WAVE`. Zip packages that carry an ODF or EPUB `mimetype` entry are classified from that content; `.xlsx`, `.docx`, `.pptx`, `.odt`, `.ods`, `.odp`, and `.epub` still fall back to extension. Files without a known extension that start with `<?xml` or a YAML `---` document marker are classified as XML or YAML. `.cfg` and `.conf` become INI only when the prefix sniffs as INI. `.json`, `.md`, and `.txt` keep their existing kinds.
 
-A single `Kind` enum is the registry key. `render_path` dispatches directories, streamed text, XML, INI, SQLite, Parquet, Arrow, Avro, WAV, MP3, FLAC, OGG, and Opus immediately; every other implemented format loads through `render_bytes`, the adapter entry used by zip members and tests. Remaining M4A and video already occupy `Kind` variants, so those viewers can plug in without rewriting detection or the CLI.
+A single `Kind` enum is the registry key. `render_path` dispatches directories, streamed text, XML, INI, SQLite, Parquet, Arrow, Avro, WAV, MP3, FLAC, OGG, Opus, M4A, MP4, and MOV immediately; every other implemented format loads through `render_bytes`, the adapter entry used by zip members and tests. Remaining elementary AAC, MKV, WebM, and AVI already occupy `Kind` variants, so those viewers can plug in without rewriting detection or the CLI.
 
 ```
 path ─► stat + 512-byte prefix ─► detect()
@@ -293,7 +298,7 @@ path ─► stat + 512-byte prefix ─► detect()
                                                       └─ zip listing / --entry
 ```
 
-Text files are read in 64 KiB chunks. The default line cap keeps huge logs from filling RAM; `--all` streams to stdout and flushes about every 64 KiB so peak RAM stays flat. Structured formats (JSON, YAML, TOML, XML, CSV, Office, PDF, images, zip) load at most 64 MiB. INI preview reads only enough lines for the default cap. SQLite, Parquet, Arrow, Avro, WAV, MP3, FLAC, OGG, and Opus seek to headers, tags, and a bounded preview instead of loading the whole file. Preview mode stops parsers early for CSV, XLSX, JSON, YAML, TOML, XML, INI, SQLite, Parquet, Arrow, Avro, WAV, MP3, FLAC, OGG, Opus, and Markdown. MP3/Vorbis/Opus waveform peaks use ffmpeg when it is installed; FLAC can decode a bounded prefix in Blood. PDF defaults to page 1, PPTX and ODP default to slide 1, EPUB defaults to chapter 1, and DOCX, RTF, and ODT use the same line cap as other documents. ODS reuses the Excel sheet picker and row cap.
+Text files are read in 64 KiB chunks. The default line cap keeps huge logs from filling RAM; `--all` streams to stdout and flushes about every 64 KiB so peak RAM stays flat. Structured formats (JSON, YAML, TOML, XML, CSV, Office, PDF, images, zip) load at most 64 MiB. INI preview reads only enough lines for the default cap. SQLite, Parquet, Arrow, Avro, WAV, MP3, FLAC, OGG, Opus, M4A, MP4, and MOV seek to headers, tags, and a bounded preview instead of loading the whole file. Preview mode stops parsers early for CSV, XLSX, JSON, YAML, TOML, XML, INI, SQLite, Parquet, Arrow, Avro, WAV, MP3, FLAC, OGG, Opus, M4A, MP4, MOV, and Markdown. MP3/Vorbis/Opus/M4A waveform peaks use ffmpeg when it is installed; FLAC can decode a bounded prefix in Blood. MP4/MOV storyboards ask ffmpeg for a few scaled RGB thumbnails and never copy `mdat` into Drishti. PDF defaults to page 1, PPTX and ODP default to slide 1, EPUB defaults to chapter 1, and DOCX, RTF, and ODT use the same line cap as other documents. ODS reuses the Excel sheet picker and row cap.
 
 Blood packages used: `csv`, `md`, `zip`, `xml`, `image`, `syntax`, `tui`. PDF FlateDecode uses `std.compress.deflate`.
 
@@ -322,6 +327,9 @@ Full methodology and comparison tables are in [BENCHMARKS.md](BENCHMARKS.md). Nu
 | Wave 6 `large.wav` default preview | 26.81 ms, 5.80 MiB RSS |
 | Wave 7 `large.mp3 --no-preview` | 2.18 ms, 6.09 MiB RSS |
 | Wave 7 `large.flac` default preview | 5.94 ms, 6.88 MiB RSS |
+| Wave 8 `large.m4a --no-preview` | 2.10 ms, 6.14 MiB RSS |
+| Wave 8 `large.mp4 --no-preview` | 2.11 ms, 6.09 MiB RSS |
+| Wave 8 `large.mov --no-preview` | 2.36 ms, 6.09 MiB RSS |
 
 The binary includes image decoding, zip/xlsx/docx/pptx, PDF text extraction, syntax highlighting, the TUI runtime, and the native GUI host. Startup stays in the low milliseconds because detection only reads a short prefix and text viewing never loads the whole file unless `--all` is set.
 
@@ -334,7 +342,7 @@ blood lint
 blood build -o ./drishti
 ```
 
-`detect_tests.blood`, `parse_tests.blood`, `view_tests.blood`, `nav_tests.blood`, `highlight_tests.blood`, `office_tests.blood`, `wave3_tests.blood`, `wave4_tests.blood`, `wave5_tests.blood`, `wave6_tests.blood`, `wave7_tests.blood`, and `gui_tests.blood` cover magic/extension detection, parsers, viewers, interactive listing navigation, source highlighting, Wave 2 PDF/DOCX/PPTX viewing, Wave 3 RTF/ODT/ODS/ODP/EPUB viewing, Wave 4 YAML/TOML/XML viewing, Wave 5 INI/SQLite/Parquet viewing, Wave 6 Arrow/Avro/WAV viewing, Wave 7 MP3/FLAC/OGG/Opus viewing, and the native GUI layout, launch highlighting, image decode, render timing, and `/proc` telemetry. Sample files live in `fixtures/`. Wave 5 binaries are generated by `fixtures/generate_wave5.py`. Wave 6 binaries are generated by `fixtures/generate_wave6.py`. Wave 7 binaries are generated by `fixtures/generate_wave7.py`.
+`detect_tests.blood`, `parse_tests.blood`, `view_tests.blood`, `nav_tests.blood`, `highlight_tests.blood`, `office_tests.blood`, `wave3_tests.blood`, `wave4_tests.blood`, `wave5_tests.blood`, `wave6_tests.blood`, `wave7_tests.blood`, `wave8_tests.blood`, and `gui_tests.blood` cover magic/extension detection, parsers, viewers, interactive listing navigation, source highlighting, Wave 2 PDF/DOCX/PPTX viewing, Wave 3 RTF/ODT/ODS/ODP/EPUB viewing, Wave 4 YAML/TOML/XML viewing, Wave 5 INI/SQLite/Parquet viewing, Wave 6 Arrow/Avro/WAV viewing, Wave 7 MP3/FLAC/OGG/Opus viewing, Wave 8 M4A/MP4/MOV viewing, and the native GUI layout, launch highlighting, image decode, render timing, and `/proc` telemetry. Sample files live in `fixtures/`. Wave 5 binaries are generated by `fixtures/generate_wave5.py`. Wave 6 binaries are generated by `fixtures/generate_wave6.py`. Wave 7 binaries are generated by `fixtures/generate_wave7.py`. Wave 8 binaries are generated by `fixtures/generate_wave8.py`.
 
 ## License
 

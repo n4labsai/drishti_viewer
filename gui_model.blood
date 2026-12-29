@@ -82,6 +82,11 @@ pub fn gui_badge_for_path(path: str, kind: Kind, is_dir: bool) -> str {
         "ogg" => gui_badge(kind, is_dir),
         "oga" => gui_badge(kind, is_dir),
         "opus" => gui_badge(kind, is_dir),
+        "m4a" => "M4A",
+        "m4b" => "M4A",
+        "mp4" => "MP4",
+        "m4v" => "MP4",
+        "mov" => "MOV",
         "xsd" => "XML",
         "xsl" => "XML",
         "xslt" => "XML",
@@ -132,6 +137,9 @@ pub fn gui_badge(kind: Kind, is_dir: bool) -> str {
         .Flac => "FLAC",
         .Ogg => "OGG",
         .Opus => "OPUS",
+        .M4a => "M4A",
+        .Mp4 => "MP4",
+        .Mov => "MOV",
     }
 }
 
@@ -447,9 +455,24 @@ priv fn gui_read_doc(path: str, part: u64) -> GuiDoc needs { std.sys.Fs, std.sys
             }
         }
     }
-    if kind is .Mp3 || kind is .Flac || kind is .Ogg || kind is .Opus {
+    if kind is .Mp3 || kind is .Flac || kind is .Ogg || kind is .Opus || kind is .M4a {
         try {
             let raster = audio_gui_raster(path, kind, 320, 96)?
+            doc.image_w = raster.0
+            doc.image_h = raster.1
+            doc.pixels = raster.2
+        } catch {
+            Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                doc.error = detail
+            },
+            Error.Missing { path: missing } => {
+                doc.error = missing
+            }
+        }
+    }
+    if kind is .Mp4 || kind is .Mov {
+        try {
+            let raster = bmff_gui_raster(path, kind, 320, 96)?
             doc.image_w = raster.0
             doc.image_h = raster.1
             doc.pixels = raster.2

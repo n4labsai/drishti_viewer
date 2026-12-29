@@ -41,7 +41,9 @@ test "pdf and media magic" {
     assert detect("song", b"fLaC....", false) == .Flac
     assert detect("song", b"OggS............OpusHead", false) == .Opus
     assert detect("song", b"OggS............vorbis", false) == .Ogg
-    assert detect("clip", b"\x00\x00\x00\x18ftypisom", false) == .Video
+    assert detect("clip", b"\x00\x00\x00\x18ftypisom", false) == .Mp4
+    assert detect("song", b"\x00\x00\x00\x18ftypM4A ", false) == .M4a
+    assert detect("clip", b"\x00\x00\x00\x14ftypqt  ", false) == .Mov
     assert detect("tone", b"RIFF\x00\x00\x00\x00WAVE", false) == .Wav
 }
 

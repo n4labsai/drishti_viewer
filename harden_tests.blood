@@ -169,10 +169,11 @@ test "rtf escaped braces inside skipped destinations stay hidden" {
 }
 
 test "ftyp brands classify m4a as audio and avif as binary" {
-    assert detect("song.m4a", b"\x00\x00\x00\x18ftypM4A ", false) == .Audio
+    assert detect("song.m4a", b"\x00\x00\x00\x18ftypM4A ", false) == .M4a
     assert detect("pic.avif", b"\x00\x00\x00\x18ftypavif", false) == .Binary
     assert detect("pic.heic", b"\x00\x00\x00\x18ftypheic", false) == .Binary
-    assert detect("clip.mp4", b"\x00\x00\x00\x18ftypisom", false) == .Video
+    assert detect("clip.mp4", b"\x00\x00\x00\x18ftypisom", false) == .Mp4
+    assert detect("clip.mov", b"\x00\x00\x00\x14ftypqt  ", false) == .Mov
 }
 
 test "xml entity round trip stays escaped" {

@@ -513,11 +513,90 @@ def print_wave7(args: argparse.Namespace) -> None:
             )
 
 
+def write_large_bmff(out: Path, seconds: int = 30) -> dict[str, Path]:
+    wav_path = out / "large_src.wav"
+    write_large_wav(wav_path, seconds=seconds, rate=44100)
+    files = {
+        "m4a": out / "large.m4a",
+        "mp4": out / "large.mp4",
+        "mov": out / "large.mov",
+    }
+    cmds = {
+        "m4a": [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(wav_path), "-codec:a", "aac", "-b:a", "128k",
+            "-metadata", "title=Drishti bench", str(files["m4a"]),
+        ],
+        "mp4": [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", f"testsrc=size=320x240:rate=24:duration={seconds}",
+            "-f", "lavfi", "-i", f"sine=f=440:d={seconds}",
+            "-codec:v", "libx264", "-pix_fmt", "yuv420p", "-codec:a", "aac",
+            "-shortest", str(files["mp4"]),
+        ],
+        "mov": [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", f"testsrc=size=320x240:rate=24:duration={seconds}",
+            "-codec:v", "mpeg4", str(files["mov"]),
+        ],
+    }
+    written: dict[str, Path] = {}
+    if not tool_exists("ffmpeg"):
+        print("ffmpeg missing; wave 8 media generation skipped", file=sys.stderr)
+        return written
+    for key, cmd in cmds.items():
+        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        if proc.returncode == 0 and files[key].exists():
+            written[key] = files[key]
+        else:
+            print(f"{key} generation skipped: {proc.stderr.strip()}", file=sys.stderr)
+    return written
+
+
+def print_wave8(args: argparse.Namespace) -> None:
+    files = write_large_bmff(args.out)
+    jobs: list[tuple[str, list[str]]] = []
+    for key, path in files.items():
+        jobs.append((f"drishti large.{key} --no-preview", [str(DRISHTI), "--plain", "--no-preview", str(path)]))
+        jobs.append((f"drishti large.{key}", [str(DRISHTI), "--plain", str(path)]))
+        if tool_exists("ffprobe"):
+            jobs.append((f"ffprobe large.{key}", ["ffprobe", "-hide_banner", str(path)]))
+        if tool_exists("mediainfo"):
+            jobs.append((f"mediainfo large.{key}", ["mediainfo", str(path)]))
+        if tool_exists("exiftool"):
+            jobs.append((f"exiftool large.{key}", ["exiftool", str(path)]))
+        if tool_exists("MP4Box"):
+            jobs.append((f"MP4Box -info large.{key}", ["MP4Box", "-info", str(path)]))
+        jobs.append(
+            (
+                f"python3 mutagen large.{key}",
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys,mutagen; f=mutagen.File(sys.argv[1]); print(getattr(getattr(f, 'info', None), 'length', None))",
+                    str(path),
+                ],
+            )
+        )
+    for key, path in files.items():
+        print(f"{key} {path.stat().st_size} bytes")
+    print("| Command | Wall ms | CPU ms | Peak RSS MiB |")
+    print("| --- | --- | --- | --- |")
+    for label, cmd in jobs:
+        got = measure(cmd, args.runs)
+        if got is None:
+            print(f"| `{label}` | failed | failed | failed |")
+        else:
+            print(
+                f"| `{label}` | {got['wall_ms']:.2f} | {got['cpu_ms']:.2f} | {got['rss_mib']:.2f} |"
+            )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--out", type=Path, default=Path("/tmp/drishti-wave5-bench"))
-    parser.add_argument("--wave", choices=["4", "5", "6", "7", "all"], default="all")
+    parser.add_argument("--wave", choices=["4", "5", "6", "7", "8", "all"], default="all")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
@@ -533,6 +612,8 @@ def main() -> int:
         print_wave6(args)
     if args.wave in ("7", "all"):
         print_wave7(args)
+    if args.wave in ("8", "all"):
+        print_wave8(args)
     return 0
 
 

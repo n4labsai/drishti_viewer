@@ -79,31 +79,41 @@ Wave 6 viewers are written in Blood. Arrow parses the IPC footer and FlatBuffers
 
 Wave 7 viewers are written in Blood. MP3, FLAC, and OGG seek through tags and headers with size caps so hostile files fail safely. FLAC waveform peaks decode a bounded prefix in Blood. MP3, Vorbis, and Opus peaks use ffmpeg when present and otherwise print a clear note. `--play` shells out to a system player when one is installed.
 
+### Wave 8
+
+| Format | Status |
+| --- | --- |
+| M4A (`.m4a`, `.m4b`) | implemented: ISO BMFF/QuickTime box walker, `ftyp` brands, `moov`/`mvhd` duration, AAC/ALAC/Opus sample entries, iTunes `ilst` tags, cover art, Nero `chpl` chapters, optional ffmpeg waveform and `--play` |
+| MP4 (`.mp4`, `.m4v`) | implemented: per-track table, `avc1`/`hvc1`/`mp4v` codecs, width/height, `stts` frame rate, `stsz` sample counts, edit lists, fragmented `moof`/`mvex`, moov-at-end seeking, optional ffmpeg storyboard and `--play` |
+| MOV (`.mov`) | implemented: QuickTime `ftyp qt  ` and leading `moov`/`mdat`/`wide`/`free` atoms, `udta` keys, MPEG-4 Visual or H.264 tracks, storyboard preview |
+
+Wave 8 viewers are written in Blood. The shared box walker handles 64-bit `largesize`, `size=0` to EOF, nested depth limits, and hostile sizes past EOF. `mdat` is measured and skipped. M4A waveform peaks and MP4/MOV thumbnails use ffmpeg when present and otherwise print a clear note. `--play` shells out to ffplay, mpv, or xdg-open when one is installed.
+
 ## Upcoming waves
 
 ### Audio / video
 
-- M4A
-- MP4
 - MKV
 - WebM
-- MOV
 
 ### Archives
 
 - tar
-- gz
-- zst
+- tar.gz
+- tar.zst
 - 7z
+- gz
 
 ### Media / misc
 
 - SVG
 - BMP
 - TIFF
+- ICO
 - fonts
 - ELF
-- hex dump
+- ics
 - eml
+- mbox
 
-M4A and video files are already detected. Dedicated viewers land in the waves above.
+MKV and WebM are already detected. Dedicated viewers land in the waves above.

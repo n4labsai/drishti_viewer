@@ -1,0 +1,181 @@
+namespace drishti
+
+fn render_wave8(path: str, opts: Options) -> str needs { std.sys.Fs, std.sys.Host } fails { Error, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    render_path(path, opts, mut out)?
+    out.to_str()?
+}
+
+test "detects m4a mp4 and mov by magic and extension" {
+    assert detect("tone.m4a", b"\x00\x00\x00\x18ftypM4A ", false) == .M4a
+    assert detect("book.m4b", b"\x00\x00\x00\x18ftypM4B ", false) == .M4a
+    assert detect("blob.bin", b"\x00\x00\x00\x18ftypM4A ", false) == .M4a
+    assert detect("clip.mp4", b"\x00\x00\x00\x18ftypisom", false) == .Mp4
+    assert detect("clip.m4v", b"\x00\x00\x00\x18ftypmp42", false) == .Mp4
+    assert detect("blob.bin", b"\x00\x00\x00\x18ftypisom", false) == .Mp4
+    assert detect("clip.mov", b"\x00\x00\x00\x14ftypqt  ", false) == .Mov
+    assert detect("blob.bin", b"\x00\x00\x00\x14ftypqt  ", false) == .Mov
+    assert detect("clip.mov", b"\x00\x00\x00\x08moov", false) == .Mov
+    assert detect("clip.mp4", b"\x00\x00\x00\x08free", false) == .Mp4
+    assert detect("notes.m4a", b"xxxx", false) == .M4a
+    assert detect("notes.mp4", b"xxxx", false) == .Mp4
+    assert detect("notes.mov", b"xxxx", false) == .Mov
+}
+
+test "detects wave 8 fixtures from disk" {
+    provide { std.sys.Host } {
+        assert detect_path("fixtures/sample.m4a")? == .M4a
+        assert detect_path("fixtures/sample_alac.m4a")? == .M4a
+        assert detect_path("fixtures/sample.mp4")? == .Mp4
+        assert detect_path("fixtures/sample.mov")? == .Mov
+        assert detect_path("fixtures/sample_frag.mp4")? == .Mp4
+        assert detect_path("fixtures/sample_leading.mov")? == .Mov
+        assert detect_path("fixtures/sample_chapters.m4b")? == .M4a
+    }
+}
+
+test "m4a viewer shows aac tags duration and cover" {
+    provide { std.sys.Host } {
+        let text = render_wave8("fixtures/sample.m4a", Options { color: false, all: true, preview: false, width: 40, ..Options.defaults() })?
+        assert text.contains("[m4a]")
+        assert text.contains("M4A")
+        assert text.contains("AAC")
+        assert text.contains("sample rate:")
+        assert text.contains("duration:")
+        assert text.contains("title=Drishti tone")
+        assert text.contains("artist=N4 Labs")
+        let tagged = render_wave8("fixtures/sample_tags.m4a", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert tagged.contains("title=Drishti tone")
+        assert tagged.contains("artist=N4 Labs")
+        assert tagged.contains("album=Wave 8")
+        assert tagged.contains("track=1/8")
+        assert tagged.contains("cover:")
+        let alac = render_wave8("fixtures/sample_alac.m4a", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert alac.contains("ALAC")
+        let chapters = render_wave8("fixtures/sample_chapters.m4b", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert chapters.contains("chapters:")
+        assert chapters.contains("Intro")
+        assert chapters.contains("Main")
+    }
+}
+
+test "mp4 and mov viewers show tracks codecs and dimensions" {
+    provide { std.sys.Host } {
+        let mp4 = render_wave8("fixtures/sample.mp4", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert mp4.contains("[mp4]")
+        assert mp4.contains("MP4")
+        assert mp4.contains("H.264")
+        assert mp4.contains("32x24")
+        assert mp4.contains("AAC")
+        assert mp4.contains("title=Drishti clip")
+        assert mp4.contains("avc profile")
+        let crafted = render_wave8("fixtures/sample_crafted.mp4", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert crafted.contains("H.264")
+        assert crafted.contains("32x24")
+        assert crafted.contains("avc profile 66")
+        let mov = render_wave8("fixtures/sample.mov", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert mov.contains("[mov]")
+        assert mov.contains("QuickTime")
+        assert mov.contains("MPEG-4 Visual")
+        assert mov.contains("32x24")
+        let qt = render_wave8("fixtures/sample_crafted.mov", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert qt.contains("title=Drishti MOV")
+        let leading = render_wave8("fixtures/sample_leading.mov", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert leading.contains("[mov]")
+        assert leading.contains("video")
+    }
+}
+
+test "fragmented moov-at-end largesize and size-zero files parse" {
+    provide { std.sys.Host } {
+        let frag = render_wave8("fixtures/sample_frag.mp4", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert frag.contains("fragmented")
+        let crafted_frag = render_wave8("fixtures/sample_frag_crafted.mp4", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert crafted_frag.contains("fragmented")
+        let end = render_wave8("fixtures/sample_moov_end_crafted.m4a", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert end.contains("moov box is at the end")
+        assert end.contains("title=Drishti tone")
+        let real_end = render_wave8("fixtures/sample.m4a", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert real_end.contains("duration:")
+        let large = render_wave8("fixtures/sample_largesize.m4a", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert large.contains("AAC")
+        let zero = render_wave8("fixtures/sample_size0.m4a", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert zero.contains("AAC")
+    }
+}
+
+test "truncated and corrupt wave 8 files fail softly" {
+    provide { std.sys.Host } {
+        let paths = [
+            "fixtures/truncated.m4a",
+            "fixtures/truncated.mp4",
+            "fixtures/truncated.mov",
+            "fixtures/corrupt.m4a",
+            "fixtures/corrupt.mp4",
+            "fixtures/corrupt.mov",
+            "fixtures/corrupt_nest.mp4",
+            "fixtures/corrupt_samples.m4a",
+        ]
+        for path in paths {
+            let text = ""
+            try {
+                text = render_wave8(path, Options { color: false, all: true, preview: false, ..Options.defaults() })?
+            } catch {
+                Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                    text = detail
+                },
+                Error.Missing { path: missing } => {
+                    text = missing
+                },
+                std.Malformed { .. } => {
+                    text = "truncated"
+                }
+            }
+            assert text.contains("ISO BMFF") || text.contains("truncated") || text.contains("missing") || text.contains("moov") || text.contains("nesting") || text.contains("absurd") || text.contains("box") || text.contains("ftyp") || text.contains("depth")
+        }
+    }
+}
+
+test "gui badges cover m4a mp4 and mov" {
+    assert gui_badge(.M4a, false) == "M4A"
+    assert gui_badge(.Mp4, false) == "MP4"
+    assert gui_badge(.Mov, false) == "MOV"
+    assert gui_badge_for_path("fixtures/sample.m4a", .M4a, false) == "M4A"
+    assert gui_badge_for_path("fixtures/sample.mp4", .Mp4, false) == "MP4"
+    assert gui_badge_for_path("fixtures/sample.mov", .Mov, false) == "MOV"
+}
+
+test "fuzz-ish truncation of wave 8 fixtures does not crash" {
+    provide { std.sys.Host } {
+        let paths = ["fixtures/sample.m4a", "fixtures/sample.mp4", "fixtures/sample.mov", "fixtures/sample_tags.m4a"]
+        for path in paths {
+            let data = read_all(path)?
+            let n = std.num.min(data.len(), 24)
+            let i: u64 = 0
+            while i < n {
+                let cut = data[0..i]
+                let kind = detect(path, cut, false)
+                let out = std.bytes.Bytes.new()
+                try {
+                    render_bytes(path, cut, kind, Options { color: false, all: true, preview: false, ..Options.defaults() }, mut out)?
+                } catch {
+                    Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                        assert detail.len() < 1_000_000
+                    },
+                    Error.Missing { path: missing } => {
+                        assert !missing.is_empty()
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+test "cli detect prints m4a mp4 and mov labels" {
+    provide { std.sys.Host } {
+        assert detect_path("fixtures/sample.m4a")?.label() == "m4a"
+        assert detect_path("fixtures/sample.mp4")?.label() == "mp4"
+        assert detect_path("fixtures/sample.mov")?.label() == "mov"
+    }
+}
