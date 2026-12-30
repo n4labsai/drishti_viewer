@@ -75,8 +75,55 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-linux
+          name: release-linux-x86_64
           path: dist/drishti-*-linux-x86_64.tar.gz
+
+  build-linux-arm64:
+    needs: resolve
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native X11/Xft dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libx11-dev libxft-dev libxrender-dev \
+            libfontconfig1-dev libfreetype6-dev
+
+      - name: Install Blood 0.0.25 toolchain
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build release binary (Linux arm64)
+        run: |
+          blood pkg fetch
+          blood lint
+          blood build --release -o ./drishti
+          ./drishti --version
+          ./drishti --detect fixtures/sample.ttf
+          ./drishti --all fixtures/sample_lzw.tif > /dev/null
+
+      - name: Package Linux arm64 tarball
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          STAGE="drishti-${TAG}-linux-arm64"
+          mkdir -p "dist/${STAGE}/packaging"
+          cp ./drishti "dist/${STAGE}/drishti"
+          chmod +x "dist/${STAGE}/drishti"
+          cp packaging/install-desktop.sh packaging/drishti.desktop "dist/${STAGE}/packaging/"
+          cp README.md LICENSE "dist/${STAGE}/"
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          ls -lh "dist/${STAGE}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-arm64
+          path: dist/drishti-*-linux-arm64.tar.gz
 
   build-macos:
     needs: resolve
@@ -117,7 +164,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-macos
+          name: release-macos-arm64
           path: dist/drishti-*-macos-arm64.zip
 
   build-windows:
@@ -191,11 +238,12 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-windows
+          name: release-windows-x86_64
           path: dist/drishti-*-windows-x86_64.zip
 
   publish:
-    needs: [resolve, build-linux, build-macos, build-windows]
+    needs: [resolve, build-linux, build-linux-arm64, build-macos, build-windows]
+    if: ${{ always() && (needs.build-linux.result == 'success' || needs.build-linux-arm64.result == 'success' || needs.build-macos.result == 'success' || needs.build-windows.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -204,8 +252,22 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Merge existing release assets if updating and compute SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve.outputs.tag }}
         run: |
+          mkdir -p existing-assets
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" --pattern "drishti-*" --dir existing-assets || true
+            for f in existing-assets/drishti-*; do
+              [ -f "$f" ] || continue
+              base=$(basename "$f")
+              if [ ! -f "release-assets/${base}" ]; then
+                cp "$f" "release-assets/${base}"
+              fi
+            done
+          fi
           cd release-assets
           sha256sum drishti-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -222,6 +284,7 @@ jobs:
 
           ### Downloads
           - **Linux (x86-64, X11/Xft):** \`drishti-${TAG}-linux-x86_64.tar.gz\` — extract and run \`./drishti\` or \`sh packaging/install-desktop.sh\`
+          - **Linux (arm64, X11/Xft):** \`drishti-${TAG}-linux-arm64.tar.gz\` — extract and run \`./drishti\` or \`sh packaging/install-desktop.sh\`
           - **macOS (Apple Silicon arm64, AppKit):** \`drishti-${TAG}-macos-arm64.zip\` — drag \`Drishti.app\` to \`/Applications\` (or use the bundled \`drishti\` CLI binary)
           - **Windows (x86-64, Win32):** \`drishti-${TAG}-windows-x86_64.zip\` — run \`drishti.exe\` or \`powershell -File packaging\\windows\\install-windows.ps1\`
           - **Checksums:** \`SHA256SUMS.txt\`
@@ -231,11 +294,11 @@ jobs:
           - Includes Wave 1–13 peer-test fixes: TIFF 6.0 LZW early-change decoder, arithmetic overflow guards, detection false-positive fixes, O(1) \`tar_list\` streaming, bounded zstd memory, MP3 UTF-16/Latin-1 tags, and ICS/EML/MBOX/ELF polish.
           EOF
           )
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" release-assets/* --clobber
-            gh release edit "${TAG}" --notes "${NOTES}"
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" release-assets/* --clobber
+            gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --notes "${NOTES}"
           else
-            gh release create "${TAG}" release-assets/* \
+            gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" release-assets/* \
               --title "Drishti ${TAG} (Linux / macOS / Windows)" \
               --notes "${NOTES}"
           fi

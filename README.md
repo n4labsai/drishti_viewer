@@ -43,6 +43,7 @@ Download ready-to-run desktop executables from the [GitHub Releases page](https:
 | Platform | Archive | Contents |
 | --- | --- | --- |
 | **Linux x86-64** | `drishti-v0.11.2-linux-x86_64.tar.gz` | `drishti` binary + `packaging/install-desktop.sh` |
+| **Linux arm64** | `drishti-v0.11.2-linux-arm64.tar.gz` | `drishti` binary + `packaging/install-desktop.sh` |
 | **macOS Apple Silicon (arm64)** | `drishti-v0.11.2-macos-arm64.zip` | `Drishti.app` + CLI `drishti` binary |
 | **Windows x86-64** | `drishti-v0.11.2-windows-x86_64.zip` | `drishti.exe` + `packaging/windows/install-windows.ps1` |
 
