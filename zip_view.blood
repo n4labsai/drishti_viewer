@@ -28,6 +28,7 @@ pub fn render_zip_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes
             stream: opts.stream,
             table: opts.table.clone(),
             batch: opts.batch,
+            nest: opts.nest + 1,
         }
         render_bytes(inner_name, inner, kind, nested, mut out)?
         return

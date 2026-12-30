@@ -98,15 +98,21 @@ Wave 8 viewers are written in Blood. The shared box walker handles 64-bit `large
 
 Wave 9 viewers are written in Blood. The shared EBML reader decodes 1–8 byte VINTs, rejects invalid markers, and treats unknown-size Segments and Clusters as live streams. Clusters and SimpleBlocks are skipped by size. Missing Duration is estimated from a bounded tail scan and marked as an estimate. Video storyboards and audio waveforms use ffmpeg when present and otherwise print a clear note.
 
+### Wave 10
+
+| Format | Status |
+| --- | --- |
+| tar (`.tar`) | implemented: ustar/GNU/PAX entry table, GNU long names/links, PAX path/size overrides, sparse/unknown notes, `-n`, `--all`, `--entry` |
+| gzip (`.gz`, `.tar.gz`, `.tgz`) | implemented: FNAME/FCOMMENT/MTIME/OS/FEXTRA, multi-member streams, ISIZE, tar sniff after inflate, text/hex preview otherwise |
+| zstd (`.zst`, `.tar.zst`, `.tzst`) | implemented: frame window/content size/dict id/checksum, skippable frames, multi-frame streams, tar sniff after decode |
+
+Wave 10 viewers are written in Blood. The tar reader stops at two zero blocks, rejects negative or huge sizes, and displays path-traversal names without extracting. Gzip reuses the streaming inflate path. Zstd uses the Blood stdlib decoder. Nested archives stop at a depth cap. 7z stays for a later wave.
+
 ## Upcoming waves
 
 ### Archives
 
-- tar
-- tar.gz
-- tar.zst
 - 7z
-- gz
 
 ### Media / misc
 

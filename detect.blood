@@ -74,6 +74,15 @@ priv fn magic_kind(prefix: [u8]) -> Option<Kind> {
     if starts_with_bytes(prefix, b"PK\x03\x04") || starts_with_bytes(prefix, b"PK\x05\x06") || starts_with_bytes(prefix, b"PK\x07\x08") {
         return .Some(.Zip)
     }
+    if starts_with_bytes(prefix, b"\x1f\x8b") {
+        return .Some(.Gzip)
+    }
+    if starts_with_bytes(prefix, b"\x28\xb5\x2f\xfd") || looks_zstd_skippable(prefix) {
+        return .Some(.Zstd)
+    }
+    if looks_tar_magic(prefix) {
+        return .Some(.Tar)
+    }
     if starts_with_bytes(prefix, b"ID3") {
         return .Some(.Mp3)
     }
@@ -414,6 +423,12 @@ priv fn kind_from_ext(ext: str) -> Option<Kind> {
         "gif" => .Some(.Gif),
         "webp" => .Some(.Webp),
         "zip" => .Some(.Zip),
+        "tar" => .Some(.Tar),
+        "gz" => .Some(.Gzip),
+        "tgz" => .Some(.Gzip),
+        "taz" => .Some(.Gzip),
+        "zst" => .Some(.Zstd),
+        "tzst" => .Some(.Zstd),
         "pdf" => .Some(.Pdf),
         "pptx" => .Some(.Pptx),
         "docx" => .Some(.Docx),
@@ -459,4 +474,15 @@ pub fn lang_for_path(path: str) -> str {
         "sql" => "sql",
         _ => "plain",
     }
+}
+
+priv fn looks_tar_magic(prefix: [u8]) -> bool {
+    bytes_eq_at(prefix, 257, b"ustar")
+}
+
+priv fn looks_zstd_skippable(prefix: [u8]) -> bool {
+    if prefix.len() < 4 {
+        return false
+    }
+    prefix[0] == 0x50 && prefix[1] == 0x2a && prefix[2] == 0x4d && (prefix[3] & 0xf0) == 0x10
 }

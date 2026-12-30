@@ -92,6 +92,12 @@ pub fn gui_badge_for_path(path: str, kind: Kind, is_dir: bool) -> str {
         "mk3d" => "MKV",
         "webm" => "WEBM",
         "weba" => "WEBA",
+        "tar" => "TAR",
+        "gz" => "GZ",
+        "tgz" => "GZ",
+        "taz" => "GZ",
+        "zst" => "ZST",
+        "tzst" => "ZST",
         "xsd" => "XML",
         "xsl" => "XML",
         "xslt" => "XML",
@@ -147,6 +153,9 @@ pub fn gui_badge(kind: Kind, is_dir: bool) -> str {
         .Mov => "MOV",
         .Mkv => "MKV",
         .Webm => "WEBM",
+        .Tar => "TAR",
+        .Gzip => "GZ",
+        .Zstd => "ZST",
     }
 }
 
@@ -565,6 +574,7 @@ priv fn gui_view_opts(kind: Kind, parts: Vec<str>, part: u64) -> Options {
         stream: false,
         table,
         batch: 0,
+        nest: 0,
     }
 }
 

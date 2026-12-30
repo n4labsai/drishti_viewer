@@ -45,6 +45,9 @@ pub enum Kind {
     Mov
     Mkv
     Webm
+    Tar
+    Gzip
+    Zstd
 }
 
 pub fn Kind.label(k: Kind) -> str {
@@ -90,6 +93,16 @@ pub fn Kind.label(k: Kind) -> str {
         .Mov => "mov",
         .Mkv => "mkv",
         .Webm => "webm",
+        .Tar => "tar",
+        .Gzip => "gzip",
+        .Zstd => "zstd",
+    }
+}
+
+pub fn Kind.is_archive(k: Kind) -> bool {
+    match k {
+        .Zip | .Tar | .Gzip | .Zstd => true,
+        _ => false,
     }
 }
 

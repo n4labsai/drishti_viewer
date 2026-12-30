@@ -32,6 +32,8 @@ Thumbs.db
 
 # Archives and temp files
 *.tar.gz
+!fixtures/*.tar.gz
+!fixtures/*.tgz
 *.tmp
 *.log
 scratch/

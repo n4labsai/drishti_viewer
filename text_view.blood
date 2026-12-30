@@ -18,6 +18,7 @@ pub struct Options {
     pub stream: bool
     pub table: str
     pub batch: u64
+    pub nest: u64
 }
 
 pub fn Options.defaults() -> Options {
@@ -39,6 +40,7 @@ pub fn Options.defaults() -> Options {
         stream: false,
         table: "",
         batch: 0,
+        nest: 0,
     }
 }
 

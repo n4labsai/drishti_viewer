@@ -910,11 +910,100 @@ def print_wave9(args: argparse.Namespace) -> None:
     run_measure_table(jobs, args.runs)
 
 
+def write_large_archives(out: Path) -> dict[str, Path]:
+    import io
+    import tarfile
+    import gzip
+
+    files = {
+        "tar": out / "large.tar",
+        "tar.gz": out / "large.tar.gz",
+        "tar.zst": out / "large.tar.zst",
+        "gz": out / "large.log.gz",
+        "zst": out / "large.log.zst",
+    }
+    tar_path = files["tar"]
+    with tarfile.open(tar_path, "w") as tf:
+        payload = b"drishti wave 10 bench payload\n" * 32
+        for i in range(4000):
+            info = tarfile.TarInfo(name=f"files/item-{i:04d}.txt")
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+    gz_tar = files["tar.gz"]
+    with tar_path.open("rb") as src, gzip.open(gz_tar, "wb") as dst:
+        while True:
+            chunk = src.read(1 << 20)
+            if not chunk:
+                break
+            dst.write(chunk)
+    log = out / "large.log"
+    with log.open("wb") as fh:
+        line = b"2026-12-30 INFO drishti archive bench log line\n"
+        for _ in range(200_000):
+            fh.write(line)
+    with log.open("rb") as src, gzip.open(files["gz"], "wb") as dst:
+        dst.write(src.read())
+    if tool_exists("zstd"):
+        subprocess.run(["zstd", "-q", "-f", str(tar_path), "-o", str(files["tar.zst"])], check=False)
+        subprocess.run(["zstd", "-q", "-f", str(log), "-o", str(files["zst"])], check=False)
+    written: dict[str, Path] = {}
+    for key, path in files.items():
+        if path.exists():
+            written[key] = path
+    return written
+
+
+def print_wave10(args: argparse.Namespace) -> None:
+    files = write_large_archives(args.out)
+    jobs: list[tuple[str, list[str]]] = []
+    mapping = [
+        ("tar", "large.tar"),
+        ("tar.gz", "large.tar.gz"),
+        ("tar.zst", "large.tar.zst"),
+        ("gz", "large.log.gz"),
+        ("zst", "large.log.zst"),
+    ]
+    for key, label in mapping:
+        path = files.get(key)
+        if path is None:
+            continue
+        jobs.append((f"drishti {label}", [str(DRISHTI), "--plain", str(path)]))
+        jobs.append((f"drishti {label} --all", [str(DRISHTI), "--plain", "--all", str(path)]))
+        if key in ("tar", "tar.gz", "tar.zst") and tool_exists("tar"):
+            jobs.append((f"tar -tvf {label}", ["tar", "-tvf", str(path)]))
+        if key in ("tar", "tar.gz", "tar.zst") and tool_exists("bsdtar"):
+            jobs.append((f"bsdtar -tvf {label}", ["bsdtar", "-tvf", str(path)]))
+        if key in ("tar", "tar.gz", "tar.zst") and tool_exists("7z"):
+            jobs.append((f"7z l {label}", ["7z", "l", str(path)]))
+        if key in ("tar", "tar.gz") :
+            jobs.append(
+                (
+                    f"python -m tarfile -l {label}",
+                    [sys.executable, "-m", "tarfile", "-l", str(path)],
+                )
+            )
+        if key in ("gz", "tar.gz") and tool_exists("gzip"):
+            jobs.append((f"gzip -l {label}", ["gzip", "-l", str(path)]))
+        if key == "gz" and tool_exists("zcat"):
+            jobs.append((f"zcat {label} | head", ["bash", "-lc", f"zcat {path} | head"]))
+        if key in ("zst", "tar.zst") and tool_exists("zstd"):
+            jobs.append((f"zstd -l {label}", ["zstd", "-l", str(path)]))
+        if key == "zst" and tool_exists("zstdcat"):
+            jobs.append((f"zstdcat {label} | head", ["bash", "-lc", f"zstdcat {path} | head"]))
+        elif key == "zst" and tool_exists("zstd"):
+            jobs.append((f"zstd -dc {label} | head", ["bash", "-lc", f"zstd -dc {path} | head"]))
+    for key, path in files.items():
+        print(f"{key} {path.stat().st_size} bytes")
+    print("| Command | Wall ms | CPU ms | Peak RSS MiB |")
+    print("| --- | --- | --- | --- |")
+    run_measure_table(jobs, args.runs)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--out", type=Path, default=Path("/tmp/drishti-wave5-bench"))
-    parser.add_argument("--wave", choices=["4", "5", "6", "7", "8", "9", "all"], default="all")
+    parser.add_argument("--wave", choices=["4", "5", "6", "7", "8", "9", "10", "all"], default="all")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
@@ -934,6 +1023,8 @@ def main() -> int:
         print_wave8(args)
     if args.wave in ("9", "all"):
         print_wave9(args)
+    if args.wave in ("10", "all"):
+        print_wave10(args)
     return 0
 
 

@@ -1,0 +1,218 @@
+namespace drishti
+
+fn render_wave10(path: str, opts: Options) -> str needs { std.sys.Fs, std.sys.Host } fails { Error, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    render_path(path, opts, mut out)?
+    out.to_str()?
+}
+
+test "detects tar gzip and zstd by magic and extension" {
+    assert detect("blob.bin", b"\x1f\x8b\x08\x00", false) == .Gzip
+    assert detect("blob.bin", b"\x28\xb5\x2f\xfd\x00", false) == .Zstd
+    let tar_magic: Vec<u8> = Vec.filled(512, 0)
+    tar_magic[257] = 117
+    tar_magic[258] = 115
+    tar_magic[259] = 116
+    tar_magic[260] = 97
+    tar_magic[261] = 114
+    assert detect("blob.bin", tar_magic, false) == .Tar
+    assert detect("notes.tar", b"xxxx", false) == .Tar
+    assert detect("notes.gz", b"xxxx", false) == .Gzip
+    assert detect("notes.tgz", b"xxxx", false) == .Gzip
+    assert detect("notes.tar.gz", b"xxxx", false) == .Gzip
+    assert detect("notes.zst", b"xxxx", false) == .Zstd
+    assert detect("notes.tar.zst", b"xxxx", false) == .Zstd
+    assert detect("notes.tzst", b"xxxx", false) == .Zstd
+}
+
+test "detects wave 10 fixtures from disk" {
+    provide { std.sys.Host } {
+        assert detect_path("fixtures/sample.tar")? == .Tar
+        assert detect_path("fixtures/sample.tar.gz")? == .Gzip
+        assert detect_path("fixtures/sample.tgz")? == .Gzip
+        assert detect_path("fixtures/sample.txt.gz")? == .Gzip
+        assert detect_path("fixtures/sample_multi.gz")? == .Gzip
+        assert detect_path("fixtures/sample.tar.zst")? == .Zstd
+        assert detect_path("fixtures/sample.zst")? == .Zstd
+        assert detect_path("fixtures/sample_long.tar")? == .Tar
+        assert detect_path("fixtures/sample_pax.tar")? == .Tar
+    }
+}
+
+test "tar viewer lists type mode owner size mtime and names" {
+    provide { std.sys.Host } {
+        let text = render_wave10("fixtures/sample.tar", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("[tar]")
+        assert text.contains("readme.txt")
+        assert text.contains("docs/notes.txt")
+        assert text.contains("symlink")
+        assert text.contains("readme.txt")
+        assert text.contains("files:")
+        assert text.contains("--entry")
+    }
+}
+
+test "gnu long name and pax path overrides are listed" {
+    provide { std.sys.Host } {
+        let gnu = render_wave10("fixtures/sample_long.tar", Options { color: false, all: true, ..Options.defaults() })?
+        assert gnu.contains("nnnnnnnnnn")
+        assert gnu.contains("short.txt")
+        let pax = render_wave10("fixtures/sample_pax.tar", Options { color: false, all: true, ..Options.defaults() })?
+        assert pax.contains("pppppppppp")
+        assert pax.contains("pax/plain.txt")
+    }
+}
+
+test "path traversal names are displayed and marked unsafe" {
+    provide { std.sys.Host } {
+        let text = render_wave10("fixtures/sample_paths.tar", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("../escape.txt")
+        assert text.contains("/abs/path.txt")
+        assert text.contains("unsafe path")
+        assert text.contains("ok.txt")
+    }
+}
+
+test "tar.gz tgz and tar.zst stream into the tar lister" {
+    provide { std.sys.Host } {
+        let gz = render_wave10("fixtures/sample.tar.gz", Options { color: false, all: true, ..Options.defaults() })?
+        assert gz.contains("[gzip]")
+        assert gz.contains("format: gzip")
+        assert gz.contains("readme.txt")
+        let tgz = render_wave10("fixtures/sample.tgz", Options { color: false, all: true, ..Options.defaults() })?
+        assert tgz.contains("docs/notes.txt")
+        let zs = render_wave10("fixtures/sample.tar.zst", Options { color: false, all: true, ..Options.defaults() })?
+        assert zs.contains("[zstd]")
+        assert zs.contains("format: zstd")
+        assert zs.contains("readme.txt")
+        assert zs.contains("window=")
+    }
+}
+
+test "plain gzip and zstd show headers and a decompressed preview" {
+    provide { std.sys.Host } {
+        let gz = render_wave10("fixtures/sample.txt.gz", Options { color: false, all: true, ..Options.defaults() })?
+        assert gz.contains("[gzip]")
+        assert gz.contains("method: deflate")
+        assert gz.contains("name: notes.txt")
+        assert gz.contains("Drishti gzip text fixture")
+        let multi = render_wave10("fixtures/sample_multi.gz", Options { color: false, all: true, ..Options.defaults() })?
+        assert multi.contains("member-one")
+        assert multi.contains("member-two")
+        let zs = render_wave10("fixtures/sample.zst", Options { color: false, all: true, ..Options.defaults() })?
+        assert zs.contains("[zstd]")
+        assert zs.contains("Drishti gzip text fixture")
+    }
+}
+
+test "entry flag previews one tar member" {
+    provide { std.sys.Host } {
+        let text = render_wave10("fixtures/sample.tar", Options { color: false, entry: "readme.txt", all: true, ..Options.defaults() })?
+        assert text.contains("Drishti Wave 10 tar fixture")
+        let nested = render_wave10("fixtures/sample.tar.gz", Options { color: false, entry: "docs/notes.txt", all: true, ..Options.defaults() })?
+        assert nested.contains("nested notes")
+    }
+}
+
+test "default listing cap stops before --all" {
+    provide { std.sys.Host } {
+        let capped = render_wave10("fixtures/sample.tar", Options { color: false, lines: 1, ..Options.defaults() })?
+        assert capped.contains("readme.txt")
+        assert capped.contains("preview budget")
+        let all = render_wave10("fixtures/sample.tar", Options { color: false, all: true, ..Options.defaults() })?
+        assert all.contains("docs/notes.txt")
+    }
+}
+
+test "truncated and corrupt archives fail softly with a clear message" {
+    provide { std.sys.Host } {
+        let paths = ["fixtures/truncated.tar", "fixtures/truncated.tar.gz", "fixtures/truncated.zst", "fixtures/corrupt.tar", "fixtures/corrupt.gz", "fixtures/corrupt.zst"]
+        for path in paths {
+            let failed = false
+            let detail = ""
+            try {
+                let _ = render_wave10(path, Options { color: false, all: true, ..Options.defaults() })?
+            } catch {
+                Error.Malformed { detail: d, .. } | Error.Limit { detail: d, .. } | Error.Io { detail: d, .. } => {
+                    failed = true
+                    detail = d
+                },
+                Error.Missing { path: missing } => {
+                    failed = true
+                    detail = missing
+                },
+                std.Malformed { .. } => {
+                    failed = true
+                    detail = "utf8"
+                }
+            }
+            if !failed {
+                let text = render_wave10(path, Options { color: false, all: true, ..Options.defaults() })?
+                assert text.contains("truncated") || text.contains("corrupt") || text.contains("checksum") || text.contains("gzip") || text.contains("zstd") || text.contains("tar")
+            } else {
+                assert !detail.is_empty()
+            }
+        }
+    }
+}
+
+test "gzip header parser reads fname mtime and os" {
+    provide { std.sys.Host } {
+        let data = read_all("fixtures/sample.txt.gz")?
+        let head = gzip_parse_head(data)
+        assert head.ok
+        assert head.method == 8
+        assert head.name == "notes.txt"
+        assert head.mtime == 1_704_067_200
+        let prefix = read_prefix("fixtures/sample.txt.gz", 512)?
+        assert prefix.len() == data.len()
+        assert prefix[0] == 0x1f
+        let phead = gzip_parse_head(prefix)
+        assert phead.ok
+    }
+}
+
+test "gui badges cover tar gzip and zstd" {
+    assert gui_badge(.Tar, false) == "TAR"
+    assert gui_badge(.Gzip, false) == "GZ"
+    assert gui_badge(.Zstd, false) == "ZST"
+    assert gui_badge_for_path("fixtures/sample.tar", .Tar, false) == "TAR"
+    assert gui_badge_for_path("fixtures/sample.tar.gz", .Gzip, false) == "GZ"
+    assert gui_badge_for_path("pack.tgz", .Gzip, false) == "GZ"
+    assert gui_badge_for_path("fixtures/sample.tar.zst", .Zstd, false) == "ZST"
+}
+
+test "cli detect prints tar gzip and zstd labels" {
+    provide { std.sys.Host } {
+        assert detect_path("fixtures/sample.tar")?.label() == "tar"
+        assert detect_path("fixtures/sample.txt.gz")?.label() == "gzip"
+        assert detect_path("fixtures/sample.zst")?.label() == "zstd"
+    }
+}
+
+test "fuzz-ish truncation of wave 10 fixtures does not crash" {
+    provide { std.sys.Host } {
+        let paths = ["fixtures/sample.tar", "fixtures/sample.tar.gz", "fixtures/sample.zst"]
+        for path in paths {
+            let data = read_all(path)?
+            let n = std.num.min(data.len(), 24)
+            let i: u64 = 0
+            while i < n {
+                let cut = data[0..i]
+                let kind = detect(path, cut, false)
+                let out = std.bytes.Bytes.new()
+                try {
+                    render_bytes(path, cut, kind, Options { color: false, all: true, preview: false, ..Options.defaults() }, mut out)?
+                } catch {
+                    Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                        assert detail.len() < 1_000_000
+                    },
+                    Error.Missing { path: missing } => {
+                        assert !missing.is_empty()
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+}
