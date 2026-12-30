@@ -106,13 +106,20 @@ Wave 9 viewers are written in Blood. The shared EBML reader decodes 1–8 byte V
 | gzip (`.gz`, `.tar.gz`, `.tgz`) | implemented: FNAME/FCOMMENT/MTIME/OS/FEXTRA, multi-member streams, ISIZE, tar sniff after inflate, text/hex preview otherwise |
 | zstd (`.zst`, `.tar.zst`, `.tzst`) | implemented: frame window/content size/dict id/checksum, skippable frames, multi-frame streams, tar sniff after decode |
 
-Wave 10 viewers are written in Blood. The tar reader stops at two zero blocks, rejects negative or huge sizes, and displays path-traversal names without extracting. Gzip reuses the streaming inflate path. Zstd uses the Blood stdlib decoder. Nested archives stop at a depth cap. 7z stays for a later wave.
+Wave 10 viewers are written in Blood. The tar reader stops at two zero blocks, rejects negative or huge sizes, and displays path-traversal names without extracting. Gzip reuses the streaming inflate path. Zstd uses the Blood stdlib decoder. Nested archives stop at a depth cap.
+
+### Wave 11
+
+| Format | Status |
+| --- | --- |
+| 7z (`.7z`) | implemented: signature header, next-header offset/CRC, plain and LZMA/LZMA2 encoded headers, names, sizes, mtimes, attributes, solid/encrypted flags, `-n`, `--all`; `--entry` for stored/copy members |
+| RAR (`.rar`) | implemented: RAR4 and RAR5 signatures, archive/file headers, names, sizes, mtimes, host OS, method, solid/encrypted/multivolume flags; listing only |
+| xz (`.xz`, `.txz`, `.tar.xz`) | implemented: stream/block headers, check type, LZMA2 decode under the 32 MiB preview budget; tar payloads list as tar |
+| bzip2 (`.bz2`, `.tbz2`, `.tar.bz2`) | implemented: block-size header, BWT/Huffman decode under the same budget; tar payloads list as tar |
+
+Wave 11 viewers are written in Blood. 7z decodes encoded headers with the in-tree LZMA/LZMA2 decoder. RAR is listing-only; `--entry` prints an unsupported note. xz and bzip2 decompress in Blood and preview text the same way gzip does. Hostile files hit size, depth, and count caps; truncated streams warn in the default view and exit 1 with `--all`.
 
 ## Upcoming waves
-
-### Archives
-
-- 7z
 
 ### Media / misc
 

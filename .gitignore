@@ -34,6 +34,11 @@ Thumbs.db
 *.tar.gz
 !fixtures/*.tar.gz
 !fixtures/*.tgz
+!fixtures/*.tar.xz
+!fixtures/*.txz
+!fixtures/*.tar.bz2
+!fixtures/*.tbz2
+!fixtures/*.tbz
 *.tmp
 *.log
 scratch/

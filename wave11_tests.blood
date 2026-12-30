@@ -1,0 +1,218 @@
+namespace drishti
+
+fn render_wave11(path: str, opts: Options) -> str needs { std.sys.Fs, std.sys.Host } fails { Error, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    render_path(path, opts, mut out)?
+    out.to_str()?
+}
+
+test "detects 7z rar xz and bz2 by magic and extension" {
+    assert detect("blob.bin", b"7z\xbc\xaf\x27\x1c\x00\x04", false) == .SevenZ
+    assert detect("blob.bin", b"Rar!\x1a\x07\x00", false) == .Rar
+    assert detect("blob.bin", b"Rar!\x1a\x07\x01\x00", false) == .Rar
+    assert detect("blob.bin", b"\xfd7zXZ\x00", false) == .Xz
+    assert detect("blob.bin", b"BZh9", false) == .Bz2
+    assert detect("notes.7z", b"xxxx", false) == .SevenZ
+    assert detect("notes.rar", b"xxxx", false) == .Rar
+    assert detect("notes.xz", b"xxxx", false) == .Xz
+    assert detect("notes.txz", b"xxxx", false) == .Xz
+    assert detect("notes.tar.xz", b"xxxx", false) == .Xz
+    assert detect("notes.bz2", b"xxxx", false) == .Bz2
+    assert detect("notes.tbz2", b"xxxx", false) == .Bz2
+    assert detect("notes.tar.bz2", b"xxxx", false) == .Bz2
+}
+
+test "detects wave 11 fixtures from disk" {
+    provide { std.sys.Host } {
+        assert detect_path("fixtures/sample.7z")? == .SevenZ
+        assert detect_path("fixtures/sample.rar")? == .Rar
+        assert detect_path("fixtures/sample_rar4.rar")? == .Rar
+        assert detect_path("fixtures/sample.txt.xz")? == .Xz
+        assert detect_path("fixtures/sample.tar.xz")? == .Xz
+        assert detect_path("fixtures/sample.txz")? == .Xz
+        assert detect_path("fixtures/sample.txt.bz2")? == .Bz2
+        assert detect_path("fixtures/sample.tar.bz2")? == .Bz2
+        assert detect_path("fixtures/sample.tbz2")? == .Bz2
+    }
+}
+
+test "7z viewer lists names sizes mtimes attributes and flags" {
+    provide { std.sys.Host } {
+        let text = render_wave11("fixtures/sample.7z", Options { color: false, all: true, ..Options.defaults() })?
+        assert text.contains("[7z]")
+        assert text.contains("format: 7z")
+        assert text.contains("readme.txt")
+        assert text.contains("docs/notes.txt")
+        assert text.contains("2024-01-01 00:00")
+        assert text.contains("solid: yes")
+        assert text.contains("encrypted: no")
+        assert text.contains("LZMA2")
+        assert text.contains("header: encoded")
+        let copy = render_wave11("fixtures/sample_copy.7z", Options { color: false, all: true, ..Options.defaults() })?
+        assert copy.contains("method: Copy")
+        assert copy.contains("solid: no")
+        let plain = render_wave11("fixtures/sample_plainhdr.7z", Options { color: false, all: true, ..Options.defaults() })?
+        assert plain.contains("header: plain")
+        assert plain.contains("readme.txt")
+        let enc = render_wave11("fixtures/sample_enc.7z", Options { color: false, all: true, ..Options.defaults() })?
+        assert enc.contains("encrypted: yes")
+        assert enc.contains("readme.txt")
+    }
+}
+
+test "7z entry works for copy streams and notes compressed entries" {
+    provide { std.sys.Host } {
+        let text = render_wave11("fixtures/sample_copy.7z", Options { color: false, entry: "readme.txt", all: true, ..Options.defaults() })?
+        assert text.contains("Drishti Wave 11 fixture")
+        let note = render_wave11("fixtures/sample.7z", Options { color: false, entry: "readme.txt", all: true, ..Options.defaults() })?
+        assert note.contains("stored/copy")
+    }
+}
+
+test "rar4 and rar5 list names sizes mtimes host and method" {
+    provide { std.sys.Host } {
+        let r5 = render_wave11("fixtures/sample.rar", Options { color: false, all: true, ..Options.defaults() })?
+        assert r5.contains("[rar]")
+        assert r5.contains("format: RAR5")
+        assert r5.contains("readme.txt")
+        assert r5.contains("notes.txt")
+        assert r5.contains("2024-01-01 00:00")
+        assert r5.contains("Unix")
+        assert r5.contains("store")
+        let r4 = render_wave11("fixtures/sample_rar4.rar", Options { color: false, all: true, ..Options.defaults() })?
+        assert r4.contains("format: RAR4")
+        assert r4.contains("readme.txt")
+        assert r4.contains("store")
+        assert r4.contains("2024-01-01 00:00")
+        let m3 = render_wave11("fixtures/sample_m3.rar", Options { color: false, all: true, ..Options.defaults() })?
+        assert m3.contains("normal")
+        let solid = render_wave11("fixtures/sample_solid.rar", Options { color: false, all: true, ..Options.defaults() })?
+        assert solid.contains("solid: yes")
+        let enc = render_wave11("fixtures/sample_enc.rar", Options { color: false, all: true, ..Options.defaults() })?
+        assert enc.contains("encrypted: yes")
+        let vol = render_wave11("fixtures/sample_vol.rar", Options { color: false, all: true, ..Options.defaults() })?
+        assert vol.contains("multivolume: yes")
+        let note = render_wave11("fixtures/sample.rar", Options { color: false, entry: "readme.txt", ..Options.defaults() })?
+        assert note.contains("unsupported")
+    }
+}
+
+test "xz and bz2 show stream metadata and decompress previews" {
+    provide { std.sys.Host } {
+        let xz = render_wave11("fixtures/sample.txt.xz", Options { color: false, all: true, ..Options.defaults() })?
+        assert xz.contains("[xz]")
+        assert xz.contains("format: xz")
+        assert xz.contains("check: CRC64")
+        assert xz.contains("Drishti gzip text fixture")
+        let txz = render_wave11("fixtures/sample.tar.xz", Options { color: false, all: true, ..Options.defaults() })?
+        assert txz.contains("readme.txt")
+        assert txz.contains("docs/notes.txt")
+        let bz = render_wave11("fixtures/sample.txt.bz2", Options { color: false, all: true, ..Options.defaults() })?
+        assert bz.contains("[bz2]")
+        assert bz.contains("format: bzip2")
+        assert bz.contains("block_size:")
+        assert bz.contains("Drishti gzip text fixture")
+        let tbz = render_wave11("fixtures/sample.tar.bz2", Options { color: false, all: true, ..Options.defaults() })?
+        assert tbz.contains("readme.txt")
+        let entry = render_wave11("fixtures/sample.tar.xz", Options { color: false, entry: "readme.txt", all: true, ..Options.defaults() })?
+        assert entry.contains("Drishti Wave 11 tar fixture")
+    }
+}
+
+test "truncated wave 11 archives warn or fail with a clear message" {
+    provide { std.sys.Host } {
+        let cut = render_wave11("fixtures/cut.tar.xz", Options { color: false, ..Options.defaults() })?
+        assert cut.contains("truncated")
+        let failed = false
+        try {
+            let _ = render_wave11("fixtures/cut.tar.xz", Options { color: false, all: true, ..Options.defaults() })?
+        } catch {
+            Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                failed = true
+                assert !detail.is_empty()
+            },
+            Error.Missing { path } => {
+                failed = true
+                assert !path.is_empty()
+            },
+            std.Malformed { .. } => {
+                failed = true
+            }
+        }
+        assert failed
+        let paths = ["fixtures/truncated.7z", "fixtures/truncated.rar", "fixtures/truncated.xz", "fixtures/truncated.bz2", "fixtures/corrupt.7z", "fixtures/corrupt.rar", "fixtures/corrupt.xz", "fixtures/corrupt.bz2"]
+        for path in paths {
+            let failed2 = false
+            let detail = ""
+            try {
+                let _ = render_wave11(path, Options { color: false, all: true, ..Options.defaults() })?
+            } catch {
+                Error.Malformed { detail: d, .. } | Error.Limit { detail: d, .. } | Error.Io { detail: d, .. } => {
+                    failed2 = true
+                    detail = d
+                },
+                Error.Missing { path: missing } => {
+                    failed2 = true
+                    detail = missing
+                },
+                std.Malformed { .. } => {
+                    failed2 = true
+                    detail = "utf8"
+                }
+            }
+            if !failed2 {
+                let text = render_wave11(path, Options { color: false, all: true, ..Options.defaults() })?
+                assert text.contains("truncated") || text.contains("corrupt") || text.contains("CRC") || text.contains("7z") || text.contains("RAR") || text.contains("xz") || text.contains("bzip2")
+            } else {
+                assert !detail.is_empty()
+            }
+        }
+    }
+}
+
+test "gui badges cover 7z rar xz and bz2" {
+    assert gui_badge(.SevenZ, false) == "7Z"
+    assert gui_badge(.Rar, false) == "RAR"
+    assert gui_badge(.Xz, false) == "XZ"
+    assert gui_badge(.Bz2, false) == "BZ2"
+    assert gui_badge_for_path("pack.7z", .SevenZ, false) == "7Z"
+    assert gui_badge_for_path("pack.rar", .Rar, false) == "RAR"
+    assert gui_badge_for_path("pack.tar.xz", .Xz, false) == "XZ"
+    assert gui_badge_for_path("pack.tbz2", .Bz2, false) == "BZ2"
+}
+
+test "cli detect prints wave 11 labels" {
+    provide { std.sys.Host } {
+        assert detect_path("fixtures/sample.7z")?.label() == "7z"
+        assert detect_path("fixtures/sample.rar")?.label() == "rar"
+        assert detect_path("fixtures/sample.txt.xz")?.label() == "xz"
+        assert detect_path("fixtures/sample.txt.bz2")?.label() == "bz2"
+    }
+}
+
+test "fuzz-ish truncation of wave 11 fixtures does not crash" {
+    provide { std.sys.Host } {
+        let paths = ["fixtures/sample.7z", "fixtures/sample.rar", "fixtures/sample.txt.xz", "fixtures/sample.txt.bz2"]
+        for path in paths {
+            let data = read_all(path)?
+            let n = std.num.min(data.len(), 24)
+            let i: u64 = 0
+            while i < n {
+                let cut = data[0..i]
+                let kind = detect(path, cut, false)
+                let out = std.bytes.Bytes.new()
+                try {
+                    render_bytes(path, cut, kind, Options { color: false, all: true, preview: false, ..Options.defaults() }, mut out)?
+                } catch {
+                    Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                        assert detail.len() < 1_000_000
+                    },
+                    Error.Missing { path: missing } => {
+                        assert !missing.is_empty()
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+}

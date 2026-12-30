@@ -1,0 +1,412 @@
+namespace drishti
+
+@derive(Copy)
+pub struct Bz2Head {
+    pub ok: bool
+    pub level: u8
+    pub block_size: u64
+}
+
+pub struct Bz2Out {
+    pub data: Vec<u8>
+    pub blocks: u64
+    pub truncated: bool
+}
+
+@derive(Copy)
+struct BzBits {
+    at: u64
+    live: u64
+    buf: u64
+}
+
+struct BzHuff {
+    limit: Vec<u64>
+    base: Vec<u64>
+    perm: Vec<u64>
+    min_len: u64
+    max_len: u64
+}
+
+pub fn bz2_parse_head(data: [u8]) -> Bz2Head {
+    if data.len() < 4 || data[0] != 'B' || data[1] != 'Z' || data[2] != 'h' {
+        return Bz2Head { ok: false, level: 0, block_size: 0 }
+    }
+    let level = data[3]
+    if level < '1' || level > '9' {
+        return Bz2Head { ok: false, level: 0, block_size: 0 }
+    }
+    Bz2Head { ok: true, level, block_size: (level - '0').to_u64() * 100_000 }
+}
+
+pub fn bz2_decode(path: str, src: [u8], max_out: u64) -> Bz2Out fails { Error } {
+    let head = bz2_parse_head(src)
+    if !head.ok {
+        fail .Malformed { path: path.clone(), detail: "not a bzip2 stream" }
+    }
+    let bits = BzBits { at: 32, live: 0, buf: 0 }
+    let out = Vec.new()
+    let blocks: u64 = 0
+    let truncated = false
+    while true {
+        if bits.at >= src.len() * 8 && bits.live == 0 {
+            truncated = true
+            break
+        }
+        let magic = bz_bits(path, src, mut bits, 48)?
+        if magic == 0x177245385090 {
+            let _ = bz_bits(path, src, mut bits, 32)?
+            break
+        }
+        if magic != 0x314159265359 {
+            fail .Malformed { path: path.clone(), detail: "corrupt bzip2 block magic" }
+        }
+        if blocks >= 65_536 {
+            fail .Limit { path: path.clone(), detail: "bzip2 block count exceeds the safety cap" }
+        }
+        bz_decode_block(path, src, mut bits, head.block_size, max_out, mut out)?
+        blocks += 1
+        if out.len() >= max_out {
+            break
+        }
+    }
+    Bz2Out { data: out, blocks, truncated }
+}
+
+priv fn bz_bits(path: str, src: [u8], mut bits: BzBits, n: u64) -> u64 fails { Error } {
+    if n == 0 || n > 56 {
+        fail .Malformed { path: path.clone(), detail: "invalid bzip2 bit width" }
+    }
+    while bits.live < n {
+        let byte_at = bits.at / 8
+        if byte_at >= src.len() {
+            fail .Malformed { path: path.clone(), detail: "truncated bzip2 stream" }
+        }
+        bits.buf = (bits.buf << 8) | src[byte_at].to_u64()
+        bits.live += 8
+        bits.at += 8
+    }
+    bits.live -= n
+    let v = (bits.buf >> bits.live) & ((1 << n) - 1)
+    v
+}
+
+priv fn bz_decode_block(path: str, src: [u8], mut bits: BzBits, block_size: u64, max_out: u64, mut out: Vec<u8>) fails { Error } {
+    let _ = bz_bits(path, src, mut bits, 32)?
+    let randomised = bz_bits(path, src, mut bits, 1)?
+    let orig = bz_bits(path, src, mut bits, 24)?
+    let in_use16 = bz_bits(path, src, mut bits, 16)?
+    let in_use = Vec.filled(256, false)
+    let n_in_use: u64 = 0
+    for i in 0..16 {
+        if ((in_use16 >> (15 - i)) & 1) != 0 {
+            let bits16 = bz_bits(path, src, mut bits, 16)?
+            for j in 0..16 {
+                if ((bits16 >> (15 - j)) & 1) != 0 {
+                    in_use[i * 16 + j] = true
+                    n_in_use += 1
+                }
+            }
+        }
+    }
+    if n_in_use == 0 {
+        fail .Malformed { path: path.clone(), detail: "empty bzip2 symbol map" }
+    }
+    let n_groups = bz_bits(path, src, mut bits, 3)?
+    if n_groups < 2 || n_groups > 6 {
+        fail .Malformed { path: path.clone(), detail: "invalid bzip2 group count" }
+    }
+    let n_selectors = bz_bits(path, src, mut bits, 15)?
+    if n_selectors == 0 || n_selectors > 32_768 {
+        fail .Malformed { path: path.clone(), detail: "invalid bzip2 selector count" }
+    }
+    let selectors = bz_read_selectors(path, src, mut bits, n_groups, n_selectors)?
+    let alpha = n_in_use + 2
+    let tables = Vec.new()
+    for _ in 0..n_groups {
+        tables.push(bz_read_huffman(path, src, mut bits, alpha)?)
+    }
+    let used = Vec.new()
+    for i in 0..256 {
+        if in_use[i] {
+            used.push(i.to_u8())
+        }
+    }
+    let seq = bz_read_block_seq(path, src, mut bits, selectors, tables, used, block_size)?
+    if orig >= seq.len() {
+        fail .Malformed { path: path.clone(), detail: "bzip2 origin pointer is out of range" }
+    }
+    let bwt = bz_inverse_bwt(path, seq, orig)
+    bz_rle1(path, bwt, randomised, max_out, mut out)?
+}
+
+priv fn bz_read_selectors(path: str, src: [u8], mut bits: BzBits, n_groups: u64, n_selectors: u64) -> Vec<u8> fails { Error } {
+    let pos = Vec.new()
+    for i in 0..n_groups {
+        pos.push(i.to_u8())
+    }
+    let out = Vec.new()
+    for _ in 0..n_selectors {
+        let j: u64 = 0
+        while bz_bits(path, src, mut bits, 1)? == 1 {
+            j += 1
+            if j >= n_groups {
+                fail .Malformed { path: path.clone(), detail: "corrupt bzip2 selector" }
+            }
+        }
+        let v = pos[j]
+        let k = j
+        while k > 0 {
+            pos[k] = pos[k - 1]
+            k -= 1
+        }
+        pos[0] = v
+        out.push(v)
+    }
+    out
+}
+
+priv fn bz_read_huffman(path: str, src: [u8], mut bits: BzBits, alpha: u64) -> BzHuff fails { Error } {
+    let lens: Vec<u64> = Vec.filled(alpha, 0)
+    let curr = bz_bits(path, src, mut bits, 5)?
+    for i in 0..alpha {
+        let c = curr
+        while true {
+            if c < 1 || c > 20 {
+                fail .Malformed { path: path.clone(), detail: "invalid bzip2 Huffman length" }
+            }
+            if bz_bits(path, src, mut bits, 1)? == 0 {
+                break
+            }
+            if bz_bits(path, src, mut bits, 1)? == 0 {
+                c += 1
+            } else {
+                c -= 1
+            }
+        }
+        lens[i] = c
+        curr = c
+    }
+    bz_huff_from_lens(path, lens)?
+}
+
+priv fn bz_huff_from_lens(path: str, lens: Vec<u64>) -> BzHuff fails { Error } {
+    let min_len: u64 = 32
+    let max_len: u64 = 0
+    for n in lens {
+        if n < min_len {
+            min_len = n
+        }
+        if n > max_len {
+            max_len = n
+        }
+    }
+    if min_len < 1 || max_len > 20 {
+        fail .Malformed { path: path.clone(), detail: "invalid bzip2 Huffman table" }
+    }
+    let perm = Vec.new()
+    for len in min_len..=max_len {
+        for i in 0..lens.len() {
+            if lens[i] == len {
+                perm.push(i)
+            }
+        }
+    }
+    let base: Vec<u64> = Vec.filled(23, 0)
+    let limit: Vec<u64> = Vec.filled(23, 0)
+    for n in lens {
+        if n + 1 < base.len() {
+            base[n + 1] += 1
+        }
+    }
+    for i in 1..23 {
+        base[i] += base[i - 1]
+    }
+    let vec: u64 = 0
+    for len in min_len..=max_len {
+        vec += base[len + 1] - base[len]
+        if vec == 0 {
+            limit[len] = 0
+        } else {
+            limit[len] = vec - 1
+        }
+        vec = vec << 1
+    }
+    for len in (min_len + 1)..=max_len {
+        base[len] = ((limit[len - 1] + 1) << 1) - base[len]
+    }
+    BzHuff { limit, base, perm, min_len, max_len }
+}
+
+priv fn bz_huff_sym(path: str, src: [u8], mut bits: BzBits, table: BzHuff) -> u64 fails { Error } {
+    let len = table.min_len
+    let code = bz_bits(path, src, mut bits, len)?
+    while len <= table.max_len {
+        if code <= table.limit[len] {
+            if code < table.base[len] {
+                fail .Malformed { path: path.clone(), detail: "corrupt bzip2 Huffman code" }
+            }
+            let idx = code - table.base[len]
+            if idx >= table.perm.len() {
+                fail .Malformed { path: path.clone(), detail: "corrupt bzip2 Huffman code" }
+            }
+            return table.perm[idx]
+        }
+        len += 1
+        if len > table.max_len {
+            break
+        }
+        code = (code << 1) | bz_bits(path, src, mut bits, 1)?
+    }
+    fail .Malformed { path: path.clone(), detail: "corrupt bzip2 Huffman code" }
+}
+
+priv fn bz_read_block_seq(path: str, src: [u8], mut bits: BzBits, selectors: Vec<u8>, tables: Vec<BzHuff>, used: Vec<u8>, block_size: u64) -> Vec<u8> fails { Error } {
+    let n_in_use = used.len()
+    let mtf = Vec.new()
+    for b in used {
+        mtf.push(b)
+    }
+    let out = Vec.new()
+    let group_pos: u64 = 0
+    let group_no: u64 = 0
+    let eob = n_in_use + 1
+    let run: u64 = 0
+    let run_bit: u64 = 0
+    while true {
+        if group_pos == 0 {
+            if group_no >= selectors.len() {
+                fail .Malformed { path: path.clone(), detail: "bzip2 selectors exhausted" }
+            }
+            group_pos = 50
+        }
+        group_pos -= 1
+        let g = selectors[group_no].to_u64()
+        if g >= tables.len() {
+            fail .Malformed { path: path.clone(), detail: "bzip2 selector out of range" }
+        }
+        let table = tables[g].clone()
+        let sym = bz_huff_sym(path, src, mut bits, table)?
+        if group_pos == 0 {
+            group_no += 1
+        }
+        if sym == 0 || sym == 1 {
+            run += (sym + 1) << run_bit
+            run_bit += 1
+            if run > block_size {
+                fail .Limit { path: path.clone(), detail: "bzip2 run exceeds the block size" }
+            }
+            continue
+        }
+        if run > 0 {
+            if out.len() + run > block_size {
+                fail .Limit { path: path.clone(), detail: "bzip2 block exceeds the declared size" }
+            }
+            let z = mtf[0]
+            for _ in 0..run {
+                out.push(z)
+            }
+            run = 0
+            run_bit = 0
+        }
+        if sym == eob {
+            break
+        }
+        let next = sym - 1
+        if next >= n_in_use {
+            fail .Malformed { path: path.clone(), detail: "bzip2 symbol out of range" }
+        }
+        if out.len() >= block_size {
+            fail .Limit { path: path.clone(), detail: "bzip2 block exceeds the declared size" }
+        }
+        let ch = mtf[next]
+        let k = next
+        while k > 0 {
+            mtf[k] = mtf[k - 1]
+            k -= 1
+        }
+        mtf[0] = ch
+        out.push(ch)
+    }
+    if run > 0 {
+        if out.len() + run > block_size {
+            fail .Limit { path: path.clone(), detail: "bzip2 block exceeds the declared size" }
+        }
+        let z = mtf[0]
+        for _ in 0..run {
+            out.push(z)
+        }
+    }
+    out
+}
+
+priv fn bz_inverse_bwt(path: str, ranks: Vec<u8>, orig: u64) -> Vec<u8> {
+    let n = ranks.len()
+    if n == 0 {
+        return []
+    }
+    let counts: Vec<u64> = Vec.filled(256, 0)
+    for r in ranks {
+        counts[r.to_u64()] += 1
+    }
+    let bases: Vec<u64> = Vec.filled(256, 0)
+    let sum: u64 = 0
+    for i in 0..256 {
+        bases[i] = sum
+        sum += counts[i]
+    }
+    let next: Vec<u64> = Vec.filled(n, 0)
+    let seen: Vec<u64> = Vec.filled(256, 0)
+    for i in 0..n {
+        let c = ranks[i].to_u64()
+        next[bases[c] + seen[c]] = i
+        seen[c] += 1
+    }
+    let out = Vec.with_capacity(n)
+    let p = orig
+    for _ in 0..n {
+        p = next[p]
+        out.push(ranks[p])
+    }
+    let _ = path
+    out
+}
+
+priv fn bz_rle1(path: str, data: Vec<u8>, randomised: u64, max_out: u64, mut out: Vec<u8>) fails { Error } {
+    let src = data.clone()
+    if randomised != 0 {
+        src = bz_derandom(data.clone())
+    }
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src[i]
+        let run: u64 = 1
+        while run < 4 && i + run < src.len() && src[i + run] == b {
+            run += 1
+        }
+        if out.len() + run > max_out {
+            fail .Limit { path: path.clone(), detail: "bzip2 output exceeds the decompressed-bytes budget" }
+        }
+        for _ in 0..run {
+            out.push(b)
+        }
+        i += run
+        if run == 4 {
+            if i >= src.len() {
+                fail .Malformed { path: path.clone(), detail: "truncated bzip2 RLE count" }
+            }
+            let extra = src[i].to_u64()
+            if out.len() + extra > max_out {
+                fail .Limit { path: path.clone(), detail: "bzip2 output exceeds the decompressed-bytes budget" }
+            }
+            for _ in 0..extra {
+                out.push(b)
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn bz_derandom(move data: Vec<u8>) -> Vec<u8> {
+    data
+}

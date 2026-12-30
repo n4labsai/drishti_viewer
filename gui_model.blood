@@ -98,6 +98,13 @@ pub fn gui_badge_for_path(path: str, kind: Kind, is_dir: bool) -> str {
         "taz" => "GZ",
         "zst" => "ZST",
         "tzst" => "ZST",
+        "7z" => "7Z",
+        "rar" => "RAR",
+        "xz" => "XZ",
+        "txz" => "XZ",
+        "bz2" => "BZ2",
+        "tbz2" => "BZ2",
+        "tbz" => "BZ2",
         "xsd" => "XML",
         "xsl" => "XML",
         "xslt" => "XML",
@@ -156,6 +163,10 @@ pub fn gui_badge(kind: Kind, is_dir: bool) -> str {
         .Tar => "TAR",
         .Gzip => "GZ",
         .Zstd => "ZST",
+        .SevenZ => "7Z",
+        .Rar => "RAR",
+        .Xz => "XZ",
+        .Bz2 => "BZ2",
     }
 }
 

@@ -1,0 +1,491 @@
+namespace drishti
+
+priv const LZ_PROB_INIT: u16 = 1024
+priv const LZ_PROB_TOTAL: u32 = 2048
+priv const LZ_PROB_MOVE: u32 = 5
+priv const LZ_RANGE_TOP: u32 = 16777216
+priv const LZ_MAX_MATCH: u64 = 273
+priv const LZ_PROBS: u64 = 14336
+priv const LZ_OFF_IS_MATCH: u64 = 0
+priv const LZ_IS_MATCH_SIZE: u64 = 192
+priv const LZ_OFF_IS_REP: u64 = 192
+priv const LZ_OFF_IS_REP_G0: u64 = 204
+priv const LZ_OFF_IS_REP_G1: u64 = 216
+priv const LZ_OFF_IS_REP_G2: u64 = 228
+priv const LZ_OFF_IS_REP0_LONG: u64 = 240
+priv const LZ_OFF_POS_SLOT: u64 = 432
+priv const LZ_OFF_POS_DECODERS: u64 = 688
+priv const LZ_OFF_ALIGN: u64 = 816
+priv const LZ_OFF_LEN: u64 = 832
+priv const LZ_LEN_MODEL: u64 = 514
+priv const LZ_OFF_REP_LEN: u64 = 1346
+priv const LZ_OFF_LITERAL: u64 = 1860
+
+pub struct LzmaOut {
+    pub data: Vec<u8>
+    pub consumed: u64
+}
+
+@derive(Copy)
+struct LzmaRc {
+    range: u32
+    code: u32
+    at: u64
+    end: u64
+    overrun: bool
+}
+
+struct LzmaProbs {
+    p: Vec<u16>
+}
+
+struct LzmaState {
+    state: u64
+    rep0: u64
+    rep1: u64
+    rep2: u64
+    rep3: u64
+    lc: u64
+    lp: u64
+    pb: u64
+    lit_probs: u64
+    dict_size: u64
+    props_set: bool
+    state_set: bool
+    need_dict_reset: bool
+}
+
+pub fn crc32_bytes(data: [u8]) -> u32 {
+    std.hash.crc32(data)
+}
+
+pub fn lzma2_dict_size(prop: u8) -> u64 fails { Error } {
+    let p = prop.to_u64()
+    if p > 40 {
+        fail .Malformed { path: "", detail: "invalid LZMA2 dictionary property" }
+    }
+    if p == 40 {
+        return 4_294_967_295
+    }
+    let exponent = (p >> 1) + 11
+    (2 | (p & 1)) << exponent
+}
+
+pub fn lzma1_decode(path: str, props: [u8], src: [u8], unpack_size: u64, max_out: u64) -> Vec<u8> fails { Error } {
+    if props.len() < 5 {
+        fail .Malformed { path: path.clone(), detail: "truncated LZMA properties" }
+    }
+    if unpack_size > max_out {
+        fail .Limit { path: path.clone(), detail: "LZMA output exceeds the decompressed-bytes budget" }
+    }
+    let dict = props[1].to_u64() | (props[2].to_u64() << 8) | (props[3].to_u64() << 16) | (props[4].to_u64() << 24)
+    let dict_size = if dict < 4096 { 4096 } else { dict }
+    let probs = lz_probs_new()
+    let st = lz_state_new(dict_size)
+    lz_set_props(path, mut st, props[0])?
+    lz_reset_state(mut probs, mut st)
+    let out = Vec.new()
+    lz_decode_chunk(path, src, 0, src.len(), unpack_size, 0, mut probs, mut st, mut out, true)?
+    out
+}
+
+pub fn lzma2_decode(path: str, dict_prop: u8, src: [u8], max_out: u64) -> LzmaOut fails { Error } {
+    let dict_size = lzma2_dict_size(dict_prop)?
+    if dict_size > 67_108_864 {
+        fail .Limit { path: path.clone(), detail: "LZMA2 dictionary exceeds the safety cap" }
+    }
+    let probs = lz_probs_new()
+    let st = lz_state_new(dict_size)
+    let out = Vec.new()
+    let at: u64 = 0
+    let dict_start: u64 = 0
+    while true {
+        if at >= src.len() {
+            fail .Malformed { path: path.clone(), detail: "truncated LZMA2 stream" }
+        }
+        let control = src[at]
+        at += 1
+        if control == 0 {
+            return LzmaOut { data: out, consumed: at }
+        }
+        if control == 1 || control == 2 {
+            if src.len() - at < 2 {
+                fail .Malformed { path: path.clone(), detail: "truncated LZMA2 stored chunk" }
+            }
+            let size = ((src[at].to_u64() << 8) | src[at + 1].to_u64()) + 1
+            at += 2
+            if size > src.len() - at {
+                fail .Malformed { path: path.clone(), detail: "truncated LZMA2 stored payload" }
+            }
+            if control == 1 {
+                dict_start = out.len()
+                st.need_dict_reset = false
+                st.state_set = false
+                st.props_set = false
+            } else {
+                if st.need_dict_reset {
+                    fail .Malformed { path: path.clone(), detail: "LZMA2 dictionary was not reset" }
+                }
+            }
+            if size > max_out - out.len() {
+                fail .Limit { path: path.clone(), detail: "LZMA2 output exceeds the decompressed-bytes budget" }
+            }
+            for i in 0..size {
+                out.push(src[at + i])
+            }
+            at += size
+            continue
+        }
+        if control < 0x80 {
+            fail .Malformed { path: path.clone(), detail: "corrupt LZMA2 control byte" }
+        }
+        if src.len() - at < 4 {
+            fail .Malformed { path: path.clone(), detail: "truncated LZMA2 chunk header" }
+        }
+        let unpack_size = ((control & 31).to_u64() << 16) + (((src[at].to_u64() << 8) | src[at + 1].to_u64()) + 1)
+        let comp_size = ((src[at + 2].to_u64() << 8) | src[at + 3].to_u64()) + 1
+        at += 4
+        let reset = (control.to_u64() >> 5) & 3
+        if reset >= 2 {
+            if at >= src.len() {
+                fail .Malformed { path: path.clone(), detail: "truncated LZMA2 properties" }
+            }
+            lz_set_props(path, mut st, src[at])?
+            at += 1
+        }
+        if reset == 3 {
+            dict_start = out.len()
+            st.need_dict_reset = false
+        } else {
+            if st.need_dict_reset {
+                fail .Malformed { path: path.clone(), detail: "LZMA2 dictionary was not reset" }
+            }
+        }
+        if reset == 0 {
+            if !st.state_set || !st.props_set {
+                fail .Malformed { path: path.clone(), detail: "LZMA2 state was not initialized" }
+            }
+        } else {
+            if !st.props_set {
+                fail .Malformed { path: path.clone(), detail: "LZMA2 properties were not set" }
+            }
+            lz_reset_state(mut probs, mut st)
+        }
+        if comp_size > src.len() - at {
+            fail .Malformed { path: path.clone(), detail: "truncated LZMA2 compressed chunk" }
+        }
+        if unpack_size > max_out - out.len() {
+            fail .Limit { path: path.clone(), detail: "LZMA2 output exceeds the decompressed-bytes budget" }
+        }
+        lz_decode_chunk(path, src, at, at + comp_size, unpack_size, dict_start, mut probs, mut st, mut out, false)?
+        at += comp_size
+    }
+    LzmaOut { data: out, consumed: at }
+}
+
+priv fn lz_probs_new() -> LzmaProbs {
+    LzmaProbs { p: Vec.filled(LZ_PROBS, LZ_PROB_INIT) }
+}
+
+priv fn lz_state_new(dict_size: u64) -> LzmaState {
+    LzmaState {
+        state: 0,
+        rep0: 0,
+        rep1: 0,
+        rep2: 0,
+        rep3: 0,
+        lc: 3,
+        lp: 0,
+        pb: 2,
+        lit_probs: 0,
+        dict_size,
+        props_set: false,
+        state_set: false,
+        need_dict_reset: true,
+    }
+}
+
+priv fn lz_set_props(path: str, mut st: LzmaState, prop: u8) fails { Error } {
+    let p = prop.to_u64()
+    let lc = p % 9
+    let rest = p / 9
+    let lp = rest % 5
+    let pb = rest / 5
+    if lc > 8 || lp > 4 || pb > 4 || lc + lp > 4 {
+        fail .Malformed { path: path.clone(), detail: "invalid LZMA properties" }
+    }
+    st.lc = lc
+    st.lp = lp
+    st.pb = pb
+    st.lit_probs = 0x300 << (lc + lp)
+    st.props_set = true
+}
+
+priv fn lz_reset_state(mut probs: LzmaProbs, mut st: LzmaState) {
+    st.state = 0
+    st.rep0 = 0
+    st.rep1 = 0
+    st.rep2 = 0
+    st.rep3 = 0
+    let n = LZ_OFF_LITERAL + st.lit_probs
+    for i in 0..n {
+        probs.p[i] = LZ_PROB_INIT
+    }
+    st.state_set = true
+}
+
+priv fn lz_rc_init(path: str, src: [u8], start: u64, end: u64) -> LzmaRc fails { Error } {
+    if end < start || end - start < 5 {
+        fail .Malformed { path: path.clone(), detail: "truncated LZMA range coder" }
+    }
+    if src[start] != 0 {
+        fail .Malformed { path: path.clone(), detail: "corrupt LZMA range coder" }
+    }
+    LzmaRc {
+        range: 4_294_967_295,
+        code: std.bytes.load_u32_be(src, start + 1),
+        at: start + 5,
+        end,
+        overrun: false,
+    }
+}
+
+@overflow(wrap)
+priv fn lz_rc_normalize(src: [u8], mut rc: LzmaRc) {
+    if rc.at >= rc.end {
+        rc.overrun = true
+        rc.code = 0
+        return
+    }
+    rc.range = rc.range << 8
+    rc.code = (rc.code << 8) | src[rc.at].to_u32()
+    rc.at += 1
+}
+
+@overflow(wrap)
+priv fn lz_rc_bit(src: [u8], mut rc: LzmaRc, mut probs: LzmaProbs, idx: u64) -> u64 {
+    if rc.overrun {
+        return 0
+    }
+    let prob = probs.p[idx].to_u32()
+    let bound = (rc.range >> 11) * prob
+    let bit: u64 = 0
+    if rc.code < bound {
+        rc.range = bound
+        probs.p[idx] = (prob + ((LZ_PROB_TOTAL - prob) >> LZ_PROB_MOVE)).to_u16()
+        bit = 0
+    } else {
+        rc.range = rc.range - bound
+        rc.code = rc.code - bound
+        probs.p[idx] = (prob - (prob >> LZ_PROB_MOVE)).to_u16()
+        bit = 1
+    }
+    if rc.range < LZ_RANGE_TOP {
+        lz_rc_normalize(src, mut rc)
+    }
+    bit
+}
+
+@overflow(wrap)
+priv fn lz_rc_direct(src: [u8], mut rc: LzmaRc, n: u64) -> u64 {
+    if rc.overrun {
+        return 0
+    }
+    let res: u32 = 0
+    let i = n
+    while i > 0 {
+        i -= 1
+        rc.range = rc.range >> 1
+        if rc.code >= rc.range {
+            rc.code = rc.code - rc.range
+            res = (res << 1) | 1
+        } else {
+            res = res << 1
+        }
+        if rc.range < LZ_RANGE_TOP {
+            lz_rc_normalize(src, mut rc)
+        }
+    }
+    res.to_u64()
+}
+
+@overflow(wrap)
+priv fn lz_rc_tree(src: [u8], mut rc: LzmaRc, mut probs: LzmaProbs, base: u64, bits: u64) -> u64 {
+    let m: u64 = 1
+    for _ in 0..bits {
+        let bit = lz_rc_bit(src, mut rc, mut probs, base + m)
+        m = (m << 1) | bit
+    }
+    m - (1 << bits)
+}
+
+@overflow(wrap)
+priv fn lz_rc_rev_tree(src: [u8], mut rc: LzmaRc, mut probs: LzmaProbs, base: u64, bits: u64) -> u64 {
+    let m: u64 = 1
+    let res: u64 = 0
+    for i in 0..bits {
+        let bit = lz_rc_bit(src, mut rc, mut probs, base + m)
+        m = (m << 1) | bit
+        res |= bit << i
+    }
+    res
+}
+
+priv fn lz_decode_len(src: [u8], mut rc: LzmaRc, mut probs: LzmaProbs, base: u64, pos_state: u64) -> u64 {
+    if lz_rc_bit(src, mut rc, mut probs, base) == 0 {
+        return 2 + lz_rc_tree(src, mut rc, mut probs, base + 2 + pos_state * 8, 3)
+    }
+    if lz_rc_bit(src, mut rc, mut probs, base + 1) == 0 {
+        return 10 + lz_rc_tree(src, mut rc, mut probs, base + 2 + 128 + pos_state * 8, 3)
+    }
+    18 + lz_rc_tree(src, mut rc, mut probs, base + 2 + 256, 8)
+}
+
+priv fn lz_decode_chunk(path: str, src: [u8], data_start: u64, data_end: u64, unpack_size: u64, dict_start: u64, mut probs: LzmaProbs, mut st: LzmaState, mut out: Vec<u8>, allow_short_input: bool) fails { Error } {
+    let rc = lz_rc_init(path, src, data_start, data_end)?
+    let start_pos = out.len()
+    let goal = start_pos + unpack_size
+    while out.len() < goal {
+        if rc.overrun {
+            fail .Malformed { path: path.clone(), detail: "truncated LZMA payload" }
+        }
+        let pos = out.len()
+        let produced_dict = pos - dict_start
+        let pos_state = produced_dict & ((1 << st.pb) - 1)
+        let state = st.state
+        let is_match = lz_rc_bit(src, mut rc, mut probs, LZ_OFF_IS_MATCH + state * 16 + pos_state)
+        if is_match == 0 {
+            let prev = if produced_dict == 0 { 0 } else { out[pos - 1].to_u64() }
+            let prev_ctx = if st.lc == 0 { 0 } else { prev >> (8 - st.lc) }
+            let ctx = ((produced_dict & ((1 << st.lp) - 1)) << st.lc) + prev_ctx
+            let lit_base = LZ_OFF_LITERAL + ctx * 0x300
+            let sym: u64 = 1
+            if state >= 7 {
+                if st.rep0 >= produced_dict || st.rep0 >= st.dict_size {
+                    fail .Malformed { path: path.clone(), detail: "corrupt LZMA matched literal" }
+                }
+                let match_byte = out[pos - st.rep0 - 1].to_u64()
+                let mb = match_byte
+                while sym < 0x100 {
+                    let match_bit = (mb >> 7) & 1
+                    mb = (mb << 1) & 0xff
+                    let bit = lz_rc_bit(src, mut rc, mut probs, lit_base + ((1 + match_bit) << 8) + sym)
+                    sym = (sym << 1) | bit
+                    if match_bit != bit {
+                        while sym < 0x100 {
+                            let b2 = lz_rc_bit(src, mut rc, mut probs, lit_base + sym)
+                            sym = (sym << 1) | b2
+                        }
+                    }
+                }
+            } else {
+                while sym < 0x100 {
+                    let bit = lz_rc_bit(src, mut rc, mut probs, lit_base + sym)
+                    sym = (sym << 1) | bit
+                }
+            }
+            if state < 4 {
+                st.state = 0
+            } else {
+                if state < 10 {
+                    st.state = state - 3
+                } else {
+                    st.state = state - 6
+                }
+            }
+            out.push((sym & 0xff).to_u8())
+        } else {
+            let is_rep = lz_rc_bit(src, mut rc, mut probs, LZ_OFF_IS_REP + state)
+            let len: u64 = 0
+            let dist: u64 = 0
+            if is_rep == 0 {
+                if state < 7 {
+                    st.state = 7
+                } else {
+                    st.state = 10
+                }
+                len = lz_decode_len(src, mut rc, mut probs, LZ_OFF_LEN, pos_state)
+                let len_to_pos = if len - 2 > 3 { 3 } else { len - 2 }
+                let pos_slot = lz_rc_tree(src, mut rc, mut probs, LZ_OFF_POS_SLOT + len_to_pos * 64, 6)
+                if pos_slot < 4 {
+                    dist = pos_slot
+                } else {
+                    let num_direct = (pos_slot >> 1) - 1
+                    let base_pos = (2 | (pos_slot & 1)) << num_direct
+                    if pos_slot < 14 {
+                        dist = base_pos + lz_rc_rev_tree(src, mut rc, mut probs, LZ_OFF_POS_DECODERS + (base_pos - pos_slot), num_direct)
+                    } else {
+                        let direct = lz_rc_direct(src, mut rc, num_direct - 4)
+                        dist = base_pos + (direct << 4) + lz_rc_rev_tree(src, mut rc, mut probs, LZ_OFF_ALIGN, 4)
+                    }
+                }
+                st.rep3 = st.rep2
+                st.rep2 = st.rep1
+                st.rep1 = st.rep0
+                st.rep0 = dist
+            } else {
+                let g0 = lz_rc_bit(src, mut rc, mut probs, LZ_OFF_IS_REP_G0 + state)
+                if g0 == 0 {
+                    let long_bit = lz_rc_bit(src, mut rc, mut probs, LZ_OFF_IS_REP0_LONG + state * 16 + pos_state)
+                    if long_bit == 0 {
+                        if state < 7 {
+                            st.state = 9
+                        } else {
+                            st.state = 11
+                        }
+                        len = 1
+                        dist = st.rep0
+                    } else {
+                        if state < 7 {
+                            st.state = 8
+                        } else {
+                            st.state = 11
+                        }
+                        len = lz_decode_len(src, mut rc, mut probs, LZ_OFF_REP_LEN, pos_state)
+                        dist = st.rep0
+                    }
+                } else {
+                    let g1 = lz_rc_bit(src, mut rc, mut probs, LZ_OFF_IS_REP_G1 + state)
+                    if g1 == 0 {
+                        dist = st.rep1
+                    } else {
+                        let g2 = lz_rc_bit(src, mut rc, mut probs, LZ_OFF_IS_REP_G2 + state)
+                        if g2 == 0 {
+                            dist = st.rep2
+                        } else {
+                            dist = st.rep3
+                            st.rep3 = st.rep2
+                        }
+                        st.rep2 = st.rep1
+                    }
+                    st.rep1 = st.rep0
+                    st.rep0 = dist
+                    if state < 7 {
+                        st.state = 8
+                    } else {
+                        st.state = 11
+                    }
+                    len = lz_decode_len(src, mut rc, mut probs, LZ_OFF_REP_LEN, pos_state)
+                }
+            }
+            let produced2 = out.len() - dict_start
+            if dist >= produced2 || dist >= st.dict_size {
+                fail .Malformed { path: path.clone(), detail: "corrupt LZMA distance" }
+            }
+            if len > goal - out.len() {
+                fail .Malformed { path: path.clone(), detail: "corrupt LZMA match length" }
+            }
+            for _ in 0..len {
+                let b = out[out.len() - dist - 1]
+                out.push(b)
+            }
+        }
+        let _ = LZ_MAX_MATCH
+    }
+    if rc.overrun {
+        fail .Malformed { path: path.clone(), detail: "truncated LZMA payload" }
+    }
+    if !allow_short_input && rc.at != data_end {
+        fail .Malformed { path: path.clone(), detail: "LZMA chunk did not consume its packed bytes" }
+    }
+}

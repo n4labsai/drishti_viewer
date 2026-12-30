@@ -18,7 +18,7 @@ pub struct Args {
     plain: bool = false,
     @cli.Command(long: "sheet", help: "Excel or OpenDocument sheet name")
     sheet: str = "",
-    @cli.Command(long: "entry", help: "Inspect a path inside a zip, tar, gzip, or zstd archive")
+    @cli.Command(long: "entry", help: "Inspect a path inside a zip, tar, gzip, zstd, xz, bz2, or stored 7z archive")
     entry: str = "",
     @cli.Command(long: "detect", help: "Print the detected format and exit")
     detect: bool = false,
@@ -90,7 +90,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
 }
 
 fn run() needs { std.sys.Host, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, GuiHost } fails { Error, std.sys.IoError, cli.Usage } {
-    let args = cli.try_parse_env_as<Args>("drishti", "0.8.0")?
+    let args = cli.try_parse_env_as<Args>("drishti", "0.9.0")?
     let fd: i32 = 1
     let tty = std.sys.Stdio.is_tty(fd)
     let opts = options_from(args, tty)
