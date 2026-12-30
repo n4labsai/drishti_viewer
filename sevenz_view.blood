@@ -9,7 +9,44 @@ pub fn render_7z_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.
     if opts.nest >= ARC_MAX_NEST {
         fail .Limit { path: path.clone(), detail: "nested archive depth limit reached" }
     }
-    let listing = sevenz_parse(path, data, arc_budget(opts))?
+    let listing = SevenZList {
+        entries: [],
+        files: 0,
+        dirs: 0,
+        bytes: 0,
+        solid: false,
+        encrypted: false,
+        encoded_header: false,
+        method: "",
+        truncated: false,
+        corrupt: false,
+        notes: [],
+        next_off: 0,
+        next_size: 0,
+    }
+    let parse_err = ""
+    try {
+        listing = sevenz_parse(path, data, arc_budget(opts))?
+    } catch {
+        Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+            parse_err = detail
+        },
+        Error.Missing { path: missing } => {
+            parse_err = missing
+        }
+    }
+    if !parse_err.is_empty() {
+        if !opts.plain {
+            header_line(mut out, path, .SevenZ, human_size(data.len()), opts.color)
+            out.push_str("note: ")
+            out.push_str(parse_err)
+            out.push_byte('\n')
+        }
+        if opts.all {
+            fail .Malformed { path: path.clone(), detail: parse_err }
+        }
+        return
+    }
     if !opts.entry.is_empty() {
         sevenz_render_entry(path, data, listing, opts, mut out)?
         return
@@ -73,6 +110,9 @@ pub fn render_7z_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.
             out.push_byte('\n')
         }
         out.push_str("inspect a stored entry with --entry PATH\n")
+    }
+    if listing.corrupt && opts.all {
+        fail .Malformed { path: path.clone(), detail: "7z packed stream CRC mismatch" }
     }
 }
 

@@ -85,11 +85,15 @@ pub fn lzma1_decode(path: str, props: [u8], src: [u8], unpack_size: u64, max_out
     lz_set_props(path, mut st, props[0])?
     lz_reset_state(mut probs, mut st)
     let out = Vec.new()
-    lz_decode_chunk(path, src, 0, src.len(), unpack_size, 0, mut probs, mut st, mut out, true)?
+    let _ = lz_decode_chunk(path, src, 0, src.len(), unpack_size, 0, mut probs, mut st, mut out, true, 0)?
     out
 }
 
 pub fn lzma2_decode(path: str, dict_prop: u8, src: [u8], max_out: u64) -> LzmaOut fails { Error } {
+    lzma2_decode_cap(path, dict_prop, src, max_out, 0)?
+}
+
+pub fn lzma2_decode_cap(path: str, dict_prop: u8, src: [u8], max_out: u64, entry_cap: u64) -> LzmaOut fails { Error } {
     let dict_size = lzma2_dict_size(dict_prop)?
     if dict_size > 67_108_864 {
         fail .Limit { path: path.clone(), detail: "LZMA2 dictionary exceeds the safety cap" }
@@ -130,10 +134,15 @@ pub fn lzma2_decode(path: str, dict_prop: u8, src: [u8], max_out: u64) -> LzmaOu
             if size > max_out - out.len() {
                 fail .Limit { path: path.clone(), detail: "LZMA2 output exceeds the decompressed-bytes budget" }
             }
+            let start = out.len()
+            out.resize_u8(start + size, 0)
             for i in 0..size {
-                out.push(src[at + i])
+                out[start + i] = src[at + i]
             }
             at += size
+            if entry_cap > 0 && looks_tar_bytes(out) && tar_complete_entries(out) >= entry_cap {
+                return LzmaOut { data: out, consumed: at }
+            }
             continue
         }
         if control < 0x80 {
@@ -177,8 +186,11 @@ pub fn lzma2_decode(path: str, dict_prop: u8, src: [u8], max_out: u64) -> LzmaOu
         if unpack_size > max_out - out.len() {
             fail .Limit { path: path.clone(), detail: "LZMA2 output exceeds the decompressed-bytes budget" }
         }
-        lz_decode_chunk(path, src, at, at + comp_size, unpack_size, dict_start, mut probs, mut st, mut out, false)?
+        let stopped = lz_decode_chunk(path, src, at, at + comp_size, unpack_size, dict_start, mut probs, mut st, mut out, false, entry_cap)?
         at += comp_size
+        if stopped {
+            return LzmaOut { data: out, consumed: at }
+        }
     }
     LzmaOut { data: out, consumed: at }
 }
@@ -250,6 +262,7 @@ priv fn lz_rc_init(path: str, src: [u8], start: u64, end: u64) -> LzmaRc fails {
     }
 }
 
+@inline
 @overflow(wrap)
 priv fn lz_rc_normalize(src: [u8], mut rc: LzmaRc) {
     if rc.at >= rc.end {
@@ -262,6 +275,7 @@ priv fn lz_rc_normalize(src: [u8], mut rc: LzmaRc) {
     rc.at += 1
 }
 
+@inline
 @overflow(wrap)
 priv fn lz_rc_bit(src: [u8], mut rc: LzmaRc, mut probs: LzmaProbs, idx: u64) -> u64 {
     if rc.overrun {
@@ -309,6 +323,7 @@ priv fn lz_rc_direct(src: [u8], mut rc: LzmaRc, n: u64) -> u64 {
     res.to_u64()
 }
 
+@inline
 @overflow(wrap)
 priv fn lz_rc_tree(src: [u8], mut rc: LzmaRc, mut probs: LzmaProbs, base: u64, bits: u64) -> u64 {
     let m: u64 = 1
@@ -341,15 +356,20 @@ priv fn lz_decode_len(src: [u8], mut rc: LzmaRc, mut probs: LzmaProbs, base: u64
     18 + lz_rc_tree(src, mut rc, mut probs, base + 2 + 256, 8)
 }
 
-priv fn lz_decode_chunk(path: str, src: [u8], data_start: u64, data_end: u64, unpack_size: u64, dict_start: u64, mut probs: LzmaProbs, mut st: LzmaState, mut out: Vec<u8>, allow_short_input: bool) fails { Error } {
+priv fn lz_decode_chunk(path: str, src: [u8], data_start: u64, data_end: u64, unpack_size: u64, dict_start: u64, mut probs: LzmaProbs, mut st: LzmaState, mut out: Vec<u8>, allow_short_input: bool, entry_cap: u64) -> bool fails { Error } {
     let rc = lz_rc_init(path, src, data_start, data_end)?
     let start_pos = out.len()
     let goal = start_pos + unpack_size
-    while out.len() < goal {
+    out.resize_u8(goal, 0)
+    let pos = start_pos
+    let tar_at: u64 = 0
+    let tar_entries: u64 = 0
+    let watch_tar = entry_cap > 0
+    let next_check: u64 = 16384
+    while pos < goal {
         if rc.overrun {
             fail .Malformed { path: path.clone(), detail: "truncated LZMA payload" }
         }
-        let pos = out.len()
         let produced_dict = pos - dict_start
         let pos_state = produced_dict & ((1 << st.pb) - 1)
         let state = st.state
@@ -393,7 +413,8 @@ priv fn lz_decode_chunk(path: str, src: [u8], data_start: u64, data_end: u64, un
                     st.state = state - 6
                 }
             }
-            out.push((sym & 0xff).to_u8())
+            out[pos] = (sym & 0xff).to_u8()
+            pos += 1
         } else {
             let is_rep = lz_rc_bit(src, mut rc, mut probs, LZ_OFF_IS_REP + state)
             let len: u64 = 0
@@ -468,17 +489,47 @@ priv fn lz_decode_chunk(path: str, src: [u8], data_start: u64, data_end: u64, un
                     len = lz_decode_len(src, mut rc, mut probs, LZ_OFF_REP_LEN, pos_state)
                 }
             }
-            let produced2 = out.len() - dict_start
+            let produced2 = pos - dict_start
             if dist >= produced2 || dist >= st.dict_size {
                 fail .Malformed { path: path.clone(), detail: "corrupt LZMA distance" }
             }
-            if len > goal - out.len() {
+            if len > goal - pos {
                 fail .Malformed { path: path.clone(), detail: "corrupt LZMA match length" }
             }
-            for _ in 0..len {
-                let b = out[out.len() - dist - 1]
-                out.push(b)
+            let src0 = pos - dist - 1
+            let period = dist + 1
+            if period >= len {
+                for i in 0..len {
+                    out[pos + i] = out[src0 + i]
+                }
+            } else {
+                for i in 0..period {
+                    out[pos + i] = out[src0 + i]
+                }
+                let copied = period
+                while copied < len {
+                    let take = std.num.min(copied, len - copied)
+                    for i in 0..take {
+                        out[pos + copied + i] = out[pos + i]
+                    }
+                    copied += take
+                }
             }
+            pos += len
+        }
+        if watch_tar && pos >= next_check {
+            if tar_entries == 0 && !looks_tar_bytes(out[0..pos]) {
+                watch_tar = false
+            } else {
+                let scanned = tar_scan_entries(out[0..pos], tar_at, tar_entries)
+                tar_at = scanned.0
+                tar_entries = scanned.1
+                if tar_entries >= entry_cap {
+                    out.resize_u8(pos, 0)
+                    return true
+                }
+            }
+            next_check = pos + 16384
         }
         let _ = LZ_MAX_MATCH
     }
@@ -488,4 +539,5 @@ priv fn lz_decode_chunk(path: str, src: [u8], data_start: u64, data_end: u64, un
     if !allow_short_input && rc.at != data_end {
         fail .Malformed { path: path.clone(), detail: "LZMA chunk did not consume its packed bytes" }
     }
+    false
 }

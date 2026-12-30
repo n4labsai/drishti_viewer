@@ -1,6 +1,6 @@
 # Drishti
 
-**See any file, instantly.** Drishti v0.9.0 is a fast, low-RAM, read-only universal viewer for text, source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, INI, SQLite, Parquet, Arrow/Feather, Avro, WAV, MP3, FLAC, OGG/Opus, M4A, MP4, MOV, MKV, WebM, Excel, Word, PowerPoint, PDF, RTF, OpenDocument, EPUB, images, directories, zip archives, tar, gzip, zstd, 7z, RAR, xz, and bzip2.
+**See any file, instantly.** Drishti v0.9.1 is a fast, low-RAM, read-only universal viewer for text, source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, INI, SQLite, Parquet, Arrow/Feather, Avro, WAV, MP3, FLAC, OGG/Opus, M4A, MP4, MOV, MKV, WebM, Excel, Word, PowerPoint, PDF, RTF, OpenDocument, EPUB, images, directories, zip archives, tar, gzip, zstd, 7z, RAR, xz, and bzip2.
 
 One native binary powers a CLI, a lean terminal TUI, and a studio-dark desktop GUI for **Linux X11**, **macOS AppKit**, and **experimental Windows Win32**. Waves 1–11 cover the formats above. Drishti is written in [Anomaly's Blood](https://github.com/anomalyco/blood).
 
@@ -360,8 +360,8 @@ Full methodology and comparison tables are in [BENCHMARKS.md](BENCHMARKS.md). Nu
 | Wave 10 `large.tar.zst` default cap | 3.19 ms, 7.59 MiB RSS |
 | Wave 11 `large.7z` default cap | 2.15 ms, 6.64 MiB RSS |
 | Wave 11 `large.rar` default cap | 2.09 ms, 6.33 MiB RSS |
-| Wave 11 `large.tar.xz` default cap | 302.01 ms, 19.90 MiB RSS |
-| Wave 11 `large.tar.bz2` default cap | 392.91 ms, 24.59 MiB RSS |
+| Wave 11 `large.tar.xz` default cap | 16.84 ms, 8.96 MiB RSS |
+| Wave 11 `large.tar.bz2` default cap | 90.37 ms, 15.47 MiB RSS |
 
 The binary includes image decoding, zip/xlsx/docx/pptx, PDF text extraction, syntax highlighting, the TUI runtime, and the native GUI host. Startup stays in the low milliseconds because detection only reads a short prefix and text viewing never loads the whole file unless `--all` is set.
 
