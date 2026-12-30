@@ -199,7 +199,7 @@ priv fn arc_pump_more(mut pump: ArcPump) needs { std.sys.Fs } fails { Error } {
 }
 
 priv fn arc_gz_step(mut pump: ArcPump, step: u64, mut out: Vec<u8>) needs { std.sys.Fs } fails { Error } {
-    if pump.pending.len() > pump.pend_at + 262_144 {
+    if pump.pend_at >= 65_536 {
         arc_compact(mut pump)
     }
     if !pump.in_eof {
@@ -384,11 +384,43 @@ pub fn arc_take(mut pump: ArcPump, n: u64) -> Vec<u8> needs { std.sys.Fs } fails
     if pump.pend_at > 0 && pump.pend_at == pump.pending.len() {
         pump.pending.clear()
         pump.pend_at = 0
+    } else {
+        if pump.pend_at >= 65_536 {
+            arc_compact(mut pump)
+        }
     }
     out
 }
 
 pub fn arc_skip(mut pump: ArcPump, n: u64) needs { std.sys.Fs } fails { Error } {
+    if pump.codec == 0 {
+        let avail = if pump.pending.len() > pump.pend_at { pump.pending.len() - pump.pend_at } else { 0 }
+        if n <= avail {
+            pump.pend_at += n
+            if pump.pend_at == pump.pending.len() {
+                pump.pending.clear()
+                pump.pend_at = 0
+            } else {
+                if pump.pend_at >= 65_536 {
+                    arc_compact(mut pump)
+                }
+            }
+            return
+        }
+        let need = n - avail
+        pump.pending.clear()
+        pump.pend_at = 0
+        let rem_file = if pump.size > pump.in_at { pump.size - pump.in_at } else { 0 }
+        if need > rem_file {
+            pump.in_at = pump.size
+            pump.in_eof = true
+            pump.out_eof = true
+            pump.stream_cut = true
+            return
+        }
+        pump.in_at += need
+        return
+    }
     let left = n
     while left > 0 {
         let want = std.num.min(left, ARC_CHUNK)

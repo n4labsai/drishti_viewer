@@ -1,6 +1,6 @@
 # Drishti
 
-**See any file, instantly.** Drishti v0.11.1 is a fast, low-RAM, read-only universal viewer for text, source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, INI, SQLite, Parquet, Arrow/Feather, Avro, WAV, MP3, FLAC, OGG/Opus, M4A, AAC, MP4, MOV, MKV, WebM, AVI, Excel, Word, PowerPoint, PDF, RTF, OpenDocument, EPUB, images, fonts, ELF, iCalendar, email, directories, zip archives, tar, gzip, zstd, 7z, RAR, xz, and bzip2.
+**See any file, instantly.** Drishti v0.11.2 is a fast, low-RAM, read-only universal viewer for text, source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, INI, SQLite, Parquet, Arrow/Feather, Avro, WAV, MP3, FLAC, OGG/Opus, M4A, AAC, MP4, MOV, MKV, WebM, AVI, Excel, Word, PowerPoint, PDF, RTF, OpenDocument, EPUB, images, fonts, ELF, iCalendar, email, directories, zip archives, tar, gzip, zstd, 7z, RAR, xz, and bzip2.
 
 One native binary powers a CLI, a lean terminal TUI, and a studio-dark desktop GUI for **Linux X11**, **macOS AppKit**, and **experimental Windows Win32**. Waves 1–13 cover the formats above. Drishti is written in [Anomaly's Blood](https://github.com/anomalyco/blood).
 
@@ -36,13 +36,26 @@ Studio-dark native GUI with a 15% folder sidebar, format pills, and a live telem
 
 Numbers above are medians from the Linux runs in [BENCHMARKS.md](BENCHMARKS.md). The desktop GUI keeps the same Blood parsers and adds a tiny native window. Full methodology covers LibreOffice, openpyxl, pandas, jq, bat, pandoc, Pillow, ImageMagick, Poppler/`pdftotext`, less, cat, and unzip.
 
-## Quickstart
+## Prebuilt Executables (GitHub Releases)
+
+Download ready-to-run desktop executables from the [GitHub Releases page](https://github.com/n4labsai/drishti_viewer/releases/latest):
+
+| Platform | Archive | Contents |
+| --- | --- | --- |
+| **Linux x86-64** | `drishti-v0.11.2-linux-x86_64.tar.gz` | `drishti` binary + `packaging/install-desktop.sh` |
+| **Linux arm64** | `drishti-v0.11.2-linux-arm64.tar.gz` | `drishti` binary + `packaging/install-desktop.sh` |
+| **macOS Apple Silicon (arm64)** | `drishti-v0.11.2-macos-arm64.zip` | `Drishti.app` + CLI `drishti` binary |
+| **Windows x86-64** | `drishti-v0.11.2-windows-x86_64.zip` | `drishti.exe` + `packaging/windows/install-windows.ps1` |
+
+Verify downloads against the `SHA256SUMS.txt` attached to each release.
+
+## Quickstart (Build from Source)
 
 Install Blood 0.0.25:
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-sh install.sh
+sh install.sh --version 0.0.25
 export PATH="$HOME/.blood/bin:$PATH"
 blood --version
 ```

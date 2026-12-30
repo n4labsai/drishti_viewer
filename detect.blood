@@ -56,20 +56,11 @@ priv fn magic_kind(prefix: [u8]) -> Option<Kind> {
     if looks_ico(prefix) {
         return .Some(.Ico)
     }
-    if looks_svg(prefix) {
-        return .Some(.Svg)
-    }
     if looks_font_magic(prefix) {
         return .Some(.Font)
     }
     if looks_elf_magic(prefix) {
         return .Some(.Elf)
-    }
-    if looks_ics_prefix(prefix) {
-        return .Some(.Ics)
-    }
-    if looks_mbox_prefix(prefix) {
-        return .Some(.Mbox)
     }
     if starts_with_bytes(prefix, b"%PDF") {
         return .Some(.Pdf)
@@ -83,7 +74,7 @@ priv fn magic_kind(prefix: [u8]) -> Option<Kind> {
     if starts_with_bytes(prefix, b"ARROW1") || starts_with_bytes(prefix, b"FEA1") {
         return .Some(.Arrow)
     }
-    if prefix.len() >= 4 && prefix[0] == 0xff && prefix[1] == 0xff && prefix[2] == 0xff && prefix[3] == 0xff {
+    if looks_arrow_stream(prefix) {
         return .Some(.Arrow)
     }
     if starts_with_bytes(prefix, b"Obj\x01") {
@@ -107,7 +98,7 @@ priv fn magic_kind(prefix: [u8]) -> Option<Kind> {
     if starts_with_bytes(prefix, b"\xfd7zXZ\x00") {
         return .Some(.Xz)
     }
-    if starts_with_bytes(prefix, b"BZh") {
+    if looks_bz2(prefix) {
         return .Some(.Bz2)
     }
     if starts_with_bytes(prefix, b"\x1f\x8b") {
@@ -119,7 +110,7 @@ priv fn magic_kind(prefix: [u8]) -> Option<Kind> {
     if looks_tar_magic(prefix) {
         return .Some(.Tar)
     }
-    if starts_with_bytes(prefix, b"ID3") {
+    if looks_id3_magic(prefix) {
         if looks_adts_prefix(prefix) {
             return .Some(.Aac)
         }
@@ -140,7 +131,7 @@ priv fn magic_kind(prefix: [u8]) -> Option<Kind> {
     if starts_with_bytes(prefix, b"RIFF") && bytes_eq_at(prefix, 8, b"WAVE") {
         return .Some(.Wav)
     }
-    if bytes_eq_at(prefix, 4, b"ftyp") {
+    if prefix.len() >= 8 && prefix[0] < 0x20 && bytes_eq_at(prefix, 4, b"ftyp") {
         return .Some(ftyp_kind(prefix))
     }
     if looks_qt_atom(prefix) {
@@ -151,9 +142,6 @@ priv fn magic_kind(prefix: [u8]) -> Option<Kind> {
     }
     if starts_with_bytes(prefix, b"RIFF") && bytes_eq_at(prefix, 8, b"AVI ") {
         return .Some(.Avi)
-    }
-    if looks_eml_prefix(prefix) {
-        return .Some(.Eml)
     }
     .None
 }
@@ -193,10 +181,36 @@ priv fn ftyp_kind(prefix: [u8]) -> Kind {
 }
 
 priv fn looks_qt_atom(prefix: [u8]) -> bool {
-    if prefix.len() < 8 {
+    if prefix.len() < 8 || prefix[0] >= 0x20 {
         return false
     }
     bytes_eq_at(prefix, 4, b"moov") || bytes_eq_at(prefix, 4, b"mdat") || bytes_eq_at(prefix, 4, b"wide") || bytes_eq_at(prefix, 4, b"free") || bytes_eq_at(prefix, 4, b"skip") || bytes_eq_at(prefix, 4, b"pnot")
+}
+
+priv fn looks_arrow_stream(prefix: [u8]) -> bool {
+    if prefix.len() < 8 {
+        return false
+    }
+    if prefix[0] != 0xff || prefix[1] != 0xff || prefix[2] != 0xff || prefix[3] != 0xff {
+        return false
+    }
+    let meta_len = prefix[4].to_u64() | (prefix[5].to_u64() << 8) | (prefix[6].to_u64() << 16) | (prefix[7].to_u64() << 24)
+    meta_len > 0 && meta_len <= 16_777_216
+}
+
+priv fn looks_bz2(prefix: [u8]) -> bool {
+    prefix.len() >= 4 && starts_with_bytes(prefix, b"BZh") && prefix[3] >= '1' && prefix[3] <= '9'
+}
+
+priv fn looks_id3_magic(prefix: [u8]) -> bool {
+    if prefix.len() < 4 || !starts_with_bytes(prefix, b"ID3") {
+        return false
+    }
+    let ver = prefix[3]
+    if ver >= 2 && ver <= 4 {
+        return true
+    }
+    ver == '.' && prefix.len() >= 7 && prefix[4] == '.' && prefix[5] == '.' && prefix[6] == '.'
 }
 
 priv fn refine_container(path: str, prefix: [u8], kind: Kind) -> Kind {
@@ -342,6 +356,15 @@ priv fn sniff_text_kind(prefix: [u8]) -> Option<Kind> {
             return .Some(.Svg)
         }
         return .Some(.Xml)
+    }
+    if looks_ics_prefix(prefix) {
+        return .Some(.Ics)
+    }
+    if looks_mbox_prefix(prefix) {
+        return .Some(.Mbox)
+    }
+    if looks_eml_prefix(prefix) {
+        return .Some(.Eml)
     }
     if looks_yaml_doc(prefix, i) {
         return .Some(.Yaml)
@@ -570,7 +593,19 @@ priv fn looks_tar_magic(prefix: [u8]) -> bool {
 }
 
 priv fn looks_bmp(prefix: [u8]) -> bool {
-    prefix.len() >= 2 && prefix[0] == 'B' && prefix[1] == 'M'
+    if prefix.len() < 4 || prefix[0] != 'B' || prefix[1] != 'M' {
+        return false
+    }
+    if prefix.len() >= 14 {
+        let reserved_zero = prefix[6] == 0 && prefix[7] == 0 && prefix[8] == 0 && prefix[9] == 0
+        let off = prefix[10].to_u64() | (prefix[11].to_u64() << 8) | (prefix[12].to_u64() << 16) | (prefix[13].to_u64() << 24)
+        return reserved_zero && off >= 14 && off <= 67_108_864
+    }
+    let a = prefix[2]
+    let b = prefix[3]
+    let a_text = a >= 32 && a < 127
+    let b_text = b >= 32 && b < 127
+    !(a_text && b_text)
 }
 
 priv fn looks_tiff(prefix: [u8]) -> bool {
@@ -593,10 +628,6 @@ priv fn looks_ico(prefix: [u8]) -> bool {
     let kind = prefix[2].to_u64() | (prefix[3].to_u64() << 8)
     let count = prefix[4].to_u64() | (prefix[5].to_u64() << 8)
     (kind == 1 || kind == 2) && count >= 1 && count <= 256
-}
-
-priv fn looks_svg(prefix: [u8]) -> bool {
-    looks_svg_at(prefix, skip_text_lead(prefix))
 }
 
 priv fn looks_svg_at(prefix: [u8], i: u64) -> bool {

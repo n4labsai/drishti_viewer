@@ -314,23 +314,44 @@ priv fn mp3_text_tag(key: str, body: [u8], at: u64, sz: u64) -> str {
     }
     let enc = body[at]
     if enc == 1 || enc == 2 {
-        line.push(mp3_utf16(body, at + 1, sz - 1))
+        line.push(mp3_utf16(body, at + 1, sz - 1, enc == 2))
     } else {
-        line.push(aud_utf8_or_latin(body, at + 1, sz - 1))
+        if enc == 0 {
+            line.push(mp3_latin1(body, at + 1, sz - 1))
+        } else {
+            line.push(aud_utf8_or_latin(body, at + 1, sz - 1))
+        }
     }
     line
 }
 
-priv fn mp3_utf16(body: [u8], at: u64, n: u64) -> str {
+priv fn mp3_latin1(body: [u8], at: u64, n: u64) -> str {
+    let s = ""
+    let i: u64 = 0
+    while i < n && at + i < body.len() {
+        let b = body[at + i]
+        if b == 0 {
+            break
+        }
+        if b >= 32 && b != 127 {
+            s.push_scalar(b.to_u32())
+        }
+        i += 1
+    }
+    s
+}
+
+priv fn mp3_utf16(body: [u8], at: u64, n: u64, default_be: bool) -> str {
     let s = ""
     let i: u64 = 0
     let start = at
-    let be = false
-    if n >= 2 && body[at] == 0xfe && body[at + 1] == 0xff {
+    let be = default_be
+    if n >= 2 && at + 1 < body.len() && body[at] == 0xfe && body[at + 1] == 0xff {
         be = true
         i = 2
     } else {
-        if n >= 2 && body[at] == 0xff && body[at + 1] == 0xfe {
+        if n >= 2 && at + 1 < body.len() && body[at] == 0xff && body[at + 1] == 0xfe {
+            be = false
             i = 2
         }
     }
@@ -343,10 +364,28 @@ priv fn mp3_utf16(body: [u8], at: u64, n: u64) -> str {
         if cp == 0 {
             break
         }
-        if cp >= 32 && cp < 127 {
+        i += 2
+        if cp >= 0xd800 && cp <= 0xdbff {
+            if i + 1 < n && start + i + 1 < body.len() {
+                let lo = if be {
+                    (body[start + i].to_u64() << 8) | body[start + i + 1].to_u64()
+                } else {
+                    body[start + i].to_u64() | (body[start + i + 1].to_u64() << 8)
+                }
+                if lo >= 0xdc00 && lo <= 0xdfff {
+                    let full = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00)
+                    s.push_scalar(full.to_u32())
+                    i += 2
+                }
+            }
+            continue
+        }
+        if cp >= 0xdc00 && cp <= 0xdfff {
+            continue
+        }
+        if cp >= 32 && cp != 127 {
             s.push_scalar(cp.to_u32())
         }
-        i += 2
     }
     s
 }

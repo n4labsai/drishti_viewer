@@ -7,6 +7,7 @@ struct MboxMsg {
     subject: str
     start: u64
     end: u64
+    truncated: bool
 }
 
 pub fn render_mbox_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
@@ -35,11 +36,16 @@ pub fn render_mbox_bytes(path: str, data: [u8], opts: Options, mut out: std.byte
     table.headers.push("from")
     table.headers.push("subject")
     let budget = w13_budget(opts)
+    let any_truncated = false
     let i: u64 = 0
     while i < msgs.len() {
+        if msgs[i].truncated {
+            any_truncated = true
+        }
         if budget > 0 && i >= budget {
             table.more = true
-            break
+            i += 1
+            continue
         }
         let m = msgs[i].clone()
         let row = Vec.new()
@@ -52,6 +58,9 @@ pub fn render_mbox_bytes(path: str, data: [u8], opts: Options, mut out: std.byte
     }
     render_table(table, 0, mut out)
     out.push_str("open one message with --entry N\n")
+    if any_truncated {
+        wave13_soft_fail(path, "truncated mbox: message missing header/body separator", opts, mut out)?
+    }
 }
 
 priv fn mbox_open_entry(path: str, data: [u8], msgs: Vec<MboxMsg>, opts: Options, mut out: std.bytes.Bytes) fails { Error } {
@@ -68,11 +77,17 @@ priv fn mbox_open_entry(path: str, data: [u8], msgs: Vec<MboxMsg>, opts: Options
 }
 
 priv fn mbox_parse_index(raw: str) -> u64 {
+    if raw.is_empty() {
+        return 0
+    }
     let n: u64 = 0
     let i: u64 = 0
     while i < raw.len() {
         let b = raw.byte(i)
         if b < '0' || b > '9' {
+            return 0
+        }
+        if n > 1_000_000_000_000 {
             return 0
         }
         n = n * 10 + (b - '0').to_u64()
@@ -82,35 +97,44 @@ priv fn mbox_parse_index(raw: str) -> u64 {
 }
 
 priv fn mbox_scan(data: [u8]) -> Vec<MboxMsg> {
-    let src = lossy(data)
-    let lines = src.lines()
     let starts = Vec.new()
     let seps = Vec.new()
-    let offset: u64 = 0
-    for line in lines {
-        if line.starts_with("From ") {
-            starts.push(offset)
-            seps.push(line.clone())
+    let i: u64 = 0
+    while i < data.len() {
+        let line_start = i
+        while i < data.len() && data[i] != '\n' {
+            i += 1
         }
-        offset += line.len() + 1
+        let line_end = i
+        if line_end > line_start && data[line_end - 1] == '\r' {
+            line_end -= 1
+        }
+        if line_end >= line_start + 5 && bytes_eq_at(data, line_start, b"From ") {
+            starts.push(line_start)
+            seps.push(lossy(w13_copy(data, line_start, line_end - line_start)))
+        }
+        if i < data.len() {
+            i += 1
+        }
     }
     let msgs = Vec.new()
-    let i: u64 = 0
-    while i < starts.len() {
-        let start = starts[i]
-        let end = if i + 1 < starts.len() { starts[i + 1] } else { data.len() }
+    let m_i: u64 = 0
+    while m_i < starts.len() {
+        let start = starts[m_i]
+        let end = if m_i + 1 < starts.len() { starts[m_i + 1] } else { data.len() }
         let slice = w13_copy(data, start, if end > start { end - start } else { 0 })
         let info = eml_parse("", slice)
-        let date = if info.date.is_empty() { mbox_sep_date(seps[i].clone()) } else { eml_date_utc(info.date) }
+        let date = if info.date.is_empty() { mbox_sep_date(seps[m_i].clone()) } else { eml_date_utc(info.date) }
         msgs.push(MboxMsg {
-            index: i + 1,
+            index: m_i + 1,
             date,
-            from: if info.from.is_empty() { seps[i].clone() } else { info.from },
+            from: if info.from.is_empty() { seps[m_i].clone() } else { info.from },
             subject: info.subject,
             start,
             end,
+            truncated: info.truncated,
         })
-        i += 1
+        m_i += 1
     }
     msgs
 }

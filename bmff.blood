@@ -254,11 +254,20 @@ priv fn bmff_apply_fragments(src: AudSrc, mut info: BmffInfo) needs { std.sys.Fs
                 track.samples = sum.samples
             }
             if track.fps_milli == 0 && track.timescale > 0 && sum.duration > 0 {
-                track.fps_milli = sum.samples * track.timescale * 1000 / sum.duration
+                let per_sec = if sum.samples <= 18_000_000_000_000_000 / std.num.max(track.timescale, 1) {
+                    aud_duration_ms(sum.samples * track.timescale, sum.duration)
+                } else {
+                    0
+                }
+                track.fps_milli = per_sec
             }
         }
         if track.duration == 0 && info.has_mehd && info.timescale > 0 && track.timescale > 0 {
-            track.duration = info.mehd * track.timescale / info.timescale
+            let secs = info.mehd / info.timescale
+            let rem = info.mehd % info.timescale
+            if secs <= 18_000_000_000_000_000 / track.timescale {
+                track.duration = secs * track.timescale + if rem <= 18_000_000_000_000_000 / track.timescale { (rem * track.timescale) / info.timescale } else { 0 }
+            }
         }
         info.tracks[i] = track
         i += 1
@@ -974,7 +983,7 @@ priv fn bmff_read_stts(src: AudSrc, bx: BmffBox, mut track: BmffTrack, mut info:
         track.samples = frames
     }
     if first_delta > 0 && track.timescale > 0 {
-        track.fps_milli = track.timescale * 1000 / first_delta
+        track.fps_milli = aud_duration_ms(track.timescale, first_delta)
     }
 }
 

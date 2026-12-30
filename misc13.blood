@@ -227,11 +227,21 @@ priv fn w13_civil_from_days(days: u64) -> (u64, u64, u64) {
 }
 
 pub fn w13_looks_adts(data: [u8], at: u64) -> bool {
-    if at + 2 > data.len() {
+    if at + 4 > data.len() {
         return false
     }
     if data[at] != 0xff || (data[at + 1] & 0xf6) != 0xf0 {
         return false
+    }
+    let sr_idx = (data[at + 2] >> 2) & 0x0f
+    if sr_idx >= 13 {
+        return false
+    }
+    if at + 7 <= data.len() {
+        let frame_len = ((data[at + 3].to_u64() & 0x03) << 11) | (data[at + 4].to_u64() << 3) | ((data[at + 5].to_u64() >> 5) & 0x07)
+        if frame_len < 7 {
+            return false
+        }
     }
     true
 }
@@ -250,7 +260,19 @@ pub fn looks_adts_prefix(prefix: [u8]) -> bool {
 }
 
 pub fn looks_font_magic(prefix: [u8]) -> bool {
-    starts_with_bytes(prefix, b"OTTO") || starts_with_bytes(prefix, b"ttcf") || starts_with_bytes(prefix, b"wOFF") || starts_with_bytes(prefix, b"wOF2") || starts_with_bytes(prefix, b"true") || starts_with_bytes(prefix, b"typ1") || (prefix.len() >= 4 && prefix[0] == 0 && prefix[1] == 1 && prefix[2] == 0 && prefix[3] == 0)
+    if prefix.len() >= 4 && prefix[0] == 0 && prefix[1] == 1 && prefix[2] == 0 && prefix[3] == 0 {
+        return true
+    }
+    if starts_with_bytes(prefix, b"true") || starts_with_bytes(prefix, b"typ1") {
+        return prefix.len() >= 12 && prefix[4] < 2 && (prefix[4] != 0 || prefix[5] > 0)
+    }
+    if starts_with_bytes(prefix, b"OTTO") || starts_with_bytes(prefix, b"ttcf") || starts_with_bytes(prefix, b"wOFF") || starts_with_bytes(prefix, b"wOF2") {
+        if prefix.len() >= 5 && (prefix[4] == ' ' || prefix[4] == '\t' || prefix[4] == '\n' || prefix[4] == '\r') {
+            return false
+        }
+        return true
+    }
+    false
 }
 
 pub fn looks_elf_magic(prefix: [u8]) -> bool {
@@ -259,15 +281,86 @@ pub fn looks_elf_magic(prefix: [u8]) -> bool {
 
 pub fn looks_ics_prefix(prefix: [u8]) -> bool {
     let src = lossy(prefix)
-    src.contains("BEGIN:VCALENDAR")
+    let trimmed = src.trim_start()
+    trimmed.starts_with("BEGIN:VCALENDAR")
 }
 
 pub fn looks_mbox_prefix(prefix: [u8]) -> bool {
-    starts_with_bytes(prefix, b"From ")
+    if !starts_with_bytes(prefix, b"From ") {
+        return false
+    }
+    let end: u64 = 0
+    while end < prefix.len() && prefix[end] != '\n' && prefix[end] != '\r' && end < 256 {
+        end += 1
+    }
+    let line = lossy(w13_copy(prefix, 0, end))
+    let rest = line[5..line.len()].trim()
+    let sp = rest.find(" ") ?? rest.len()
+    if sp == 0 || sp >= rest.len() {
+        return false
+    }
+    let sender = rest[0..sp]
+    let tail = rest[sp + 1..rest.len()].trim()
+    if sender.contains("@") || sender == "MAILER-DAEMON" || sender == "-" {
+        return !tail.is_empty()
+    }
+    // RFC 4155 ctime timestamp contains HH:MM:SS.
+    tail.contains(":")
 }
 
 pub fn looks_eml_prefix(prefix: [u8]) -> bool {
     let src = lossy(prefix)
-    let lower = std.text.ascii_lower_str(src)
-    lower.contains("mime-version:") || (lower.contains("from:") && (lower.contains("subject:") || lower.contains("to:") || lower.contains("date:")))
+    let has_mime = false
+    let has_from = false
+    let has_other = false
+    let lines = src.lines()
+    let checked: u64 = 0
+    for raw_line in lines {
+        let line = if raw_line.ends_with("\r") { raw_line[0..raw_line.len() - 1].clone() } else { raw_line.clone() }
+        if line.is_empty() {
+            break
+        }
+        checked += 1
+        if checked > 40 {
+            break
+        }
+        if line.starts_with(" ") || line.starts_with("\t") {
+            if checked == 1 {
+                return false
+            }
+            continue
+        }
+        let colon = line.find(":") ?? line.len()
+        if colon == 0 || colon >= line.len() {
+            return false
+        }
+        let name = line[0..colon].clone()
+        if !eml_valid_header_name(name) {
+            return false
+        }
+        let key = std.text.ascii_lower_str(name)
+        if key == "mime-version" {
+            has_mime = true
+        }
+        if key == "from" {
+            has_from = true
+        }
+        if key == "subject" || key == "to" || key == "date" || key == "message-id" || key == "delivered-to" {
+            has_other = true
+        }
+    }
+    has_mime || (has_from && has_other)
+}
+
+priv fn eml_valid_header_name(name: str) -> bool {
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    !name.is_empty()
 }

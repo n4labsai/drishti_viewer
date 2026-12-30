@@ -168,6 +168,7 @@ pub fn tar_list(mut pump: ArcPump, cap: u64) -> TarList needs { std.sys.Fs } fai
         }
         if cap > 0 && entries.len() >= cap {
             capped = true
+            break
         }
         if pump.hit_budget {
             capped = true
@@ -616,6 +617,9 @@ priv fn tar_parse_dec(data: [u8]) -> u64 {
     for b in data {
         if b < '0' || b > '9' {
             return 0
+        }
+        if v > 1_000_000_000_000_000_000 {
+            return TAR_MAX_SIZE + 1
         }
         v = v * 10 + (b - '0').to_u64()
     }

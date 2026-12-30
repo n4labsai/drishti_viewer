@@ -15,9 +15,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>0.11.2</string>
     <key>CFBundleVersion</key>
-    <string>0.1.0</string>
+    <string>0.11.2</string>
     <key>LSMinimumSystemVersion</key>
     <string>12.0</string>
     <key>NSHighResolutionCapable</key>
@@ -44,6 +44,8 @@
                 <string>com.adobe.pdf</string>
                 <string>public.rtf</string>
                 <string>public.zip-archive</string>
+                <string>public.tar-archive</string>
+                <string>org.gnu.gnu-zip-archive</string>
                 <string>org.idpf.epub-container</string>
                 <string>org.openxmlformats.spreadsheetml.sheet</string>
                 <string>org.openxmlformats.wordprocessingml.document</string>
@@ -55,6 +57,17 @@
                 <string>public.jpeg</string>
                 <string>com.compuserve.gif</string>
                 <string>org.webmproject.webp</string>
+                <string>public.svg-image</string>
+                <string>com.microsoft.bmp</string>
+                <string>public.tiff</string>
+                <string>com.microsoft.ico</string>
+                <string>public.heic</string>
+                <string>public.avif</string>
+                <string>public.audio</string>
+                <string>public.movie</string>
+                <string>public.font</string>
+                <string>com.apple.ical.ics</string>
+                <string>com.apple.mail.email</string>
             </array>
             <key>CFBundleTypeExtensions</key>
             <array>
@@ -67,10 +80,20 @@
                 <string>yml</string>
                 <string>toml</string>
                 <string>xml</string>
+                <string>ini</string>
+                <string>cfg</string>
+                <string>conf</string>
                 <string>plist</string>
+                <string>sqlite</string>
+                <string>sqlite3</string>
+                <string>db</string>
+                <string>parquet</string>
+                <string>arrow</string>
+                <string>arrows</string>
+                <string>feather</string>
+                <string>avro</string>
                 <string>pdf</string>
                 <string>rtf</string>
-                <string>zip</string>
                 <string>epub</string>
                 <string>xlsx</string>
                 <string>docx</string>
@@ -78,11 +101,57 @@
                 <string>odt</string>
                 <string>ods</string>
                 <string>odp</string>
+                <string>zip</string>
+                <string>tar</string>
+                <string>gz</string>
+                <string>tgz</string>
+                <string>zst</string>
+                <string>tzst</string>
+                <string>7z</string>
+                <string>rar</string>
+                <string>xz</string>
+                <string>txz</string>
+                <string>bz2</string>
+                <string>tbz2</string>
                 <string>png</string>
                 <string>jpg</string>
                 <string>jpeg</string>
                 <string>gif</string>
                 <string>webp</string>
+                <string>svg</string>
+                <string>bmp</string>
+                <string>tif</string>
+                <string>tiff</string>
+                <string>ico</string>
+                <string>cur</string>
+                <string>avif</string>
+                <string>heic</string>
+                <string>heif</string>
+                <string>wav</string>
+                <string>mp3</string>
+                <string>flac</string>
+                <string>ogg</string>
+                <string>oga</string>
+                <string>opus</string>
+                <string>m4a</string>
+                <string>m4b</string>
+                <string>aac</string>
+                <string>mp4</string>
+                <string>m4v</string>
+                <string>mov</string>
+                <string>mkv</string>
+                <string>mka</string>
+                <string>webm</string>
+                <string>weba</string>
+                <string>avi</string>
+                <string>ttf</string>
+                <string>otf</string>
+                <string>ttc</string>
+                <string>woff</string>
+                <string>woff2</string>
+                <string>ics</string>
+                <string>eml</string>
+                <string>mbox</string>
             </array>
         </dict>
     </array>

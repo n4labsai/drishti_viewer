@@ -21,7 +21,16 @@ Set-ItemProperty -Path $prog -Name "(default)" -Value "Drishti File"
 New-Item -Path "$prog\shell\open\command" -Force | Out-Null
 Set-ItemProperty -Path "$prog\shell\open\command" -Name "(default)" -Value "`"$exe`" --gui `"%1`""
 
-$exts = @(".txt", ".md", ".csv", ".tsv", ".json", ".pdf", ".rtf", ".zip", ".epub", ".xlsx", ".docx", ".pptx", ".odt", ".ods", ".odp", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".wav", ".mp3", ".flac", ".ogg", ".opus", ".m4a", ".m4b", ".mp4", ".m4v", ".mov", ".mkv", ".mka", ".mk3d", ".webm", ".weba", ".tar", ".gz", ".tgz", ".zst", ".tzst")
+$exts = @(
+    ".txt", ".md", ".csv", ".tsv", ".json", ".yaml", ".yml", ".toml", ".xml", ".ini", ".cfg", ".conf",
+    ".sqlite", ".sqlite3", ".db", ".parquet", ".arrow", ".arrows", ".feather", ".avro",
+    ".pdf", ".rtf", ".epub", ".xlsx", ".docx", ".pptx", ".odt", ".ods", ".odp",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".tif", ".tiff", ".ico", ".cur", ".avif", ".heic", ".heif",
+    ".wav", ".mp3", ".flac", ".ogg", ".oga", ".opus", ".m4a", ".m4b", ".aac",
+    ".mp4", ".m4v", ".mov", ".mkv", ".mka", ".mk3d", ".webm", ".weba", ".avi",
+    ".zip", ".tar", ".gz", ".tgz", ".zst", ".tzst", ".7z", ".rar", ".xz", ".txz", ".bz2", ".tbz2",
+    ".ttf", ".otf", ".ttc", ".woff", ".woff2", ".ics", ".eml", ".mbox"
+)
 foreach ($ext in $exts) {
     $key = "HKCU:\Software\Classes\$ext\OpenWithProgids"
     New-Item -Path $key -Force | Out-Null

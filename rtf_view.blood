@@ -246,7 +246,9 @@ priv fn rtf_read_word(data: [u8], start: u64) -> (str, i64, bool, u64) {
     let digits = i
     while i < data.len() && data[i] >= '0' && data[i] <= '9' {
         has_num = true
-        num = num * 10 + (data[i] - '0').to_i64()
+        if num < 100_000_000_000_000_000 {
+            num = num * 10 + (data[i] - '0').to_i64()
+        }
         i += 1
     }
     if neg {

@@ -298,11 +298,16 @@ priv fn wav_peaks(src: WavSrc, info: WavInfo, cols: u64) -> Vec<(i64, i64)> need
     if width == 0 || width > 8 {
         fail .Malformed { path: src.path.clone(), detail: "unsupported WAV sample width" }
     }
-    let budget_frames = std.num.min(info.frames, WAV_SAMPLE_BUDGET)
+    let avail_bytes = if src.size > info.data_at { src.size - info.data_at } else { 0 }
+    let total_frames = std.num.min(info.frames, avail_bytes / info.block_align)
+    if total_frames == 0 {
+        return peaks
+    }
+    let budget_frames = std.num.min(total_frames, WAV_SAMPLE_BUDGET)
     let c: u64 = 0
     while c < cols {
-        let start = c * info.frames / cols
-        let end = (c + 1) * info.frames / cols
+        let start = (total_frames / cols) * c + ((total_frames % cols) * c) / cols
+        let end = (total_frames / cols) * (c + 1) + ((total_frames % cols) * (c + 1)) / cols
         let span = if end > start { end - start } else { 1 }
         let take = std.num.min(span, WAV_BUCKET_READ)
         let mut_min: i64 = 0
@@ -310,17 +315,18 @@ priv fn wav_peaks(src: WavSrc, info: WavInfo, cols: u64) -> Vec<(i64, i64)> need
         let mut_seen = false
         let s: u64 = 0
         while s < take {
-            let frame = start + s * span / take
-            if frame >= info.frames {
+            let frame = start + (span / take) * s + ((span % take) * s) / take
+            if frame >= total_frames {
                 break
             }
-            if frame >= budget_frames && info.frames > WAV_SAMPLE_BUDGET {
+            if frame >= budget_frames && total_frames > WAV_SAMPLE_BUDGET {
                 // Still sample later buckets by seeking; budget caps total unique reads loosely.
             }
-            let off = info.data_at + frame * info.block_align
-            if off + width > src.size {
+            let byte_off = frame * info.block_align
+            if byte_off > avail_bytes || width > avail_bytes - byte_off {
                 break
             }
+            let off = info.data_at + byte_off
             let raw = wav_read(src, off, width)?
             if raw.len() < width {
                 break
@@ -512,11 +518,16 @@ priv fn wav_duration_str(info: WavInfo) -> str {
     if info.sample_rate == 0 {
         return "0s"
     }
-    let ms = info.frames * 1000 / info.sample_rate
+    let secs = info.frames / info.sample_rate
+    let rem = info.frames % info.sample_rate
+    let frac = if rem <= 18_000_000_000_000_000 {
+        (rem * 1000) / info.sample_rate
+    } else {
+        rem / (info.sample_rate / 1000)
+    }
     let s = ""
-    s.push_u64(ms / 1000)
+    s.push_u64(secs)
     s.push(".")
-    let frac = ms % 1000
     if frac < 100 {
         s.push("0")
     }

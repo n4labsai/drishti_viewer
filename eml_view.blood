@@ -17,12 +17,13 @@ struct EmlInfo {
     date: str
     parts: Vec<EmlPart>
     text: str
+    has_headers: bool
     truncated: bool
 }
 
 pub fn render_eml_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
     let info = eml_parse(path, data)
-    if info.from.is_empty() && info.subject.is_empty() && info.to.is_empty() && info.parts.is_empty() {
+    if !info.has_headers {
         if !opts.plain {
             header_line(mut out, path, .Eml, human_size(data.len()), opts.color)
         }
@@ -118,11 +119,11 @@ priv fn eml_kv(key: str, value: str, mut out: std.bytes.Bytes) {
 
 pub fn eml_parse(path: str, data: [u8]) -> EmlInfo {
     let _ = path
-    let src = eml_unfold(lossy(data))
-    let split = eml_split_head(src)
+    let split = eml_split_raw(lossy(data))
     let headers = split.0
     let body = split.1
-    let info = EmlInfo { from: "", to: "", cc: "", subject: "", date: "", parts: [], text: "", truncated: false }
+    let has_sep = split.2
+    let info = EmlInfo { from: "", to: "", cc: "", subject: "", date: "", parts: [], text: "", has_headers: false, truncated: !has_sep }
     info.from = rfc2047_decode(eml_header(headers, "from"))
     info.to = rfc2047_decode(eml_header(headers, "to"))
     info.cc = rfc2047_decode(eml_header(headers, "cc"))
@@ -131,6 +132,11 @@ pub fn eml_parse(path: str, data: [u8]) -> EmlInfo {
     let ctype = eml_header(headers, "content-type")
     let enc = eml_header(headers, "content-transfer-encoding")
     let disp = eml_header(headers, "content-disposition")
+    let mime_ver = eml_header(headers, "mime-version")
+    info.has_headers = !info.from.is_empty() || !info.to.is_empty() || !info.cc.is_empty() || !info.subject.is_empty() || !info.date.is_empty() || !ctype.is_empty() || !mime_ver.is_empty()
+    if !info.has_headers {
+        return info
+    }
     if ctype.is_empty() {
         info.parts.push(EmlPart { depth: 0, ctype: "text/plain", encoding: enc.clone(), name: "", size: body.len(), body: eml_decode(body, enc) })
         info.text = eml_decode(body, enc)
@@ -154,6 +160,40 @@ pub fn eml_parse(path: str, data: [u8]) -> EmlInfo {
     info
 }
 
+priv fn eml_split_raw(src: str) -> (str, str, bool) {
+    let lf = eml_norm_crlf(src)
+    let at = lf.find("\n\n") ?? lf.len()
+    if at >= lf.len() {
+        return (eml_unfold(lf), "", false)
+    }
+    (eml_unfold(lf[0..at].clone()), lf[at + 2..lf.len()].clone(), true)
+}
+
+priv fn eml_norm_crlf(src: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == '\r' && i + 1 < src.len() && src.byte(i + 1) == '\n' {
+            out.push("\n")
+            i += 2
+            continue
+        }
+        if b < 128 {
+            out.push(src[i..i + 1])
+            i += 1
+        } else {
+            let end = i + 1
+            while end < src.len() && (src.byte(end) & 0xc0) == 0x80 {
+                end += 1
+            }
+            out.push(src[i..end])
+            i = end
+        }
+    }
+    out
+}
+
 priv fn eml_unfold(src: str) -> str {
     let lines = src.lines()
     let out = ""
@@ -170,14 +210,6 @@ priv fn eml_unfold(src: str) -> str {
         out.push(trimmed)
     }
     out
-}
-
-priv fn eml_split_head(src: str) -> (str, str) {
-    let at = src.find("\n\n") ?? src.len()
-    if at >= src.len() {
-        return (src.clone(), "")
-    }
-    (src[0..at].clone(), src[at + 2..src.len()].clone())
 }
 
 priv fn eml_header(headers: str, want: str) -> str {
@@ -210,7 +242,7 @@ priv fn eml_walk(ctype: str, enc: str, disp: str, depth: u64, body: str, mut inf
         }
         let parts = eml_split_bound(body, bound)
         for part in parts {
-            let split = eml_split_head(eml_unfold(part))
+            let split = eml_split_raw(part)
             let pct = eml_header(split.0, "content-type")
             let penc = eml_header(split.0, "content-transfer-encoding")
             let child_disp = eml_header(split.0, "content-disposition")
@@ -527,9 +559,15 @@ priv fn eml_parse_rfc5322(raw: str) -> Option<str> {
     }
     i = eml_skip_month(s, i)
     i = eml_skip_ws(s, i)
+    let y_start = i
     let year_raw = eml_read_num(s, mut i)
-    let year = if year_raw < 50 { 2000 + year_raw } else { if year_raw < 100 { 1900 + year_raw } else { year_raw } }
-    if year < 1970 {
+    let y_digits = i - y_start
+    let year = if y_digits > 0 && y_digits <= 2 {
+        if year_raw < 50 { 2000 + year_raw } else { 1900 + year_raw }
+    } else {
+        year_raw
+    }
+    if year < 1970 || year > 9999 {
         return .None
     }
     i = eml_skip_ws(s, i)
@@ -573,7 +611,9 @@ priv fn eml_read_num(s: str, mut i: u64) -> u64 {
     let n: u64 = 0
     let seen = false
     while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
-        n = n * 10 + (s.byte(i) - '0').to_u64()
+        if n < 1_000_000_000_000_000_000 {
+            n = n * 10 + (s.byte(i) - '0').to_u64()
+        }
         i += 1
         seen = true
     }

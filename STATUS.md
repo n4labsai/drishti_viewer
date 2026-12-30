@@ -9,7 +9,7 @@ This file is the single source of truth for whoever picks up Drishti next. **Ant
 - A fast, low-RAM, **read-only** universal file viewer. It never edits files, never executes content (scripts, macros, ELF), and never fetches remote resources.
 - It is written in [Blood](https://github.com/anomalyco/blood), toolchain `0.0.25`, which is pinned in `package.blood`.
 - One binary serves three modes: CLI (`drishti FILE`), TUI (`--interactive`) and native GUI (`--gui`). The GUI has a Linux X11/Xft host (`native/gui_x11.c`), a macOS AppKit host (`native/gui_macos.m`) and an experimental Windows Win32 host (`native/gui_win32.c`).
-- Current version: **v0.11.1** (`main` at `16584ae`). License: MIT.
+- Current version: **v0.11.2** (Wave 1–13 peer-test hardening & CI). License: MIT.
 
 ## 2. Build and test
 
@@ -18,7 +18,7 @@ curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
 export PATH="$HOME/.blood/bin:$PATH"
 sudo apt-get install -y clang libx11-dev libxft-dev libxrender-dev libfontconfig1-dev libfreetype6-dev
 blood pkg fetch
-blood test        # expect: 232 passed, 0 failed
+blood test        # expect: 240 passed, 0 failed
 blood lint        # expect: 0 findings
 blood build -o ./drishti
 x86_64-w64-mingw32-gcc -std=c11 -c native/gui_win32.c -o /tmp/w.o   # Windows host compile check
@@ -45,6 +45,7 @@ Useful flags: `-n N`, `--all`, `--entry PATH|N` (archives, mbox), `--no-preview`
 | 11 | v0.9.x | 7z, RAR4/RAR5, xz (.txz), bzip2 (.tbz2) | #14, #15 |
 | 12 | v0.10.0 | SVG, BMP, TIFF/BigTIFF, ICO/CUR, WebP, AVIF, HEIC/HEIF | #16 |
 | 13 | v0.11.x | TTF/OTF/TTC/WOFF/WOFF2, ELF, hex fallback, ICS, EML, MBOX, AVI, ADTS AAC, Arrow ZSTD bodies | #17, #18 |
+| peer-test | v0.11.2 | Wave 1–13 peer-test fixes (TIFF LZW, overflow traps, detection false positives, tar/zstd budget & RSS, MP3 Unicode, ICS/EML/MBOX/ELF polish, GitHub Actions CI) | — |
 
 Fixtures for every format live in `fixtures/` (sample, crafted, corrupt and truncated variants). Tests are in `*_tests.blood` and `wave*_tests.blood`.
 
@@ -66,11 +67,11 @@ Fixtures for every format live in `fixtures/` (sample, crafted, corrupt and trun
 4. `--all` on xz/bz2 is much slower than `tar` (large.tar.xz takes about 314 ms against 12 ms; tar.bz2 takes about 402 ms against 57 ms). Default views are within 2x.
 5. WOFF2 shows only the header and table count, because there is no Brotli decoder in Blood. The CFF/OTF GUI sample falls back to metadata, and glyph previews use bounding boxes.
 6. LZ4-compressed Arrow bodies show metadata only.
-7. ICS timezone conversion covers only common zones (US DST rule); other zones are treated as UTC.
+7. ICS timezone conversion covers common US (with US DST), UK/EU (with EU DST), and Asia/Pacific zones; other zones are treated as UTC.
 8. RAR is listing-only, and `--entry` prints an "unsupported" note. 7z `--entry` works only for Copy-method entries.
 9. Tar listing cells clip at 40 characters. The TUI shows tar/gzip/zstd as a rendered listing, not a member browser.
 10. The Windows host is compile-checked only and has never run on real Windows. The macOS host has not been re-verified since v0.1.
-11. There is no GitHub Actions CI; all gating is local. Adding a CI workflow (Linux test/lint, MinGW, macOS build) is a good first polish item.
+11. GitHub Actions CI (`.github/workflows/ci.yml`) now gates Linux `blood test`/`blood lint`/`blood build`, MinGW Windows host compile checks, and macOS builds.
 
 ## 6. Peer-testing brief for Antigravity
 
@@ -82,7 +83,7 @@ For **every** format in section 3:
 4. Large-file checks: GB-scale video, a 1M-row CSV/SQLite/Parquet, a 50k-entry tar, and a 500 MiB tar.zst. Verify that default views stay at single-digit milliseconds and roughly 6-10 MiB.
 5. File each finding as a GitHub issue labeled `peer-test`, with a repro command and expected versus actual output. Then fix it in a PR that follows section 4.
 
-Earlier peer reports (Antigravity, Dot and Duet on 2026-12-28) were all fixed in v0.2.0 (PR #2).
+Earlier peer reports (Antigravity, Dot and Duet on 2026-12-28) were all fixed in v0.2.0 (PR #2). Wave 1–13 peer-testing findings by Antigravity on 2026-12-30 were fixed in v0.11.2.
 
 ## 7. Android
 

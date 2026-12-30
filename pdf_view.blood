@@ -263,8 +263,11 @@ priv fn object_id_before(data: [u8], obj_at: u64) -> u64 {
 }
 
 priv fn parse_uint_slice(data: [u8], start: u64, end: u64) -> u64 {
-    let n = 0
+    let n: u64 = 0
     for i in start..end {
+        if n > 1_000_000_000_000_000_000 {
+            break
+        }
         n = n * 10 + (data[i] - '0').to_u64()
     }
     n
