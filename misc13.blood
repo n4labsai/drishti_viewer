@@ -1,0 +1,243 @@
+namespace drishti
+
+pub const W13_MAX_TABLES: u64 = 256
+pub const W13_MAX_HEADERS: u64 = 4096
+pub const W13_MAX_EVENTS: u64 = 10_000
+pub const W13_MAX_MIME_DEPTH: u64 = 16
+pub const W13_MAX_PARTS: u64 = 256
+pub const W13_HEX_WIDTH: u64 = 16
+
+pub fn wave13_soft_fail(path: str, detail: str, opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    if !opts.plain {
+        out.push_str("note: ")
+        out.push_str(detail)
+        out.push_byte('\n')
+    }
+    if opts.all {
+        fail .Malformed { path: path.clone(), detail: detail.clone() }
+    }
+}
+
+pub fn w13_u16be(data: [u8], at: u64) -> u64 {
+    if at + 2 > data.len() {
+        return 0
+    }
+    (data[at].to_u64() << 8) | data[at + 1].to_u64()
+}
+
+pub fn w13_u32be(data: [u8], at: u64) -> u64 {
+    if at + 4 > data.len() {
+        return 0
+    }
+    (data[at].to_u64() << 24) | (data[at + 1].to_u64() << 16) | (data[at + 2].to_u64() << 8) | data[at + 3].to_u64()
+}
+
+pub fn w13_i16be(data: [u8], at: u64) -> i64 {
+    let v = w13_u16be(data, at)
+    if v >= 32768 {
+        v.to_i64() - 65536
+    } else {
+        v.to_i64()
+    }
+}
+
+pub fn w13_u16le(data: [u8], at: u64) -> u64 {
+    if at + 2 > data.len() {
+        return 0
+    }
+    data[at].to_u64() | (data[at + 1].to_u64() << 8)
+}
+
+pub fn w13_u32le(data: [u8], at: u64) -> u64 {
+    if at + 4 > data.len() {
+        return 0
+    }
+    data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16) | (data[at + 3].to_u64() << 24)
+}
+
+pub fn w13_u64le(data: [u8], at: u64) -> u64 {
+    w13_u32le(data, at) | (w13_u32le(data, at + 4) << 32)
+}
+
+pub fn w13_u16(data: [u8], at: u64, le: bool) -> u64 {
+    if le {
+        w13_u16le(data, at)
+    } else {
+        w13_u16be(data, at)
+    }
+}
+
+pub fn w13_u32(data: [u8], at: u64, le: bool) -> u64 {
+    if le {
+        w13_u32le(data, at)
+    } else {
+        w13_u32be(data, at)
+    }
+}
+
+pub fn w13_u64(data: [u8], at: u64, le: bool) -> u64 {
+    if le {
+        w13_u64le(data, at)
+    } else {
+        (w13_u32be(data, at) << 32) | w13_u32be(data, at + 4)
+    }
+}
+
+pub fn w13_ascii(data: [u8], at: u64, n: u64) -> str {
+    let s = ""
+    let i: u64 = 0
+    while i < n && at + i < data.len() {
+        let b = data[at + i]
+        if b == 0 {
+            break
+        }
+        if b >= 32 && b < 127 {
+            s.push_scalar(b.to_u32())
+        }
+        i += 1
+    }
+    s
+}
+
+pub fn w13_hex(data: [u8], at: u64, n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let s = ""
+    let i: u64 = 0
+    while i < n && at + i < data.len() {
+        let b = data[at + i]
+        s.push_scalar(digits.byte((b >> 4).to_u64()).to_u32())
+        s.push_scalar(digits.byte((b & 15).to_u64()).to_u32())
+        i += 1
+    }
+    s
+}
+
+pub fn w13_copy(data: [u8], at: u64, n: u64) -> Vec<u8> {
+    let out = Vec.new()
+    if at >= data.len() {
+        return out
+    }
+    let end = std.num.min(data.len(), at + n)
+    for i in at..end {
+        out.push(data[i])
+    }
+    out
+}
+
+pub fn w13_starts(data: [u8], magic: [u8]) -> bool {
+    starts_with_bytes(data, magic)
+}
+
+pub fn w13_budget(opts: Options) -> u64 {
+    if opts.all {
+        0
+    } else {
+        if opts.lines == 0 {
+            200
+        } else {
+            opts.lines
+        }
+    }
+}
+
+pub fn w13_mac_utc(secs: u64) -> str {
+    // OpenType LONGDATETIME is seconds since 1904-01-01 00:00:00 UTC.
+    if secs < 2_082_844_800 {
+        let s = ""
+        s.push_u64(secs)
+        s.push(" (Mac epoch)")
+        return s
+    }
+    w13_unix_utc(secs - 2_082_844_800)
+}
+
+pub fn w13_unix_utc(secs: u64) -> str {
+    let days = secs / 86400
+    let rem = secs % 86400
+    let hour = rem / 3600
+    let min = (rem % 3600) / 60
+    let sec = rem % 60
+    let ymd = w13_civil_from_days(days)
+    let s = ""
+    s.push_u64(ymd.0)
+    s.push("-")
+    w13_pad2(mut s, ymd.1)
+    s.push("-")
+    w13_pad2(mut s, ymd.2)
+    s.push(" ")
+    w13_pad2(mut s, hour)
+    s.push(":")
+    w13_pad2(mut s, min)
+    s.push(":")
+    w13_pad2(mut s, sec)
+    s.push(" UTC")
+    s
+}
+
+priv fn w13_pad2(mut s: str, n: u64) {
+    if n < 10 {
+        s.push("0")
+    }
+    s.push_u64(n)
+}
+
+priv fn w13_civil_from_days(days: u64) -> (u64, u64, u64) {
+    // Days since 1970-01-01. Howard Hinnant civil calendar.
+    let z = days + 719_468
+    let era = z / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    (year, m, d)
+}
+
+pub fn w13_looks_adts(data: [u8], at: u64) -> bool {
+    if at + 2 > data.len() {
+        return false
+    }
+    if data[at] != 0xff || (data[at + 1] & 0xf6) != 0xf0 {
+        return false
+    }
+    true
+}
+
+pub fn w13_id3_size(data: [u8]) -> u64 {
+    if data.len() < 10 || !starts_with_bytes(data, b"ID3") {
+        return 0
+    }
+    let size = ((data[6].to_u64() & 0x7f) << 21) | ((data[7].to_u64() & 0x7f) << 14) | ((data[8].to_u64() & 0x7f) << 7) | (data[9].to_u64() & 0x7f)
+    10 + size
+}
+
+pub fn looks_adts_prefix(prefix: [u8]) -> bool {
+    let at = w13_id3_size(prefix)
+    w13_looks_adts(prefix, at)
+}
+
+pub fn looks_font_magic(prefix: [u8]) -> bool {
+    starts_with_bytes(prefix, b"OTTO") || starts_with_bytes(prefix, b"ttcf") || starts_with_bytes(prefix, b"wOFF") || starts_with_bytes(prefix, b"wOF2") || starts_with_bytes(prefix, b"true") || starts_with_bytes(prefix, b"typ1") || (prefix.len() >= 4 && prefix[0] == 0 && prefix[1] == 1 && prefix[2] == 0 && prefix[3] == 0)
+}
+
+pub fn looks_elf_magic(prefix: [u8]) -> bool {
+    starts_with_bytes(prefix, b"\x7fELF")
+}
+
+pub fn looks_ics_prefix(prefix: [u8]) -> bool {
+    let src = lossy(prefix)
+    src.contains("BEGIN:VCALENDAR")
+}
+
+pub fn looks_mbox_prefix(prefix: [u8]) -> bool {
+    starts_with_bytes(prefix, b"From ")
+}
+
+pub fn looks_eml_prefix(prefix: [u8]) -> bool {
+    let src = lossy(prefix)
+    let lower = std.text.ascii_lower_str(src)
+    lower.contains("mime-version:") || (lower.contains("from:") && (lower.contains("subject:") || lower.contains("to:") || lower.contains("date:")))
+}

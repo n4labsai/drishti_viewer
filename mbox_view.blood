@@ -1,0 +1,132 @@
+namespace drishti
+
+struct MboxMsg {
+    index: u64
+    date: str
+    from: str
+    subject: str
+    start: u64
+    end: u64
+}
+
+pub fn render_mbox_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let msgs = mbox_scan(data)
+    if msgs.is_empty() {
+        if !opts.plain {
+            header_line(mut out, path, .Mbox, human_size(data.len()), opts.color)
+        }
+        wave13_soft_fail(path, "truncated or corrupt mbox: no From_ separators", opts, mut out)?
+        return
+    }
+    if !opts.entry.is_empty() {
+        mbox_open_entry(path, data, msgs, opts, mut out)?
+        return
+    }
+    if !opts.plain {
+        header_line(mut out, path, .Mbox, human_size(data.len()), opts.color)
+    }
+    out.push_str("format: mbox\n")
+    out.push_str("messages: ")
+    out.push_str(push_u64_str(msgs.len()))
+    out.push_byte('\n')
+    let table = Table.new()
+    table.headers.push("#")
+    table.headers.push("date")
+    table.headers.push("from")
+    table.headers.push("subject")
+    let budget = w13_budget(opts)
+    let i: u64 = 0
+    while i < msgs.len() {
+        if budget > 0 && i >= budget {
+            table.more = true
+            break
+        }
+        let m = msgs[i].clone()
+        let row = Vec.new()
+        row.push(push_u64_str(m.index))
+        row.push(m.date)
+        row.push(m.from)
+        row.push(m.subject)
+        table.rows.push(row)
+        i += 1
+    }
+    render_table(table, 0, mut out)
+    out.push_str("open one message with --entry N\n")
+}
+
+priv fn mbox_open_entry(path: str, data: [u8], msgs: Vec<MboxMsg>, opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let want = mbox_parse_index(opts.entry)
+    if want == 0 || want > msgs.len() {
+        fail .Missing { path: opts.entry.clone() }
+    }
+    let m = msgs[want - 1].clone()
+    if m.end <= m.start || m.end > data.len() {
+        fail .Malformed { path: path.clone(), detail: "mbox message span is truncated" }
+    }
+    let slice = w13_copy(data, m.start, m.end - m.start)
+    render_eml_bytes(path, slice, opts, mut out)?
+}
+
+priv fn mbox_parse_index(raw: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' {
+            return 0
+        }
+        n = n * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    n
+}
+
+priv fn mbox_scan(data: [u8]) -> Vec<MboxMsg> {
+    let src = lossy(data)
+    let lines = src.lines()
+    let starts = Vec.new()
+    let seps = Vec.new()
+    let offset: u64 = 0
+    for line in lines {
+        if line.starts_with("From ") {
+            starts.push(offset)
+            seps.push(line.clone())
+        }
+        offset += line.len() + 1
+    }
+    let msgs = Vec.new()
+    let i: u64 = 0
+    while i < starts.len() {
+        let start = starts[i]
+        let end = if i + 1 < starts.len() { starts[i + 1] } else { data.len() }
+        let slice = w13_copy(data, start, if end > start { end - start } else { 0 })
+        let info = eml_parse("", slice)
+        let date = if info.date.is_empty() { mbox_sep_date(seps[i].clone()) } else { eml_date_public(info.date) }
+        msgs.push(MboxMsg {
+            index: i + 1,
+            date,
+            from: if info.from.is_empty() { seps[i].clone() } else { info.from },
+            subject: info.subject,
+            start,
+            end,
+        })
+        i += 1
+    }
+    msgs
+}
+
+priv fn mbox_sep_date(line: str) -> str {
+    let s = line.clone()
+    s.push(" UTC")
+    s
+}
+
+pub fn eml_date_public(raw: str) -> str {
+    let s = raw.trim()
+    if s.ends_with("UTC") {
+        return s
+    }
+    let out = s.clone()
+    out.push(" UTC")
+    out
+}

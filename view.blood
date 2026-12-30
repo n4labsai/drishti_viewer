@@ -103,6 +103,14 @@ pub fn render_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { s
         render_heif_path(path, kind, opts, mut out)?
         return
     }
+    if kind is .Avi {
+        render_avi_path(path, opts, mut out)?
+        return
+    }
+    if kind is .Aac {
+        render_aac_path(path, opts, mut out)?
+        return
+    }
     let data = read_all(path)?
     render_bytes(path, data, kind, opts, mut out)?
 }
@@ -154,22 +162,18 @@ pub fn render_bytes(path: str, data: [u8], kind: Kind, opts: Options, mut out: s
         .Tiff => render_tiff_bytes(path, data, opts, mut out)?,
         .Ico => render_ico_bytes(path, data, opts, mut out)?,
         .Avif | .Heic => render_heif_bytes(path, data, kind, opts, mut out)?,
+        .Font => render_font_bytes(path, data, opts, mut out)?,
+        .Elf => render_elf_bytes(path, data, opts, mut out)?,
+        .Ics => render_ics_bytes(path, data, opts, mut out)?,
+        .Eml => render_eml_bytes(path, data, opts, mut out)?,
+        .Mbox => render_mbox_bytes(path, data, opts, mut out)?,
+        .Avi => render_avi_bytes(path, data, opts, mut out)?,
+        .Aac => render_aac_bytes(path, data, opts, mut out)?,
         .Zip => render_zip_bytes(path, data, opts, mut out)?,
         .Directory => fail .Malformed { path: path.clone(), detail: "directory payload" },
-        .Binary => render_binary(path, data, opts, mut out),
+        .Binary => render_hex_bytes(path, data, opts, mut out),
         .Audio | .Video => render_planned(path, data, kind, opts, mut out),
     }
-}
-
-priv fn render_binary(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) {
-    if !opts.plain {
-        header_line(mut out, path, .Binary, human_size(data.len()), opts.color)
-    }
-    out.push_str("binary file, ")
-    let s = ""
-    s.push_u64(data.len())
-    out.push_str(s)
-    out.push_str(" bytes; no dedicated viewer\n")
 }
 
 priv fn render_planned(path: str, data: [u8], kind: Kind, opts: Options, mut out: std.bytes.Bytes) {

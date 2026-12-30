@@ -1,0 +1,337 @@
+namespace drishti
+
+const AVI_STORY_FRAMES: u64 = 6
+const AVI_THUMB_W: u64 = 48
+const AVI_THUMB_H: u64 = 27
+const AVI_THUMB_BYTES: u64 = 48 * 27 * 3
+
+struct AviStream {
+    kind: str
+    fourcc: str
+    width: u64
+    height: u64
+    scale: u64
+    rate: u64
+    length: u64
+    sample_rate: u64
+    channels: u64
+}
+
+struct AviInfo {
+    width: u64
+    height: u64
+    frames: u64
+    streams: Vec<AviStream>
+    micro_per_frame: u64
+    idx1: bool
+    opendml: bool
+    truncated: bool
+    notes: Vec<str>
+}
+
+pub fn render_avi_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Host } fails { Error } {
+    let src = aud_src_path(path)?
+    let data = if src.size > MAX_LOAD_BYTES {
+        read_prefix(path, 1_048_576)?
+    } else {
+        read_all(path)?
+    }
+    render_avi_bytes(path, data, opts, mut out)?
+    avi_preview(path, opts, mut out)
+}
+
+pub fn render_avi_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let info = avi_empty()
+    let parse_err = ""
+    try {
+        info = avi_parse(path, data)?
+    } catch {
+        Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+            parse_err = detail
+        },
+        Error.Missing { path: missing } => {
+            parse_err = missing
+        }
+    }
+    if !parse_err.is_empty() {
+        if !opts.plain {
+            header_line(mut out, path, .Avi, human_size(data.len()), opts.color)
+        }
+        wave13_soft_fail(path, parse_err, opts, mut out)?
+        return
+    }
+    if !opts.plain {
+        let extra = human_size(data.len())
+        extra.push("  ")
+        extra.push(avi_duration_str(info))
+        header_line(mut out, path, .Avi, extra, opts.color)
+    }
+    out.push_str("format: RIFF AVI\n")
+    out.push_str("dimensions: ")
+    out.push_str(push_u64_str(info.width))
+    out.push_str("x")
+    out.push_str(push_u64_str(info.height))
+    out.push_byte('\n')
+    out.push_str("frames: ")
+    out.push_str(push_u64_str(info.frames))
+    out.push_byte('\n')
+    out.push_str("duration: ")
+    out.push_str(avi_duration_str(info))
+    out.push_byte('\n')
+    out.push_str("streams: ")
+    out.push_str(push_u64_str(info.streams.len()))
+    out.push_byte('\n')
+    out.push_str("stream  type  codec  detail\n")
+    for s in info.streams {
+        out.push_str(s.kind)
+        out.push_str("  ")
+        out.push_str(s.fourcc)
+        out.push_str("  ")
+        if s.kind == "vids" {
+            out.push_str(push_u64_str(s.width))
+            out.push_str("x")
+            out.push_str(push_u64_str(s.height))
+            if s.scale > 0 {
+                out.push_str("  ")
+                out.push_str(push_u64_str(s.rate / s.scale))
+                out.push_str(" fps")
+            }
+        } else {
+            if s.sample_rate > 0 {
+                out.push_str(push_u64_str(s.sample_rate))
+                out.push_str(" Hz  ")
+                out.push_str(push_u64_str(s.channels))
+                out.push_str(" ch")
+            }
+        }
+        out.push_byte('\n')
+    }
+    if info.idx1 {
+        out.push_str("index: idx1 present\n")
+    }
+    if info.opendml {
+        out.push_str("note: OpenDML / AVIX extensions present\n")
+    }
+    for note in info.notes {
+        out.push_str("note: ")
+        out.push_str(note)
+        out.push_byte('\n')
+    }
+    if info.truncated {
+        wave13_soft_fail(path, "truncated AVI", opts, mut out)?
+    }
+}
+
+pub fn avi_gui_raster(path: str, width: u64, height: u64) -> (u32, u32, Vec<u8>) needs { std.sys.Host } {
+    let raw = avi_ffmpeg_thumb(path)
+    if raw.len() < 3 {
+        return (0, 0, [])
+    }
+    avi_rgb_to_rgba(raw, AVI_THUMB_W, AVI_THUMB_H, width, height)
+}
+
+pub fn avi_play_file(path: str) -> str needs { std.sys.Host } {
+    video_play_file(path)
+}
+
+priv fn avi_empty() -> AviInfo {
+    AviInfo { width: 0, height: 0, frames: 0, streams: [], micro_per_frame: 0, idx1: false, opendml: false, truncated: false, notes: [] }
+}
+
+priv fn avi_parse(path: str, data: [u8]) -> AviInfo fails { Error } {
+    if data.len() < 12 || !starts_with_bytes(data, b"RIFF") || !bytes_eq_at(data, 8, b"AVI ") {
+        fail .Malformed { path: path.clone(), detail: "truncated AVI: missing RIFF/AVI header" }
+    }
+    let info = avi_empty()
+    avi_walk(data, 12, data.len(), 0, mut info)
+    if info.streams.is_empty() && info.width == 0 {
+        info.truncated = true
+        info.notes.push("AVI header lists are missing or truncated")
+    }
+    info
+}
+
+priv fn avi_walk(data: [u8], start: u64, end: u64, depth: u64, mut info: AviInfo) {
+    if depth > 8 {
+        info.notes.push("AVI list depth cap reached")
+        return
+    }
+    let at = start
+    while at + 8 <= end && at + 8 <= data.len() {
+        let tag = w13_ascii(data, at, 4)
+        let size = w13_u32le(data, at + 4)
+        let body = at + 8
+        if size > data.len() || body + size > data.len() {
+            info.truncated = true
+            break
+        }
+        if tag == "LIST" && size >= 4 {
+            let kind = w13_ascii(data, body, 4)
+            if kind == "hdrl" || kind == "strl" || kind == "movi" || kind == "odml" {
+                if kind == "odml" {
+                    info.opendml = true
+                }
+                avi_walk(data, body + 4, body + size, depth + 1, mut info)
+            }
+        } else {
+            if tag == "avih" && size >= 40 {
+                info.micro_per_frame = w13_u32le(data, body)
+                info.frames = w13_u32le(data, body + 16)
+                info.width = w13_u32le(data, body + 32)
+                info.height = w13_u32le(data, body + 36)
+            }
+            if tag == "strh" && size >= 48 {
+                let kind = w13_ascii(data, body, 4)
+                let fourcc = w13_ascii(data, body + 4, 4)
+                let scale = w13_u32le(data, body + 20)
+                let rate = w13_u32le(data, body + 24)
+                let length = w13_u32le(data, body + 32)
+                info.streams.push(AviStream { kind, fourcc, width: 0, height: 0, scale, rate, length, sample_rate: 0, channels: 0 })
+            }
+            if tag == "strf" && !info.streams.is_empty() {
+                let idx = info.streams.len() - 1
+                let s = info.streams[idx].clone()
+                if s.kind == "vids" && size >= 16 {
+                    s.width = w13_u32le(data, body + 4)
+                    s.height = w13_u32le(data, body + 8)
+                    if s.fourcc.is_empty() || s.fourcc == "\0\0\0\0" {
+                        s.fourcc = w13_ascii(data, body + 16, 4)
+                    }
+                }
+                if s.kind == "auds" && size >= 8 {
+                    s.channels = w13_u16le(data, body + 2)
+                    s.sample_rate = w13_u32le(data, body + 4)
+                }
+                info.streams[idx] = s
+            }
+            if tag == "idx1" {
+                info.idx1 = true
+            }
+            if tag == "indx" {
+                info.opendml = true
+            }
+        }
+        let step = 8 + size + (size % 2)
+        if step < 8 {
+            break
+        }
+        at += step
+    }
+}
+
+priv fn avi_duration_str(info: AviInfo) -> str {
+    if info.micro_per_frame == 0 || info.frames == 0 {
+        return "0s"
+    }
+    let ms = info.frames * info.micro_per_frame / 1000
+    let s = ""
+    s.push_u64(ms / 1000)
+    s.push(".")
+    let frac = ms % 1000
+    if frac < 100 {
+        s.push("0")
+    }
+    if frac < 10 {
+        s.push("0")
+    }
+    s.push_u64(frac)
+    s.push("s")
+    s
+}
+
+priv fn avi_preview(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Host } {
+    if !opts.preview {
+        return
+    }
+    let raw = avi_ffmpeg_strip(path)
+    if raw.len() < AVI_THUMB_BYTES {
+        out.push_str("note: no storyboard decoder found (install ffmpeg for AVI thumbnails)\n")
+        return
+    }
+    out.push_str("storyboard:\n")
+    let i: u64 = 0
+    while i < AVI_STORY_FRAMES {
+        let start = i * AVI_THUMB_BYTES
+        if start + AVI_THUMB_BYTES > raw.len() {
+            break
+        }
+        avi_write_thumb(raw, start, mut out)
+        i += 1
+    }
+}
+
+priv fn avi_ffmpeg_strip(path: str) -> Vec<u8> needs { std.sys.Host } {
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.arg(mut cmd, "-nostdin")
+    std.sys.arg(mut cmd, "-hide_banner")
+    std.sys.arg(mut cmd, "-v")
+    std.sys.arg(mut cmd, "error")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, "-vf")
+    std.sys.arg(mut cmd, "fps=6/1,scale=48:27")
+    std.sys.arg(mut cmd, "-frames:v")
+    std.sys.arg(mut cmd, "6")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "rawvideo")
+    std.sys.arg(mut cmd, "-pix_fmt")
+    std.sys.arg(mut cmd, "rgb24")
+    std.sys.arg(mut cmd, "-")
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    try {
+        let got = std.sys.run_bytes(cmd, 65_536)?
+        if got.spawn is .Some(_) {
+            return []
+        }
+        got.stdout
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+}
+
+priv fn avi_ffmpeg_thumb(path: str) -> Vec<u8> needs { std.sys.Host } {
+    avi_ffmpeg_strip(path)
+}
+
+priv fn avi_write_thumb(raw: [u8], start: u64, mut out: std.bytes.Bytes) {
+    let y: u64 = 0
+    while y < AVI_THUMB_H {
+        let x: u64 = 0
+        while x < AVI_THUMB_W {
+            let at = start + (y * AVI_THUMB_W + x) * 3
+            if at + 2 < raw.len() {
+                let v = (raw[at].to_u64() + raw[at + 1].to_u64() + raw[at + 2].to_u64()) / 3
+                let glyphs = " .:-=+*#%@"
+                out.push_byte(glyphs.byte(v * (glyphs.len() - 1) / 255))
+            }
+            x += 1
+        }
+        out.push_byte('\n')
+        y += 1
+    }
+}
+
+priv fn avi_rgb_to_rgba(raw: [u8], sw: u64, sh: u64, width: u64, height: u64) -> (u32, u32, Vec<u8>) {
+    let w = if width < 8 { sw } else { width }
+    let h = if height < 8 { sh } else { height }
+    let pixels: Vec<u8> = Vec.filled(w * h * 4, 0)
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            let sx = x * sw / w
+            let sy = y * sh / h
+            let src = (sy * sw + sx) * 3
+            let dst = (y * w + x) * 4
+            if src + 2 < raw.len() && dst + 3 < pixels.len() {
+                pixels[dst] = raw[src]
+                pixels[dst + 1] = raw[src + 1]
+                pixels[dst + 2] = raw[src + 2]
+                pixels[dst + 3] = 255
+            }
+            x += 1
+        }
+        y += 1
+    }
+    (w.to_u32(), h.to_u32(), pixels)
+}

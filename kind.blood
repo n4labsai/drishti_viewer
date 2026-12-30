@@ -58,6 +58,13 @@ pub enum Kind {
     Ico
     Avif
     Heic
+    Font
+    Elf
+    Ics
+    Eml
+    Mbox
+    Avi
+    Aac
 }
 
 pub fn Kind.label(k: Kind) -> str {
@@ -116,6 +123,13 @@ pub fn Kind.label(k: Kind) -> str {
         .Ico => "ico",
         .Avif => "avif",
         .Heic => "heic",
+        .Font => "font",
+        .Elf => "elf",
+        .Ics => "ics",
+        .Eml => "eml",
+        .Mbox => "mbox",
+        .Avi => "avi",
+        .Aac => "aac",
     }
 }
 
@@ -135,7 +149,7 @@ pub fn Kind.is_v1(k: Kind) -> bool {
 
 pub fn Kind.is_wave_audio(k: Kind) -> bool {
     match k {
-        .Wav | .Mp3 | .Flac | .Ogg | .Opus | .M4a => true,
+        .Wav | .Mp3 | .Flac | .Ogg | .Opus | .M4a | .Aac => true,
         _ => false,
     }
 }
@@ -156,7 +170,7 @@ pub fn Kind.is_ebml(k: Kind) -> bool {
 
 pub fn Kind.is_wave_video(k: Kind) -> bool {
     match k {
-        .Mp4 | .Mov | .Mkv | .Webm => true,
+        .Mp4 | .Mov | .Mkv | .Webm | .Avi => true,
         _ => false,
     }
 }

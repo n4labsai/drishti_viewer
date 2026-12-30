@@ -115,6 +115,19 @@ pub fn gui_badge_for_path(path: str, kind: Kind, is_dir: bool) -> str {
         "avif" => "AVIF",
         "heic" => "HEIC",
         "heif" => "HEIC",
+        "ttf" => "FONT",
+        "otf" => "FONT",
+        "ttc" => "FONT",
+        "woff" => "FONT",
+        "woff2" => "FONT",
+        "elf" => "ELF",
+        "so" => "ELF",
+        "ics" => "ICS",
+        "ical" => "ICS",
+        "eml" => "EML",
+        "mbox" => "MBOX",
+        "avi" => "AVI",
+        "aac" => "AAC",
         "xsd" => "XML",
         "xsl" => "XML",
         "xslt" => "XML",
@@ -142,7 +155,7 @@ pub fn gui_badge(kind: Kind, is_dir: bool) -> str {
         .Webp => "WEBP",
         .Directory => "DIR",
         .Zip => "ZIP",
-        .Binary => "BIN",
+        .Binary => "HEX",
         .Pdf => "PDF",
         .Pptx => "PPT",
         .Audio => "AUD",
@@ -183,6 +196,13 @@ pub fn gui_badge(kind: Kind, is_dir: bool) -> str {
         .Ico => "ICO",
         .Avif => "AVIF",
         .Heic => "HEIC",
+        .Font => "FONT",
+        .Elf => "ELF",
+        .Ics => "ICS",
+        .Eml => "EML",
+        .Mbox => "MBOX",
+        .Avi => "AVI",
+        .Aac => "AAC",
     }
 }
 
@@ -562,6 +582,44 @@ priv fn gui_read_doc(path: str, part: u64) -> GuiDoc needs { std.sys.Fs, std.sys
             doc.image_w = raster.0
             doc.image_h = raster.1
             doc.pixels = raster.2
+        } catch {
+            Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                doc.error = detail
+            },
+            Error.Missing { path: missing } => {
+                doc.error = missing
+            }
+        }
+    }
+    if kind is .Aac {
+        try {
+            let raster = audio_gui_raster(path, .M4a, 320, 96)?
+            doc.image_w = raster.0
+            doc.image_h = raster.1
+            doc.pixels = raster.2
+        } catch {
+            Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                doc.error = detail
+            },
+            Error.Missing { path: missing } => {
+                doc.error = missing
+            }
+        }
+    }
+    if kind is .Avi {
+        let raster = avi_gui_raster(path, 320, 96)
+        doc.image_w = raster.0
+        doc.image_h = raster.1
+        doc.pixels = raster.2
+    }
+    if kind is .Font {
+        try {
+            let raster = font_gui_raster(path)?
+            if raster.ok {
+                doc.image_w = raster.w.to_u32()
+                doc.image_h = raster.h.to_u32()
+                doc.pixels = raster.pixels
+            }
         } catch {
             Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
                 doc.error = detail

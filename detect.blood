@@ -59,6 +59,18 @@ priv fn magic_kind(prefix: [u8]) -> Option<Kind> {
     if looks_svg(prefix) {
         return .Some(.Svg)
     }
+    if looks_font_magic(prefix) {
+        return .Some(.Font)
+    }
+    if looks_elf_magic(prefix) {
+        return .Some(.Elf)
+    }
+    if looks_ics_prefix(prefix) {
+        return .Some(.Ics)
+    }
+    if looks_mbox_prefix(prefix) {
+        return .Some(.Mbox)
+    }
     if starts_with_bytes(prefix, b"%PDF") {
         return .Some(.Pdf)
     }
@@ -108,7 +120,13 @@ priv fn magic_kind(prefix: [u8]) -> Option<Kind> {
         return .Some(.Tar)
     }
     if starts_with_bytes(prefix, b"ID3") {
+        if looks_adts_prefix(prefix) {
+            return .Some(.Aac)
+        }
         return .Some(.Mp3)
+    }
+    if looks_adts_prefix(prefix) {
+        return .Some(.Aac)
     }
     if looks_mpeg_frame(prefix) {
         return .Some(.Mp3)
@@ -132,7 +150,10 @@ priv fn magic_kind(prefix: [u8]) -> Option<Kind> {
         return .Some(ebml_kind_from_prefix(path_doctype_fallback(prefix), prefix))
     }
     if starts_with_bytes(prefix, b"RIFF") && bytes_eq_at(prefix, 8, b"AVI ") {
-        return .Some(.Video)
+        return .Some(.Avi)
+    }
+    if looks_eml_prefix(prefix) {
+        return .Some(.Eml)
     }
     .None
 }
@@ -502,7 +523,7 @@ priv fn kind_from_ext(ext: str) -> Option<Kind> {
         "opus" => .Some(.Opus),
         "m4a" => .Some(.M4a),
         "m4b" => .Some(.M4a),
-        "aac" => .Some(.Audio),
+        "aac" => .Some(.Aac),
         "mp4" => .Some(.Mp4),
         "m4v" => .Some(.Mp4),
         "webm" => .Some(.Webm),
@@ -511,7 +532,18 @@ priv fn kind_from_ext(ext: str) -> Option<Kind> {
         "mka" => .Some(.Mkv),
         "mk3d" => .Some(.Mkv),
         "mov" => .Some(.Mov),
-        "avi" => .Some(.Video),
+        "avi" => .Some(.Avi),
+        "ttf" => .Some(.Font),
+        "otf" => .Some(.Font),
+        "ttc" => .Some(.Font),
+        "woff" => .Some(.Font),
+        "woff2" => .Some(.Font),
+        "elf" => .Some(.Elf),
+        "so" => .Some(.Elf),
+        "ics" => .Some(.Ics),
+        "ical" => .Some(.Ics),
+        "eml" => .Some(.Eml),
+        "mbox" => .Some(.Mbox),
         _ => .None,
     }
 }

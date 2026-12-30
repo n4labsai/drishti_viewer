@@ -1,0 +1,74 @@
+namespace drishti
+
+pub fn render_hex_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) {
+    if !opts.plain {
+        header_line(mut out, path, .Binary, human_size(data.len()), opts.color)
+    }
+    out.push_str("format: hex dump\n")
+    out.push_str("bytes: ")
+    out.push_str(push_u64_str(data.len()))
+    out.push_byte('\n')
+    let budget = w13_budget(opts)
+    let max_lines = if budget == 0 { (data.len() + W13_HEX_WIDTH - 1) / W13_HEX_WIDTH } else { budget }
+    let line: u64 = 0
+    let at: u64 = 0
+    while at < data.len() && line < max_lines {
+        hex_write_line(data, at, mut out)
+        at += W13_HEX_WIDTH
+        line += 1
+    }
+    if at < data.len() {
+        out.push_str("... truncated at ")
+        out.push_str(push_u64_str(line))
+        out.push_str(" lines (pass --all)\n")
+    }
+}
+
+priv fn hex_write_line(data: [u8], at: u64, mut out: std.bytes.Bytes) {
+    let off = w13_hex_off(at)
+    out.push_str(off)
+    out.push_str("  ")
+    let i: u64 = 0
+    while i < W13_HEX_WIDTH {
+        if i == 8 {
+            out.push_byte(' ')
+        }
+        if at + i < data.len() {
+            let b = data[at + i]
+            let digits = "0123456789abcdef"
+            out.push_byte(digits.byte((b >> 4).to_u64()))
+            out.push_byte(digits.byte((b & 15).to_u64()))
+        } else {
+            out.push_str("  ")
+        }
+        out.push_byte(' ')
+        i += 1
+    }
+    out.push_str(" |")
+    i = 0
+    while i < W13_HEX_WIDTH && at + i < data.len() {
+        let b = data[at + i]
+        if b >= 32 && b < 127 {
+            out.push_byte(b)
+        } else {
+            out.push_byte('.')
+        }
+        i += 1
+    }
+    out.push_str("|\n")
+}
+
+priv fn w13_hex_off(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let s = ""
+    let shift: u64 = 28
+    loop {
+        let nyb = (n >> shift) & 15
+        s.push_scalar(digits.byte(nyb).to_u32())
+        if shift == 0 {
+            break
+        }
+        shift -= 4
+    }
+    s
+}

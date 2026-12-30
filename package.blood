@@ -1,6 +1,6 @@
 Package {
     name: "drishti"
-    version: "0.10.0"
+    version: "0.11.0"
     entry: "drishti.main"
     toolchain: "0.0.25"
     ffi: Ffi {

@@ -1,0 +1,17 @@
+From ada@example.com Sun Mar 15 09:00:00 2026
+From: Ada Lovelace <ada@example.com>
+To: Alan Turing <alan@example.com>
+Subject: First mbox message
+Date: Sun, 15 Mar 2026 09:00:00 -0400
+Content-Type: text/plain; charset=utf-8
+
+First body.
+
+From alan@example.com Sun Mar 15 10:00:00 2026
+From: Alan Turing <alan@example.com>
+To: Ada Lovelace <ada@example.com>
+Subject: Second mbox message
+Date: Sun, 15 Mar 2026 10:00:00 -0400
+Content-Type: text/plain; charset=utf-8
+
+Second body with more text.

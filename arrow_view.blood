@@ -267,10 +267,16 @@ priv fn ar_preview_batch(src: ArSrc, move fields: Vec<ArField>, block: ArBlock, 
     let batch = loaded.0
     let body = loaded.1
     if batch.compressed {
-        out.push_str("note: record batch body is ")
-        out.push_str(batch.codec)
-        out.push_str("-compressed; no codec is available, metadata and schema are shown above\n")
-        return
+        if batch.codec == "zstd" {
+            let decoded = ar_decode_zstd_body(src.path, batch, body)?
+            batch = decoded.0
+            body = decoded.1
+        } else {
+            out.push_str("note: record batch body is ")
+            out.push_str(batch.codec)
+            out.push_str("-compressed; no codec is available, metadata and schema are shown above\n")
+            return
+        }
     }
     let cap = if opts.all { 100_000 } else { if opts.lines == 0 { 200 } else { opts.lines } }
     let rows_n = if batch.length < 0 { 0 } else { batch.length.to_u64() }
@@ -666,11 +672,16 @@ priv fn ar_read_dict(src: ArSrc, meta: [u8], msg: (u64, u64, u64, u64), body_at:
     let values = Vec.new()
     if data_off is .Some(off) {
         let batch = ar_parse_record_batch(src.path, meta, off)?
-        if !batch.compressed {
-            let body_len = msg.1
-            if body_at + body_len <= src.size && body_len <= AR_MAX_BODY {
-                let body = ar_read(src, body_at, body_len)?
-                values = ar_decode_dict_values(batch, body)
+        let body_len = msg.1
+        if body_at + body_len <= src.size && body_len <= AR_MAX_BODY {
+            let body = ar_read(src, body_at, body_len)?
+            if batch.compressed && batch.codec == "zstd" {
+                let decoded = ar_decode_zstd_body(src.path, batch, body)?
+                values = ar_decode_dict_values(decoded.0, decoded.1)
+            } else {
+                if !batch.compressed {
+                    values = ar_decode_dict_values(batch, body)
+                }
             }
         }
     }
@@ -855,7 +866,7 @@ priv fn ar_parse_record_batch(path: str, meta: [u8], table: u64) -> ArBatch fail
     let coff = fb_table_field(path, meta, table, 3)?
     if coff is .Some(c) {
         compressed = true
-        let cid = fb_i16_field(path, meta, c, 0)
+        let cid = fb_u8_field(path, meta, c, 0)
         codec = if cid == 1 { "zstd" } else { "lz4" }
     }
     ArBatch { length, nodes, buffers, compressed, codec }
@@ -893,6 +904,68 @@ priv fn ar_body_at(src: ArSrc, block: ArBlock) -> u64 needs { std.sys.Fs } fails
 
 // Patch file view to fill dictionaries from footer blocks.
 // render_arrow_file currently passes empty dicts; reload them here if needed.
+
+priv fn ar_decode_zstd_body(path: str, batch: ArBatch, body: [u8]) -> (ArBatch, Vec<u8>) fails { Error } {
+    let out = Vec.new()
+    let buffers = Vec.new()
+    for buf in batch.buffers {
+        if buf.length == 0 {
+            buffers.push(ArBuf { offset: out.len(), length: 0 })
+            continue
+        }
+        if buf.offset + buf.length > body.len() || buf.length < 8 {
+            fail .Malformed { path: path.clone(), detail: "truncated Arrow ZSTD buffer" }
+        }
+        let raw_len = ar_le64(body, buf.offset)
+        let payload = ar_slice_bytes(body, buf.offset + 8, buf.length - 8)
+        let decoded = if raw_len == 0xffffffffffffffff {
+            payload
+        } else {
+            ar_zstd(path, payload, raw_len)?
+        }
+        let aligned = ar_align8(decoded.len())
+        buffers.push(ArBuf { offset: out.len(), length: decoded.len() })
+        for b in decoded {
+            out.push(b)
+        }
+        let pad = aligned - decoded.len()
+        for _ in 0..pad {
+            out.push(0)
+        }
+        if out.len() > AR_MAX_BODY {
+            fail .Limit { path: path.clone(), detail: "Arrow ZSTD body exceeds 16 MiB cap" }
+        }
+    }
+    let next = ArBatch { length: batch.length, nodes: batch.nodes.clone(), buffers, compressed: false, codec: "" }
+    (next, out)
+}
+
+priv fn ar_zstd(path: str, payload: [u8], uncompressed: u64) -> Vec<u8> fails { Error } {
+    let max_out = if uncompressed == 0 { AR_MAX_BODY } else { uncompressed + 16 }
+    try {
+        std.compress.zstd.decompress(payload, max_out)?
+    } catch {
+        std.compress.zstd.Error.BadMagic | std.compress.zstd.Error.Corrupt | std.compress.zstd.Error.Truncated | std.compress.zstd.Error.ChecksumMismatch | std.compress.zstd.Error.OutputTooLarge | std.compress.zstd.Error.WindowTooLarge | std.compress.zstd.Error.DictMismatch | std.compress.zstd.Error.UnsupportedDict => {
+            fail .Malformed { path: path.clone(), detail: "Arrow ZSTD body could not be decoded" }
+        }
+    }
+}
+
+priv fn ar_le64(data: [u8], at: u64) -> u64 {
+    ar_le32(data, at) | (ar_le32(data, at + 4) << 32)
+}
+
+priv fn ar_slice_bytes(data: [u8], at: u64, n: u64) -> Vec<u8> {
+    let out = Vec.new()
+    if at >= data.len() {
+        return out
+    }
+    let end = std.num.min(data.len(), at + n)
+    for i in at..end {
+        out.push(data[i])
+    }
+    out
+}
 
 priv fn ar_take_buf(mut walk: ArWalk) -> ArBuf fails { Error } {
     if walk.buf >= walk.batch.buffers.len() {

@@ -1,0 +1,453 @@
+namespace drishti
+
+struct ElfInfo {
+    class: str
+    endian: str
+    osabi: str
+    kind: str
+    machine: str
+    entry: u64
+    phoff: u64
+    shoff: u64
+    phnum: u64
+    shnum: u64
+    phentsize: u64
+    shentsize: u64
+    interp: str
+    needed: Vec<str>
+    build_id: str
+    symbols: u64
+    dynsyms: u64
+    notes: Vec<str>
+    truncated: bool
+}
+
+pub fn render_elf_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let info = elf_empty()
+    let parse_err = ""
+    try {
+        info = elf_parse(path, data)?
+    } catch {
+        Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+            parse_err = detail
+        },
+        Error.Missing { path: missing } => {
+            parse_err = missing
+        }
+    }
+    if !parse_err.is_empty() {
+        if !opts.plain {
+            header_line(mut out, path, .Elf, human_size(data.len()), opts.color)
+        }
+        wave13_soft_fail(path, parse_err, opts, mut out)?
+        return
+    }
+    if !opts.plain {
+        header_line(mut out, path, .Elf, human_size(data.len()), opts.color)
+    }
+    out.push_str("format: ELF\n")
+    out.push_str("class: ")
+    out.push_str(info.class)
+    out.push_byte('\n')
+    out.push_str("endian: ")
+    out.push_str(info.endian)
+    out.push_byte('\n')
+    out.push_str("osabi: ")
+    out.push_str(info.osabi)
+    out.push_byte('\n')
+    out.push_str("type: ")
+    out.push_str(info.kind)
+    out.push_byte('\n')
+    out.push_str("machine: ")
+    out.push_str(info.machine)
+    out.push_byte('\n')
+    out.push_str("entry: 0x")
+    out.push_str(elf_hex64(info.entry))
+    out.push_byte('\n')
+    out.push_str("program headers: ")
+    out.push_str(push_u64_str(info.phnum))
+    out.push_str(" at ")
+    out.push_str(push_u64_str(info.phoff))
+    out.push_byte('\n')
+    out.push_str("section headers: ")
+    out.push_str(push_u64_str(info.shnum))
+    out.push_str(" at ")
+    out.push_str(push_u64_str(info.shoff))
+    out.push_byte('\n')
+    if !info.interp.is_empty() {
+        out.push_str("interpreter: ")
+        out.push_str(info.interp)
+        out.push_byte('\n')
+    }
+    for dep in info.needed {
+        out.push_str("needed: ")
+        out.push_str(dep)
+        out.push_byte('\n')
+    }
+    if !info.build_id.is_empty() {
+        out.push_str("build-id: ")
+        out.push_str(info.build_id)
+        out.push_byte('\n')
+    }
+    out.push_str("symbols: ")
+    out.push_str(push_u64_str(info.symbols))
+    out.push_str("  dynsyms: ")
+    out.push_str(push_u64_str(info.dynsyms))
+    out.push_byte('\n')
+    elf_write_phdrs(data, info, opts, mut out)
+    elf_write_shdrs(data, info, opts, mut out)
+    for note in info.notes {
+        out.push_str("note: ")
+        out.push_str(note)
+        out.push_byte('\n')
+    }
+    if info.truncated {
+        wave13_soft_fail(path, "truncated ELF", opts, mut out)?
+    }
+}
+
+priv fn elf_empty() -> ElfInfo {
+    ElfInfo {
+        class: "",
+        endian: "",
+        osabi: "",
+        kind: "",
+        machine: "",
+        entry: 0,
+        phoff: 0,
+        shoff: 0,
+        phnum: 0,
+        shnum: 0,
+        phentsize: 0,
+        shentsize: 0,
+        interp: "",
+        needed: [],
+        build_id: "",
+        symbols: 0,
+        dynsyms: 0,
+        notes: [],
+        truncated: false,
+    }
+}
+
+priv fn elf_parse(path: str, data: [u8]) -> ElfInfo fails { Error } {
+    if data.len() < 16 || !starts_with_bytes(data, b"\x7fELF") {
+        fail .Malformed { path: path.clone(), detail: "truncated ELF: missing magic" }
+    }
+    let class = data[4]
+    let enc = data[5]
+    if class != 1 && class != 2 {
+        fail .Malformed { path: path.clone(), detail: "ELF class is neither 32-bit nor 64-bit" }
+    }
+    if enc != 1 && enc != 2 {
+        fail .Malformed { path: path.clone(), detail: "ELF endianness is invalid" }
+    }
+    let le = enc == 1
+    let is64 = class == 2
+    let need = if is64 { 64 } else { 52 }
+    if data.len() < need {
+        fail .Malformed { path: path.clone(), detail: "truncated ELF header" }
+    }
+    let info = elf_empty()
+    info.class = if is64 { "ELF64" } else { "ELF32" }
+    info.endian = if le { "little" } else { "big" }
+    info.osabi = elf_osabi(data[7])
+    info.kind = elf_type_name(w13_u16(data, 16, le))
+    info.machine = elf_machine_name(w13_u16(data, 18, le))
+    if is64 {
+        info.entry = w13_u64(data, 24, le)
+        info.phoff = w13_u64(data, 32, le)
+        info.shoff = w13_u64(data, 40, le)
+        info.phentsize = w13_u16(data, 54, le)
+        info.phnum = w13_u16(data, 56, le)
+        info.shentsize = w13_u16(data, 58, le)
+        info.shnum = w13_u16(data, 60, le)
+    } else {
+        info.entry = w13_u32(data, 24, le)
+        info.phoff = w13_u32(data, 28, le)
+        info.shoff = w13_u32(data, 32, le)
+        info.phentsize = w13_u16(data, 42, le)
+        info.phnum = w13_u16(data, 44, le)
+        info.shentsize = w13_u16(data, 46, le)
+        info.shnum = w13_u16(data, 48, le)
+    }
+    if info.phnum > W13_MAX_HEADERS || info.shnum > W13_MAX_HEADERS {
+        fail .Limit { path: path.clone(), detail: "ELF header count exceeds 4096" }
+    }
+    if info.phnum > 0 && info.phoff + info.phnum * info.phentsize > data.len() {
+        info.truncated = true
+        info.notes.push("truncated program header table")
+    }
+    if info.shnum > 0 && info.shoff + info.shnum * info.shentsize > data.len() {
+        info.truncated = true
+        info.notes.push("truncated section header table")
+    }
+    elf_read_interp(data, info, le, is64, mut info)
+    elf_read_sections(data, le, is64, mut info)
+    info
+}
+
+priv fn elf_read_interp(data: [u8], snap: ElfInfo, le: bool, is64: bool, mut info: ElfInfo) {
+    let i: u64 = 0
+    while i < snap.phnum && i < W13_MAX_HEADERS {
+        let at = snap.phoff + i * snap.phentsize
+        if at + snap.phentsize > data.len() {
+            break
+        }
+        let typ = w13_u32(data, at, le)
+        let off = if is64 { w13_u64(data, at + 8, le) } else { w13_u32(data, at + 4, le) }
+        let filesz = if is64 { w13_u64(data, at + 32, le) } else { w13_u32(data, at + 16, le) }
+        if typ == 3 && off + filesz <= data.len() {
+            info.interp = w13_ascii(data, off, filesz)
+        }
+        i += 1
+    }
+}
+
+priv fn elf_read_sections(data: [u8], le: bool, is64: bool, mut info: ElfInfo) {
+    if info.shnum == 0 || info.shentsize == 0 {
+        return
+    }
+    let shstr = elf_shstr(data, info, le, is64)
+    let i: u64 = 0
+    while i < info.shnum && i < W13_MAX_HEADERS {
+        let at = info.shoff + i * info.shentsize
+        if at + info.shentsize > data.len() {
+            break
+        }
+        let name_off = w13_u32(data, at, le)
+        let typ = w13_u32(data, at + 4, le)
+        let off = if is64 { w13_u64(data, at + 24, le) } else { w13_u32(data, at + 16, le) }
+        let size = if is64 { w13_u64(data, at + 32, le) } else { w13_u32(data, at + 20, le) }
+        let link = w13_u32(data, at + if is64 { 40 } else { 24 }, le)
+        let entsize = if is64 { w13_u64(data, at + 56, le) } else { w13_u32(data, at + 36, le) }
+        let name = elf_str_at(data, shstr, name_off)
+        if typ == 2 && entsize > 0 {
+            info.symbols += size / entsize
+        }
+        if typ == 11 && entsize > 0 {
+            info.dynsyms += size / entsize
+        }
+        if (typ == 6 || name == ".dynamic") && off + size <= data.len() {
+            let snap = info.clone()
+            elf_read_dynamic(data, snap, le, is64, off, size, link, mut info)
+        }
+        if typ == 7 && off + size <= data.len() {
+            elf_read_notes(data, off, size, le, mut info)
+        }
+        i += 1
+    }
+}
+
+priv fn elf_shstr(data: [u8], info: ElfInfo, le: bool, is64: bool) -> (u64, u64) {
+    let idx = if is64 { w13_u16(data, 62, le) } else { w13_u16(data, 50, le) }
+    if idx >= info.shnum {
+        return (0, 0)
+    }
+    let at = info.shoff + idx * info.shentsize
+    if at + info.shentsize > data.len() {
+        return (0, 0)
+    }
+    let off = if is64 { w13_u64(data, at + 24, le) } else { w13_u32(data, at + 16, le) }
+    let size = if is64 { w13_u64(data, at + 32, le) } else { w13_u32(data, at + 20, le) }
+    (off, size)
+}
+
+priv fn elf_str_at(data: [u8], table: (u64, u64), off: u64) -> str {
+    if off >= table.1 {
+        return ""
+    }
+    w13_ascii(data, table.0 + off, table.1 - off)
+}
+
+priv fn elf_read_dynamic(data: [u8], snap: ElfInfo, le: bool, is64: bool, off: u64, size: u64, link: u64, mut info: ElfInfo) {
+    let strtab = elf_section_range(data, snap, le, is64, link)
+    let step = if is64 { 16 } else { 8 }
+    let i: u64 = 0
+    while i + step <= size {
+        let tag = if is64 { w13_u64(data, off + i, le) } else { w13_u32(data, off + i, le) }
+        let val = if is64 { w13_u64(data, off + i + 8, le) } else { w13_u32(data, off + i + 4, le) }
+        if tag == 0 {
+            break
+        }
+        if tag == 1 {
+            let name = elf_str_at(data, strtab, val)
+            if !name.is_empty() {
+                info.needed.push(name)
+            }
+        }
+        i += step
+        if info.needed.len() > 256 {
+            break
+        }
+    }
+}
+
+priv fn elf_section_range(data: [u8], info: ElfInfo, le: bool, is64: bool, idx: u64) -> (u64, u64) {
+    if idx >= info.shnum {
+        return (0, 0)
+    }
+    let at = info.shoff + idx * info.shentsize
+    if at + info.shentsize > data.len() {
+        return (0, 0)
+    }
+    let off = if is64 { w13_u64(data, at + 24, le) } else { w13_u32(data, at + 16, le) }
+    let size = if is64 { w13_u64(data, at + 32, le) } else { w13_u32(data, at + 20, le) }
+    (off, size)
+}
+
+priv fn elf_read_notes(data: [u8], off: u64, size: u64, le: bool, mut info: ElfInfo) {
+    let at = off
+    let end = off + size
+    while at + 12 <= end && at + 12 <= data.len() {
+        let namesz = w13_u32(data, at, le)
+        let descsz = w13_u32(data, at + 4, le)
+        let typ = w13_u32(data, at + 8, le)
+        let name_at = at + 12
+        let desc_at = name_at + elf_align4(namesz)
+        if desc_at + descsz > data.len() {
+            break
+        }
+        if typ == 3 && namesz >= 3 && w13_ascii(data, name_at, namesz) == "GNU" {
+            info.build_id = w13_hex(data, desc_at, descsz)
+        }
+        at = desc_at + elf_align4(descsz)
+        if at <= name_at {
+            break
+        }
+    }
+}
+
+priv fn elf_align4(n: u64) -> u64 {
+    ((n + 3) / 4) * 4
+}
+
+priv fn elf_write_phdrs(data: [u8], info: ElfInfo, opts: Options, mut out: std.bytes.Bytes) {
+    if info.phnum == 0 {
+        return
+    }
+    let le = info.endian == "little"
+    let is64 = info.class == "ELF64"
+    out.push_str("program header  type  offset  filesz\n")
+    let budget = w13_budget(opts)
+    let i: u64 = 0
+    while i < info.phnum {
+        if budget > 0 && i >= budget {
+            out.push_str("... more program headers (pass --all)\n")
+            break
+        }
+        let at = info.phoff + i * info.phentsize
+        if at + info.phentsize > data.len() {
+            break
+        }
+        let typ = w13_u32(data, at, le)
+        let off = if is64 { w13_u64(data, at + 8, le) } else { w13_u32(data, at + 4, le) }
+        let filesz = if is64 { w13_u64(data, at + 32, le) } else { w13_u32(data, at + 16, le) }
+        out.push_str(push_u64_str(i))
+        out.push_str("  ")
+        out.push_str(elf_pt_name(typ))
+        out.push_str("  ")
+        out.push_str(push_u64_str(off))
+        out.push_str("  ")
+        out.push_str(push_u64_str(filesz))
+        out.push_byte('\n')
+        i += 1
+    }
+}
+
+priv fn elf_write_shdrs(data: [u8], info: ElfInfo, opts: Options, mut out: std.bytes.Bytes) {
+    if info.shnum == 0 {
+        return
+    }
+    let le = info.endian == "little"
+    let is64 = info.class == "ELF64"
+    let shstr = elf_shstr(data, info, le, is64)
+    out.push_str("section  name  type  size\n")
+    let budget = w13_budget(opts)
+    let i: u64 = 0
+    while i < info.shnum {
+        if budget > 0 && i >= budget {
+            out.push_str("... more section headers (pass --all)\n")
+            break
+        }
+        let at = info.shoff + i * info.shentsize
+        if at + info.shentsize > data.len() {
+            break
+        }
+        let name = elf_str_at(data, shstr, w13_u32(data, at, le))
+        let typ = w13_u32(data, at + 4, le)
+        let size = if is64 { w13_u64(data, at + 32, le) } else { w13_u32(data, at + 20, le) }
+        out.push_str(push_u64_str(i))
+        out.push_str("  ")
+        out.push_str(if name.is_empty() { "-" } else { name })
+        out.push_str("  ")
+        out.push_str(push_u64_str(typ))
+        out.push_str("  ")
+        out.push_str(push_u64_str(size))
+        out.push_byte('\n')
+        i += 1
+    }
+}
+
+priv fn elf_hex64(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let s = ""
+    let started = false
+    let shift: u64 = 60
+    loop {
+        let nyb = (n >> shift) & 15
+        if nyb != 0 || started || shift == 0 {
+            s.push_scalar(digits.byte(nyb).to_u32())
+            started = true
+        }
+        if shift == 0 {
+            break
+        }
+        shift -= 4
+    }
+    s
+}
+
+priv fn elf_osabi(n: u8) -> str {
+    match n {
+        0 => "SYSV",
+        3 => "Linux",
+        9 => "FreeBSD",
+        _ => "other",
+    }
+}
+
+priv fn elf_type_name(n: u64) -> str {
+    match n {
+        1 => "REL",
+        2 => "EXEC",
+        3 => "DYN",
+        4 => "CORE",
+        _ => "other",
+    }
+}
+
+priv fn elf_machine_name(n: u64) -> str {
+    match n {
+        3 => "Intel 80386",
+        8 => "MIPS",
+        20 => "PowerPC",
+        40 => "ARM",
+        62 => "x86-64",
+        183 => "AArch64",
+        243 => "RISC-V",
+        _ => "other",
+    }
+}
+
+priv fn elf_pt_name(n: u64) -> str {
+    match n {
+        1 => "LOAD",
+        2 => "DYNAMIC",
+        3 => "INTERP",
+        4 => "NOTE",
+        6 => "PHDR",
+        7 => "TLS",
+        _ => "OTHER",
+    }
+}
