@@ -1,8 +1,8 @@
 # Drishti
 
-**See any file, instantly.** Drishti v0.10.0 is a fast, low-RAM, read-only universal viewer for text, source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, INI, SQLite, Parquet, Arrow/Feather, Avro, WAV, MP3, FLAC, OGG/Opus, M4A, MP4, MOV, MKV, WebM, Excel, Word, PowerPoint, PDF, RTF, OpenDocument, EPUB, images, directories, zip archives, tar, gzip, zstd, 7z, RAR, xz, and bzip2.
+**See any file, instantly.** Drishti v0.11.0 is a fast, low-RAM, read-only universal viewer for text, source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, INI, SQLite, Parquet, Arrow/Feather, Avro, WAV, MP3, FLAC, OGG/Opus, M4A, AAC, MP4, MOV, MKV, WebM, AVI, Excel, Word, PowerPoint, PDF, RTF, OpenDocument, EPUB, images, fonts, ELF, iCalendar, email, directories, zip archives, tar, gzip, zstd, 7z, RAR, xz, and bzip2.
 
-One native binary powers a CLI, a lean terminal TUI, and a studio-dark desktop GUI for **Linux X11**, **macOS AppKit**, and **experimental Windows Win32**. Waves 1–12 cover the formats above. Drishti is written in [Anomaly's Blood](https://github.com/anomalyco/blood).
+One native binary powers a CLI, a lean terminal TUI, and a studio-dark desktop GUI for **Linux X11**, **macOS AppKit**, and **experimental Windows Win32**. Waves 1–13 cover the formats above. Drishti is written in [Anomaly's Blood](https://github.com/anomalyco/blood).
 
 [MIT License](LICENSE) · [Benchmarks](BENCHMARKS.md) · [Roadmap](ROADMAP.md)
 
@@ -138,6 +138,15 @@ After a successful build, these commands work on every platform:
 ./drishti fixtures/sample.webp
 ./drishti fixtures/sample.avif
 ./drishti fixtures/sample.heic
+./drishti fixtures/sample.ttf
+./drishti fixtures/sample.elf
+./drishti fixtures/sample.ics
+./drishti fixtures/sample.eml
+./drishti fixtures/sample.mbox
+./drishti --entry 2 fixtures/sample.mbox
+./drishti fixtures/sample.avi
+./drishti fixtures/sample.aac
+./drishti fixtures/sample.bin
 ./drishti --entry readme.txt fixtures/sample.tar
 ./drishti --gui fixtures/sample_art.png
 ```
@@ -149,7 +158,7 @@ After a successful build, these commands work on every platform:
 | CLI `drishti FILE` | Fast stdout render, `--detect`, sheet/page/slide/chapter flags |
 | TUI `drishti --interactive` | Keyboard browser, no sidebar, low RAM |
 | GUI `drishti --gui` | 15% collapsible folder sidebar, 85% viewer, 5% live telemetry HUD |
-| Formats | Text/source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, INI, SQLite, Parquet, Arrow/Feather, Avro, WAV, MP3, FLAC, OGG/Opus, M4A, MP4, MOV, MKV, WebM, XLSX, ODS, PDF, DOCX, PPTX, ODT, ODP, RTF, EPUB, ZIP, tar, gzip, zstd, 7z, RAR, xz, bzip2, PNG/JPEG/GIF/WebP, SVG, BMP, TIFF, ICO/CUR, AVIF, HEIC |
+| Formats | Text/source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, INI, SQLite, Parquet, Arrow/Feather, Avro, WAV, MP3, FLAC, OGG/Opus, M4A, AAC, MP4, MOV, MKV, WebM, AVI, XLSX, ODS, PDF, DOCX, PPTX, ODT, ODP, RTF, EPUB, ZIP, tar, gzip, zstd, 7z, RAR, xz, bzip2, PNG/JPEG/GIF/WebP, SVG, BMP, TIFF, ICO/CUR, AVIF, HEIC, TTF/OTF/TTC/WOFF/WOFF2, ELF, ICS, EML, MBOX, hex dump |
 | Desktop | Linux `.desktop` + MIME types, macOS `Drishti.app`, Windows Explorer Open With |
 
 ## Usage
@@ -169,7 +178,7 @@ drishti [OPTIONS] [PATH]
 | `--no-color` | Disable ANSI styling |
 | `--color` | Force ANSI styling when stdout is not a TTY. Works together with `--plain`. |
 | `--sheet NAME` | Choose an Excel or OpenDocument sheet |
-| `--entry PATH` | Inspect one file inside a zip, tar, gzip, zstd, xz, bz2, or stored 7z archive |
+| `--entry PATH` | Inspect one file inside an archive, or a 1-based mbox message number |
 | `--page N` | Show one PDF page |
 | `--pages A-B` | Show a PDF page range such as `1-5` |
 | `--slide N` | Show one PowerPoint or Impress slide |
@@ -178,7 +187,7 @@ drishti [OPTIONS] [PATH]
 | `--depth N` | Collapse XML deeper than N levels |
 | `--table NAME` | Preview one SQLite table |
 | `--batch N` | Preview Arrow record batch N (1-based) |
-| `--play` | Play WAV, MP3, FLAC, OGG, Opus, M4A, MP4, MOV, MKV, or WebM with a system player if present |
+| `--play` | Play WAV, MP3, FLAC, OGG, Opus, M4A, AAC, MP4, MOV, MKV, WebM, or AVI with a system player if present |
 | `--detect` | Print the detected format and exit |
 | `--interactive` | Open the terminal browser |
 | `--gui` | Open the native desktop viewer |
@@ -269,6 +278,15 @@ powershell -File packaging\windows\install-windows.ps1
 | TIFF (`.tif`, `.tiff`) | Wave 12 | II/MM, BigTIFF, IFD walk with cycle guard, compression/photometric/EXIF/multi-page; uncompressed/PackBits/LZW/Deflate preview |
 | ICO / CUR (`.ico`, `.cur`) | Wave 12 | Directory of every image (size, bpp, PNG vs BMP payload); preview of the largest |
 | AVIF / HEIC (`.avif`, `.heic`, `.heif`) | Wave 12 | ISO BMFF brands, meta/iinf/iprp/ispe/pixi/colr, primary/grid/thumbnail/EXIF items; ffmpeg or heif-convert preview when installed |
+| Fonts (`.ttf`, `.otf`, `.ttc`, `.woff`, `.woff2`) | Wave 13 | Table directory, name table, OS/2 metrics, glyph count, cmap coverage, variable axes; WOFF tables inflate in Blood; WOFF2 shows the header and a Brotli note |
+| ELF | Wave 13 | 32/64-bit, endianness, type, machine, entry, program/section headers, interpreter, `DT_NEEDED`, symbol counts, build-id; never executed |
+| Hex dump | Wave 13 | Offset/hex/ASCII fallback for unknown binary files, `-n` limited |
+| iCalendar (`.ics`) | Wave 13 | Unfolded events and todos with summary, start, end, location, RRULE; times shown in UTC |
+| Email (`.eml`) | Wave 13 | Headers, MIME tree, quoted-printable/base64 decode, text/plain body, HTML as text, attachment list; remote content is not fetched |
+| mbox (`.mbox`) | Wave 13 | Message index with date/from/subject, `-n`/`--all` budget, `--entry N` opens one message |
+| AVI (`.avi`) | Wave 13 | RIFF header, vids/auds streams, FourCC, dimensions, fps, sample rate, duration, idx1/OpenDML notes; optional ffmpeg storyboard and `--play` |
+| AAC (`.aac`) | Wave 13 | ADTS profile, sample rate, channels, bitrate, duration estimate, ID3 skip; optional ffmpeg waveform |
+| Arrow ZSTD bodies | Wave 13 | ZSTD-compressed Arrow record batch bodies decode with the existing zstd path and preview rows |
 | Directory | v1 | Entry listing with kind and size |
 | Zip archive | v1 | Entry listing; `--entry` inspects a member |
 | tar (`.tar`) | Wave 10 | ustar/GNU/PAX entry table; GNU long names and PAX path/size overrides; `--entry`, `-n`, `--all` |
@@ -292,7 +310,7 @@ powershell -File packaging\windows\install-windows.ps1
 | INI (`.ini`, `.cfg`, `.conf`, `.desktop`, `.editorconfig`, `.gitconfig`) | Wave 5 | Section-grouped keys; parse errors fall back to highlighted text |
 | SQLite (`.db`, `.sqlite`, `.sqlite3`) | Wave 5 | Header, schema SQL, cheap row counts, `--table`, `-n`, `--all` |
 | Parquet (`.parquet`) | Wave 5 | Footer metadata, schema, column stats, row preview for Snappy/GZIP/ZSTD/uncompressed |
-| Arrow / Feather (`.arrow`, `.feather`, `.arrows`) | Wave 6 | IPC schema tree, batch row counts, first-batch preview; LZ4/ZSTD bodies keep metadata and a note |
+| Arrow / Feather (`.arrow`, `.feather`, `.arrows`) | Wave 6 / 13 | IPC schema tree, batch row counts, first-batch preview; ZSTD bodies decode and preview rows; LZ4 bodies keep metadata and a note |
 | Avro (`.avro`) | Wave 6 | Header metadata, pretty schema, codec, sync marker, block/record counts, row preview for null/deflate/snappy |
 | WAV (`.wav`, RF64) | Wave 6 | Format, channels, sample rate, bit depth, duration, LIST/INFO tags, cue/smpl notes, waveform preview |
 | MP3 (`.mp3`) | Wave 7 | ID3v2.2/2.3/2.4 and ID3v1 tags, APIC cover art, MPEG header, Xing/Info/VBRI or CBR duration, optional ffmpeg waveform |
@@ -302,18 +320,15 @@ powershell -File packaging\windows\install-windows.ps1
 | MP4 / MOV (`.mp4`, `.m4v`, `.mov`) | Wave 8 | Per-track table, codecs, dimensions, frame rate, tags, fragmented and moov-at-end files, optional ffmpeg storyboard |
 | MKV (`.mkv`, `.mka`, `.mk3d`) | Wave 9 | EBML/Matroska metadata, per-track table, tags, chapters, attachments, cues, optional ffmpeg storyboard or waveform |
 | WebM (`.webm`, `.weba`) | Wave 9 | VP8/VP9/AV1 and Opus/Vorbis tracks, live files without Duration, optional ffmpeg storyboard or waveform |
-| Audio | planned | AAC elementary streams stay detected |
-| Video | planned | AVI stays detected |
-
-Unknown binary files are identified and reported; they are not dumped as text.
+Unknown binary files get a hex dump with offset, hex bytes, and ASCII. The default view is capped by `-n`; `--all` dumps the loaded file.
 
 PDF text extraction covers uncompressed, FlateDecode, ASCII85Decode, and ASCIIHexDecode streams, including filter arrays, the common `Tj` / `TJ` operators, `/Tf` font selection, and `/ToUnicode` CMaps (`bfchar` / `bfrange`). If a page uses a filter or encoding this viewer cannot decode yet, Drishti still prints metadata and a note instead of crashing. Truncated PDFs that lack a trailer, xref, or `%%EOF` exit with an error. Truncated RTF whose groups are still open at EOF also exits with an error.
 
 ## Architecture
 
-Detection runs first: magic bytes, then extension, then a text/binary sniff. RTF is recognized by the `{\rtf` header. SQLite is recognized by the `SQLite format 3` header, Parquet by `PAR1`, Arrow by `ARROW1` or the IPC stream continuation marker, Avro by `Obj\x01`, WAV by `RIFF`/`RF64` plus `WAVE`, MKV/WebM by EBML magic `1A 45 DF A3` plus DocType, gzip by `1F 8B`, zstd by `28 B5 2F FD`, 7z by `7z BC AF 27 1C`, RAR by `Rar! 1A 07 00` or `Rar! 1A 07 01 00`, xz by `FD 37 7A 58 5A 00`, bzip2 by `BZh`, BMP by `BM`, TIFF by `II`/`MM`, ICO/CUR by the icon directory header, SVG by `<svg` or an XML prefix that contains `<svg`, AVIF/HEIC by ISO BMFF `ftyp` brands, and tar by `ustar` at offset 257. Zip packages that carry an ODF or EPUB `mimetype` entry are classified from that content; `.xlsx`, `.docx`, `.pptx`, `.odt`, `.ods`, `.odp`, and `.epub` still fall back to extension. Files without a known extension that start with `<?xml` or a YAML `---` document marker are classified as XML or YAML. `.cfg` and `.conf` become INI only when the prefix sniffs as INI. `.json`, `.md`, and `.txt` keep their existing kinds.
+Detection runs first: magic bytes, then extension, then a text/binary sniff. RTF is recognized by the `{\rtf` header. SQLite is recognized by the `SQLite format 3` header, Parquet by `PAR1`, Arrow by `ARROW1` or the IPC stream continuation marker, Avro by `Obj\x01`, WAV by `RIFF`/`RF64` plus `WAVE`, MKV/WebM by EBML magic `1A 45 DF A3` plus DocType, gzip by `1F 8B`, zstd by `28 B5 2F FD`, 7z by `7z BC AF 27 1C`, RAR by `Rar! 1A 07 00` or `Rar! 1A 07 01 00`, xz by `FD 37 7A 58 5A 00`, bzip2 by `BZh`, BMP by `BM`, TIFF by `II`/`MM`, ICO/CUR by the icon directory header, SVG by `<svg` or an XML prefix that contains `<svg`, AVIF/HEIC by ISO BMFF `ftyp` brands, fonts by `OTTO`/`ttcf`/`wOFF`/`wOF2`/TrueType sfnt magic, ELF by `\x7fELF`, iCalendar by `BEGIN:VCALENDAR`, mbox by a `From ` separator, ADTS AAC by the 12-bit sync word, AVI by `RIFF`/`AVI `, and tar by `ustar` at offset 257. Zip packages that carry an ODF or EPUB `mimetype` entry are classified from that content; `.xlsx`, `.docx`, `.pptx`, `.odt`, `.ods`, `.odp`, and `.epub` still fall back to extension. Files without a known extension that start with `<?xml` or a YAML `---` document marker are classified as XML or YAML. `.cfg` and `.conf` become INI only when the prefix sniffs as INI. `.json`, `.md`, and `.txt` keep their existing kinds.
 
-A single `Kind` enum is the registry key. `render_path` dispatches directories, streamed text, XML, INI, SQLite, Parquet, Arrow, Avro, WAV, MP3, FLAC, OGG, Opus, M4A, MP4, MOV, MKV, WebM, tar, gzip, zstd, 7z, RAR, xz, and bzip2 immediately; every other implemented format loads through `render_bytes`, the adapter entry used by zip members and tests. Remaining elementary AAC and AVI already occupy `Kind` variants, so those viewers can plug in without rewriting detection or the CLI.
+A single `Kind` enum is the registry key. `render_path` dispatches directories, streamed text, XML, INI, SQLite, Parquet, Arrow, Avro, WAV, MP3, FLAC, OGG, Opus, M4A, MP4, MOV, MKV, WebM, tar, gzip, zstd, 7z, RAR, xz, bzip2, AVI, and AAC immediately; every other implemented format loads through `render_bytes`, the adapter entry used by zip members and tests. Wave 13 adds Font, Elf, Ics, Eml, Mbox, Avi, and Aac kinds, and unknown binary files render as a hex dump.
 
 ```
 path ─► stat + 512-byte prefix ─► detect()
@@ -379,6 +394,11 @@ Full methodology and comparison tables are in [BENCHMARKS.md](BENCHMARKS.md). Nu
 | Wave 12 `large.bmp --no-preview` | 2.42 ms, 7.75 MiB RSS |
 | Wave 12 `large.tif --no-preview` | 2.42 ms, 7.75 MiB RSS |
 | Wave 12 `large.heic --no-preview` | 1.51 ms, 6.63 MiB RSS |
+| Wave 13 `large.ttf --no-preview` | 6.30 ms, 7.21 MiB RSS |
+| Wave 13 `large.elf --no-preview` | 1.65 ms, 6.49 MiB RSS |
+| Wave 13 `large.ics --no-preview` | 2.43 ms, 6.74 MiB RSS |
+| Wave 13 `large.mbox --no-preview` | 2.50 ms, 6.38 MiB RSS |
+| Wave 13 `large.arrow` ZSTD preview | 4.29 ms, 8.45 MiB RSS |
 
 The binary includes image decoding, zip/xlsx/docx/pptx, PDF text extraction, syntax highlighting, the TUI runtime, and the native GUI host. Startup stays in the low milliseconds because detection only reads a short prefix and text viewing never loads the whole file unless `--all` is set.
 
@@ -392,7 +412,7 @@ python3 bench/test_rss_method.py
 blood build -o ./drishti
 ```
 
-`detect_tests.blood`, `parse_tests.blood`, `view_tests.blood`, `nav_tests.blood`, `highlight_tests.blood`, `office_tests.blood`, `wave3_tests.blood`, `wave4_tests.blood`, `wave5_tests.blood`, `wave6_tests.blood`, `wave7_tests.blood`, `wave8_tests.blood`, `wave9_tests.blood`, `wave10_tests.blood`, `wave11_tests.blood`, `wave12_tests.blood`, and `gui_tests.blood` cover magic/extension detection, parsers, viewers, interactive listing navigation, source highlighting, Wave 2 PDF/DOCX/PPTX viewing, Wave 3 RTF/ODT/ODS/ODP/EPUB viewing, Wave 4 YAML/TOML/XML viewing, Wave 5 INI/SQLite/Parquet viewing, Wave 6 Arrow/Avro/WAV viewing, Wave 7 MP3/FLAC/OGG/Opus viewing, Wave 8 M4A/MP4/MOV viewing, Wave 9 MKV/WebM viewing, Wave 10 tar/gzip/zstd viewing, Wave 11 7z/RAR/xz/bzip2 viewing, Wave 12 SVG/BMP/TIFF/ICO/WebP/AVIF/HEIC viewing, and the native GUI layout, launch highlighting, image decode, render timing, and `/proc` telemetry. Sample files live in `fixtures/`. Wave 5 binaries are generated by `fixtures/generate_wave5.py`. Wave 6 binaries are generated by `fixtures/generate_wave6.py`. Wave 7 binaries are generated by `fixtures/generate_wave7.py`. Wave 8 binaries are generated by `fixtures/generate_wave8.py`. Wave 9 binaries are generated by `fixtures/generate_wave9.py`. Wave 10 binaries are generated by `fixtures/generate_wave10.py`. Wave 11 binaries are generated by `fixtures/generate_wave11.py`. Wave 12 binaries are generated by `fixtures/generate_wave12.py`.
+`detect_tests.blood`, `parse_tests.blood`, `view_tests.blood`, `nav_tests.blood`, `highlight_tests.blood`, `office_tests.blood`, `wave3_tests.blood`, `wave4_tests.blood`, `wave5_tests.blood`, `wave6_tests.blood`, `wave7_tests.blood`, `wave8_tests.blood`, `wave9_tests.blood`, `wave10_tests.blood`, `wave11_tests.blood`, `wave12_tests.blood`, `wave13_tests.blood`, and `gui_tests.blood` cover magic/extension detection, parsers, viewers, interactive listing navigation, source highlighting, Wave 2 PDF/DOCX/PPTX viewing, Wave 3 RTF/ODT/ODS/ODP/EPUB viewing, Wave 4 YAML/TOML/XML viewing, Wave 5 INI/SQLite/Parquet viewing, Wave 6 Arrow/Avro/WAV viewing, Wave 7 MP3/FLAC/OGG/Opus viewing, Wave 8 M4A/MP4/MOV viewing, Wave 9 MKV/WebM viewing, Wave 10 tar/gzip/zstd viewing, Wave 11 7z/RAR/xz/bzip2 viewing, Wave 12 SVG/BMP/TIFF/ICO/WebP/AVIF/HEIC viewing, Wave 13 font/ELF/ICS/EML/MBOX/AVI/AAC/hex viewing, and the native GUI layout, launch highlighting, image decode, render timing, and `/proc` telemetry. Sample files live in `fixtures/`. Wave 5 binaries are generated by `fixtures/generate_wave5.py`. Wave 6 binaries are generated by `fixtures/generate_wave6.py`. Wave 7 binaries are generated by `fixtures/generate_wave7.py`. Wave 8 binaries are generated by `fixtures/generate_wave8.py`. Wave 9 binaries are generated by `fixtures/generate_wave9.py`. Wave 10 binaries are generated by `fixtures/generate_wave10.py`. Wave 11 binaries are generated by `fixtures/generate_wave11.py`. Wave 12 binaries are generated by `fixtures/generate_wave12.py`. Wave 13 binaries are generated by `fixtures/generate_wave13.py`.
 
 ## License
 

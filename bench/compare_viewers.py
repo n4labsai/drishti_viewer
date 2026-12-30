@@ -1167,11 +1167,172 @@ def print_wave12(args: argparse.Namespace) -> None:
     run_measure_table(jobs, args.runs)
 
 
+def write_large_wave13(out: Path) -> dict[str, Path]:
+    files = {
+        "ttf": out / "large.ttf",
+        "elf": out / "large.elf",
+        "ics": out / "large.ics",
+        "eml": out / "large.eml",
+        "mbox": out / "large.mbox",
+        "avi": out / "large.avi",
+        "aac": out / "large.aac",
+        "bin": out / "large.bin",
+        "arrow": out / "large_zstd.arrow",
+    }
+    font_src = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+    if font_src.exists():
+        files["ttf"].write_bytes(font_src.read_bytes())
+    else:
+        sample = ROOT / "fixtures" / "sample.ttf"
+        files["ttf"].write_bytes(sample.read_bytes())
+    elf_src = Path("/bin/ls")
+    if elf_src.exists():
+        files["elf"].write_bytes(elf_src.read_bytes())
+    else:
+        files["elf"].write_bytes((ROOT / "fixtures" / "sample.elf").read_bytes())
+    ics = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Drishti//bench//EN"]
+    for i in range(400):
+        ics.extend(
+            [
+                "BEGIN:VEVENT",
+                f"UID:bench-{i}@drishti",
+                "DTSTAMP:20260301T120000Z",
+                f"DTSTART:20260315T{i % 24:02d}0000Z",
+                f"DTEND:20260315T{(i + 1) % 24:02d}0000Z",
+                f"SUMMARY:Bench event {i}",
+                "LOCATION:Lab",
+                "END:VEVENT",
+            ]
+        )
+    ics.append("END:VCALENDAR")
+    files["ics"].write_text("\r\n".join(ics) + "\r\n", encoding="utf-8")
+    body = "Bench body line for Drishti wave 13.\n" * 200
+    files["eml"].write_text(
+        "From: Bench <bench@example.com>\r\n"
+        "To: Reader <reader@example.com>\r\n"
+        "Subject: Wave 13 bench mail\r\n"
+        "Date: Sun, 15 Mar 2026 09:00:00 -0400\r\n"
+        "MIME-Version: 1.0\r\n"
+        "Content-Type: text/plain; charset=utf-8\r\n"
+        "\r\n" + body,
+        encoding="utf-8",
+    )
+    chunks = []
+    for i in range(200):
+        chunks.append(
+            "From bench@example.com Sun Mar 15 09:00:00 2026\n"
+            "From: Bench <bench@example.com>\n"
+            "Subject: Message {i}\n"
+            "Date: Sun, 15 Mar 2026 09:00:00 -0400\n"
+            "\n"
+            "Body {i}\n".format(i=i)
+        )
+    files["mbox"].write_text("".join(chunks), encoding="utf-8")
+    files["bin"].write_bytes(bytes(range(256)) * 400)
+    if tool_exists("ffmpeg"):
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=size=320x240:rate=24:duration=2",
+                "-f", "lavfi", "-i", "sine=f=440:d=2",
+                "-c:v", "mpeg4", "-c:a", "pcm_s16le", str(files["avi"]),
+            ],
+            check=False,
+        )
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "sine=f=440:d=3",
+                "-c:a", "aac", "-f", "adts", str(files["aac"]),
+            ],
+            check=False,
+        )
+    try:
+        import pyarrow as pa
+        import pyarrow.ipc as ipc
+
+        table = pa.table(
+            {
+                "id": pa.array(range(50_000), type=pa.int32()),
+                "name": pa.array([f"row-{i}" for i in range(50_000)]),
+            }
+        )
+        sink = pa.BufferOutputStream()
+        with ipc.new_file(sink, table.schema, options=ipc.IpcWriteOptions(compression="zstd")) as writer:
+            writer.write_table(table)
+        files["arrow"].write_bytes(sink.getvalue().to_pybytes())
+    except Exception as exc:
+        print(f"arrow zstd bench skipped: {exc}", file=sys.stderr)
+    written: dict[str, Path] = {}
+    for key, path in files.items():
+        if path.exists() and path.stat().st_size > 0:
+            written[key] = path
+    return written
+
+
+def print_wave13(args: argparse.Namespace) -> None:
+    files = write_large_wave13(args.out)
+    jobs: list[tuple[str, list[str]]] = []
+    for key, path in files.items():
+        jobs.append((f"drishti large.{key} --no-preview", [str(DRISHTI), "--plain", "--no-preview", str(path)]))
+        jobs.append((f"drishti large.{key}", [str(DRISHTI), "--plain", str(path)]))
+        if key == "ttf":
+            if tool_exists("fc-scan"):
+                jobs.append((f"fc-scan large.{key}", ["fc-scan", str(path)]))
+            if tool_exists("otfinfo"):
+                jobs.append((f"otfinfo -i large.{key}", ["otfinfo", "-i", str(path)]))
+        if key == "elf" and tool_exists("readelf"):
+            jobs.append((f"readelf -h -l -d large.{key}", ["readelf", "-h", "-l", "-d", str(path)]))
+        if key in ("avi", "aac") and tool_exists("ffprobe"):
+            jobs.append((f"ffprobe large.{key}", ["ffprobe", "-hide_banner", str(path)]))
+        if key == "eml":
+            jobs.append(
+                (
+                    "python email large.eml",
+                    [sys.executable, "-c", "import email,sys; m=email.message_from_bytes(open(sys.argv[1],'rb').read()); print(m['subject'])", str(path)],
+                )
+            )
+        if key == "mbox":
+            jobs.append(
+                (
+                    "python mailbox large.mbox",
+                    [sys.executable, "-c", "import mailbox,sys; b=mailbox.mbox(sys.argv[1]); print(len(b))", str(path)],
+                )
+            )
+        if key == "ics":
+            jobs.append(
+                (
+                    "python icalendar large.ics",
+                    [
+                        sys.executable,
+                        "-c",
+                        "import sys\n"
+                        "try:\n"
+                        " import icalendar\n"
+                        "except Exception:\n"
+                        " raise SystemExit(0)\n"
+                        "cal=icalendar.Calendar.from_ical(open(sys.argv[1],'rb').read())\n"
+                        "print(sum(1 for _ in cal.walk('VEVENT')))\n",
+                        str(path),
+                    ],
+                )
+            )
+        if key == "bin" and tool_exists("hexdump"):
+            jobs.append((f"hexdump -C -n 256 large.{key}", ["hexdump", "-C", "-n", "256", str(path)]))
+        elif key == "bin" and tool_exists("od"):
+            jobs.append((f"od -Ax -tx1 -N 256 large.{key}", ["od", "-Ax", "-tx1", "-N", "256", str(path)]))
+    for key, path in files.items():
+        print(f"{key} {path.stat().st_size} bytes")
+    print("| Command | Wall ms | CPU ms | Peak RSS MiB |")
+    print("| --- | --- | --- | --- |")
+    run_measure_table(jobs, args.runs)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--out", type=Path, default=Path("/tmp/drishti-wave5-bench"))
-    parser.add_argument("--wave", choices=["4", "5", "6", "7", "8", "9", "10", "11", "12", "all"], default="all")
+    parser.add_argument("--wave", choices=["4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "all"], default="all")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
@@ -1197,6 +1358,8 @@ def main() -> int:
         print_wave11(args)
     if args.wave in ("12", "all"):
         print_wave12(args)
+    if args.wave in ("13", "all"):
+        print_wave13(args)
     return 0
 
 

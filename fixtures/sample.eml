@@ -1,0 +1,30 @@
+From: Ada Lovelace <ada@example.com>
+To: Alan Turing <alan@example.com>
+Cc: Grace Hopper <grace@example.com>
+Subject: Wave 13 mail
+Date: Sun, 15 Mar 2026 09:00:00 -0400
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="drishti-wave13"
+
+--drishti-wave13
+Content-Type: multipart/alternative; boundary="drishti-alt"
+
+--drishti-alt
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+Hello from Wave 13.=20
+Quoted-printable body with equals=3Dsign.
+--drishti-alt
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+<html><body><p>HTML part shown as text.</p><img src="https://example.com/tracker.png"></body></html>
+--drishti-alt--
+--drishti-wave13
+Content-Type: application/octet-stream; name="notes.bin"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="notes.bin"
+
+RGZpc2h0aSBhdHRhY2htZW50Cg==
+--drishti-wave13--

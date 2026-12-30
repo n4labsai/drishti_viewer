@@ -132,12 +132,22 @@ Wave 11 viewers are written in Blood. 7z decodes encoded headers with the in-tre
 
 Wave 12 viewers are written in Blood. Detection uses magic plus extension fallback. Preview budgets and depth guards stay in place. Truncated or corrupt files print a readable note in the default view and exit 1 with `--all`. TIFF DateTime values are shown as UTC.
 
+### Wave 13
+
+| Format | Status |
+| --- | --- |
+| Fonts (`.ttf`, `.otf`, `.ttc`, `.woff`, `.woff2`) | implemented: table directory, name table, OS/2 metrics, glyph count, cmap coverage, variable axes; WOFF inflate; WOFF2 header plus Brotli note |
+| ELF | implemented: 32/64-bit, endianness, type, machine, entry, program/section headers, interpreter, `DT_NEEDED`, symbols, build-id; never executed |
+| Hex dump | implemented: offset/hex/ASCII fallback for unknown binary files, `-n` limited |
+| iCalendar (`.ics`) | implemented: line unfolding, events/todos table, timezone offsets, UTC display |
+| Email (`.eml`) | implemented: headers, MIME tree, quoted-printable/base64, text/plain body, HTML as text, attachments; no remote fetches |
+| mbox (`.mbox`) | implemented: message index, `-n`/`--all`, `--entry N` |
+| AVI (`.avi`) | implemented: RIFF header, streams, FourCC, dimensions, fps, sample rate, duration, idx1/OpenDML notes, optional ffmpeg storyboard and `--play` |
+| AAC (`.aac`) | implemented: ADTS header, profile, sample rate, channels, bitrate, duration estimate, ID3 skip, optional ffmpeg waveform |
+| Arrow ZSTD bodies | implemented: ZSTD-compressed record batch bodies decode and preview rows |
+
+Wave 13 viewers are written in Blood. Detection uses magic plus extension fallback. Budgets and depth guards stay in place. Truncated or corrupt files print a readable note in the default view and exit 1 with `--all`. Dates are shown as UTC.
+
 ## Upcoming waves
 
-### Media / misc
-
-- fonts
-- ELF
-- ics
-- eml
-- mbox
+Follow-ups that are not part of this roadmap wave: WOFF2 Brotli decode, LZ4 Arrow bodies, and a full TrueType outline rasterizer.

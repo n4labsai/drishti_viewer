@@ -78,6 +78,15 @@ pub fn detect_path(path: str) -> Kind needs { std.sys.Fs } fails { Error } {
     }
     let prefix = read_prefix(path, PREFIX_BYTES)?
     let kind = detect(path, prefix, false)
+    if kind is .Mp3 && starts_with_bytes(prefix, b"ID3") {
+        let skip = w13_id3_size(prefix)
+        if skip > 0 && st.len > skip {
+            let peek = read_span(path, skip, 4)?
+            if looks_adts_prefix(peek) || w13_looks_adts(peek, 0) {
+                return .Aac
+            }
+        }
+    }
     if kind is .Parquet || starts_with_bytes(prefix, b"PAR1") {
         if st.len >= 8 {
             let tail = read_span(path, st.len - 4, 4)?

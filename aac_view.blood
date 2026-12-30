@@ -1,0 +1,183 @@
+namespace drishti
+
+struct AacInfo {
+    profile: str
+    sample_rate: u64
+    channels: u64
+    frames: u64
+    bytes: u64
+    id3: bool
+    truncated: bool
+    notes: Vec<str>
+}
+
+pub fn render_aac_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Host } fails { Error } {
+    let src = aud_src_path(path)?
+    let data = if src.size > MAX_LOAD_BYTES {
+        read_prefix(path, 1_048_576)?
+    } else {
+        read_all(path)?
+    }
+    render_aac_bytes(path, data, opts, mut out)?
+    let cols = if opts.width < 8 { 8 } else { opts.width }
+    aud_preview_wave(path, src, cols, opts, mut out, [])
+}
+
+pub fn render_aac_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let info = aac_empty()
+    let parse_err = ""
+    try {
+        info = aac_parse(path, data)?
+    } catch {
+        Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+            parse_err = detail
+        },
+        Error.Missing { path: missing } => {
+            parse_err = missing
+        }
+    }
+    if !parse_err.is_empty() {
+        if !opts.plain {
+            header_line(mut out, path, .Aac, human_size(data.len()), opts.color)
+        }
+        wave13_soft_fail(path, parse_err, opts, mut out)?
+        return
+    }
+    if !opts.plain {
+        let extra = human_size(data.len())
+        extra.push("  ")
+        extra.push(aac_duration_str(info))
+        header_line(mut out, path, .Aac, extra, opts.color)
+    }
+    out.push_str("format: ADTS AAC\n")
+    out.push_str("profile: ")
+    out.push_str(info.profile)
+    out.push_byte('\n')
+    out.push_str("sample rate: ")
+    out.push_str(push_u64_str(info.sample_rate))
+    out.push_str(" Hz\nchannels: ")
+    out.push_str(push_u64_str(info.channels))
+    out.push_byte('\n')
+    out.push_str("frames: ")
+    out.push_str(push_u64_str(info.frames))
+    out.push_byte('\n')
+    let kbps = aac_bitrate(info)
+    if kbps > 0 {
+        out.push_str("bitrate: ")
+        out.push_str(push_u64_str(kbps))
+        out.push_str(" kbps\n")
+    }
+    out.push_str("duration: ")
+    out.push_str(aac_duration_str(info))
+    out.push_byte('\n')
+    if info.id3 {
+        out.push_str("id3: skipped\n")
+    }
+    for note in info.notes {
+        out.push_str("note: ")
+        out.push_str(note)
+        out.push_byte('\n')
+    }
+    if info.truncated {
+        wave13_soft_fail(path, "truncated AAC", opts, mut out)?
+    }
+}
+
+priv fn aac_empty() -> AacInfo {
+    AacInfo { profile: "", sample_rate: 0, channels: 0, frames: 0, bytes: 0, id3: false, truncated: false, notes: [] }
+}
+
+priv fn aac_parse(path: str, data: [u8]) -> AacInfo fails { Error } {
+    let info = aac_empty()
+    let at = w13_id3_size(data)
+    if at > 0 {
+        info.id3 = true
+    }
+    if at + 7 > data.len() || !w13_looks_adts(data, at) {
+        fail .Malformed { path: path.clone(), detail: "truncated AAC: missing ADTS sync" }
+    }
+    let hdr = aac_header(data, at)
+    info.profile = hdr.0
+    info.sample_rate = hdr.1
+    info.channels = hdr.2
+    let scan = at
+    let frames: u64 = 0
+    while scan + 7 <= data.len() && frames < 200_000 {
+        if !w13_looks_adts(data, scan) {
+            info.truncated = frames == 0
+            if frames == 0 {
+                fail .Malformed { path: path.clone(), detail: "corrupt AAC: lost ADTS sync" }
+            }
+            info.notes.push("stopped after lost ADTS sync")
+            break
+        }
+        let len = aac_frame_len(data, scan)
+        if len < 7 || scan + len > data.len() {
+            info.truncated = true
+            break
+        }
+        frames += 1
+        info.bytes += len
+        scan += len
+    }
+    info.frames = frames
+    if frames == 0 {
+        fail .Malformed { path: path.clone(), detail: "truncated AAC: no complete ADTS frame" }
+    }
+    info
+}
+
+priv fn aac_header(data: [u8], at: u64) -> (str, u64, u64) {
+    let profile_id = ((data[at + 2] >> 6) & 3).to_u64()
+    let freq_id = ((data[at + 2] >> 2) & 15).to_u64()
+    let chan = (((data[at + 2] & 1).to_u64()) << 2) | ((data[at + 3] >> 6).to_u64())
+    (aac_profile_name(profile_id), aac_freq(freq_id), chan)
+}
+
+priv fn aac_frame_len(data: [u8], at: u64) -> u64 {
+    ((data[at + 3].to_u64() & 3) << 11) | (data[at + 4].to_u64() << 3) | ((data[at + 5].to_u64() >> 5) & 7)
+}
+
+priv fn aac_profile_name(n: u64) -> str {
+    match n {
+        0 => "Main",
+        1 => "LC",
+        2 => "SSR",
+        3 => "LTP",
+        _ => "unknown",
+    }
+}
+
+priv fn aac_freq(n: u64) -> u64 {
+    match n {
+        0 => 96000,
+        1 => 88200,
+        2 => 64000,
+        3 => 48000,
+        4 => 44100,
+        5 => 32000,
+        6 => 24000,
+        7 => 22050,
+        8 => 16000,
+        9 => 12000,
+        10 => 11025,
+        11 => 8000,
+        12 => 7350,
+        _ => 0,
+    }
+}
+
+priv fn aac_duration_str(info: AacInfo) -> str {
+    if info.sample_rate == 0 {
+        return "0s"
+    }
+    aud_duration_str(info.frames * 1024, info.sample_rate)
+}
+
+priv fn aac_bitrate(info: AacInfo) -> u64 {
+    if info.sample_rate == 0 || info.frames == 0 {
+        return 0
+    }
+    let samples = info.frames * 1024
+    (info.bytes * 8 * info.sample_rate) / samples / 1000
+}

@@ -18,7 +18,7 @@ pub struct Args {
     plain: bool = false,
     @cli.Command(long: "sheet", help: "Excel or OpenDocument sheet name")
     sheet: str = "",
-    @cli.Command(long: "entry", help: "Inspect a path inside a zip, tar, gzip, zstd, xz, bz2, or stored 7z archive")
+    @cli.Command(long: "entry", help: "Inspect a path inside an archive, or a 1-based mbox message number")
     entry: str = "",
     @cli.Command(long: "detect", help: "Print the detected format and exit")
     detect: bool = false,
@@ -42,7 +42,7 @@ pub struct Args {
     table: str = "",
     @cli.Command(long: "batch", help: "Arrow record batch number to preview")
     batch: u64 = 0,
-    @cli.Command(long: "play", help: "Play a WAV, MP3, FLAC, OGG, Opus, M4A, MP4, MOV, MKV, or WebM file with a system player")
+    @cli.Command(long: "play", help: "Play a WAV, MP3, FLAC, OGG, Opus, M4A, AAC, MP4, MOV, MKV, WebM, or AVI file with a system player")
     play: bool = false,
     @cli.Command(long: "gui", help: "Open the native desktop viewer")
     gui: bool = false,
@@ -90,7 +90,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
 }
 
 fn run() needs { std.sys.Host, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, GuiHost } fails { Error, std.sys.IoError, cli.Usage } {
-    let args = cli.try_parse_env_as<Args>("drishti", "0.10.0")?
+    let args = cli.try_parse_env_as<Args>("drishti", "0.11.0")?
     let fd: i32 = 1
     let tty = std.sys.Stdio.is_tty(fd)
     let opts = options_from(args, tty)
@@ -183,7 +183,7 @@ fn run() needs { std.sys.Host, terminal.HostSys, terminal.TermWakeCtlSys, std.os
                             std.sys.Stdio.write_err_bytes(b"\n")?
                         }
                     } else {
-                        std.sys.Stdio.write_err_bytes(b"drishti: --play is only supported for WAV, MP3, FLAC, OGG, Opus, M4A, MP4, MOV, MKV, and WebM files\n")?
+                        std.sys.Stdio.write_err_bytes(b"drishti: --play is only supported for WAV, MP3, FLAC, OGG, Opus, M4A, AAC, MP4, MOV, MKV, WebM, and AVI files\n")?
                     }
                 }
             }

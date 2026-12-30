@@ -337,7 +337,11 @@ priv fn gui_draw_viewer(s: GuiState, layout: GuiLayout) needs { GuiHost } {
         if (s.doc.kind.is_wave_audio() || s.doc.kind.is_wave_video()) && s.doc.image_w > 0 && s.doc.image_h > 0 {
             gui_draw_wave(s, layout, view_y, view_h)
         } else {
-            gui_draw_lines(s, layout, view_y, view_h)
+            if s.doc.kind is .Font && s.doc.image_w > 0 && s.doc.image_h > 0 {
+                gui_draw_image(s, layout, view_y, view_h)
+            } else {
+                gui_draw_lines(s, layout, view_y, view_h)
+            }
         }
     }
     GuiHost.unclip()

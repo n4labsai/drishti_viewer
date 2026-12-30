@@ -1,0 +1,293 @@
+namespace drishti
+
+struct IcsItem {
+    kind: str
+    summary: str
+    start: str
+    end: str
+    location: str
+    rrule: str
+    tz: str
+}
+
+pub fn render_ics_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let text = ics_unfold(lossy(data))
+    if !text.contains("BEGIN:VCALENDAR") {
+        if !opts.plain {
+            header_line(mut out, path, .Ics, human_size(data.len()), opts.color)
+        }
+        wave13_soft_fail(path, "truncated or corrupt iCalendar: missing BEGIN:VCALENDAR", opts, mut out)?
+        return
+    }
+    let items = ics_parse(text)
+    let truncated = !text.contains("END:VCALENDAR")
+    if !opts.plain {
+        header_line(mut out, path, .Ics, human_size(data.len()), opts.color)
+    }
+    out.push_str("format: iCalendar\n")
+    out.push_str("events/todos: ")
+    out.push_str(push_u64_str(items.len()))
+    out.push_byte('\n')
+    let table = Table.new()
+    table.headers.push("kind")
+    table.headers.push("summary")
+    table.headers.push("start")
+    table.headers.push("end")
+    table.headers.push("location")
+    table.headers.push("rrule")
+    let budget = w13_budget(opts)
+    let i: u64 = 0
+    while i < items.len() {
+        if budget > 0 && i >= budget {
+            table.more = true
+            break
+        }
+        let it = items[i].clone()
+        let row = Vec.new()
+        row.push(it.kind)
+        row.push(it.summary)
+        row.push(it.start)
+        row.push(it.end)
+        row.push(it.location)
+        row.push(it.rrule)
+        table.rows.push(row)
+        i += 1
+    }
+    render_table(table, 0, mut out)
+    if truncated {
+        wave13_soft_fail(path, "truncated iCalendar: missing END:VCALENDAR", opts, mut out)?
+    }
+}
+
+priv fn ics_unfold(src: str) -> str {
+    let lines = src.lines()
+    let out = ""
+    for line in lines {
+        if !out.is_empty() && (line.starts_with(" ") || line.starts_with("\t")) {
+            if line.len() > 0 {
+                out.push(line[1..line.len()])
+            }
+            continue
+        }
+        if !out.is_empty() {
+            out.push("\n")
+        }
+        out.push(line)
+    }
+    out
+}
+
+priv fn ics_parse(text: str) -> Vec<IcsItem> {
+    let items = Vec.new()
+    let lines = text.lines()
+    let cur = ics_empty()
+    let in_item = false
+    for line in lines {
+        if line == "BEGIN:VEVENT" || line == "BEGIN:VTODO" {
+            cur = ics_empty()
+            cur.kind = if line == "BEGIN:VTODO" { "todo" } else { "event" }
+            in_item = true
+            continue
+        }
+        if line == "END:VEVENT" || line == "END:VTODO" {
+            if in_item && items.len() < W13_MAX_EVENTS {
+                items.push(cur.clone())
+            }
+            in_item = false
+            continue
+        }
+        if !in_item {
+            continue
+        }
+        let pair = ics_split(line)
+        let key = pair.0
+        let val = pair.1
+        if key == "SUMMARY" {
+            cur.summary = val.clone()
+        }
+        if key == "DTSTART" {
+            cur.start = ics_when(pair.2, val)
+            cur.tz = pair.2.clone()
+        }
+        if key == "DTEND" || key == "DUE" {
+            cur.end = ics_when(pair.2, val)
+        }
+        if key == "LOCATION" {
+            cur.location = val.clone()
+        }
+        if key == "RRULE" {
+            cur.rrule = val.clone()
+        }
+    }
+    items
+}
+
+priv fn ics_empty() -> IcsItem {
+    IcsItem { kind: "", summary: "", start: "", end: "", location: "", rrule: "", tz: "" }
+}
+
+priv fn ics_split(line: str) -> (str, str, str) {
+    let colon = line.find(":") ?? line.len()
+    if colon >= line.len() {
+        return (line.clone(), "", "")
+    }
+    let left = line[0..colon].clone()
+    let val = line[colon + 1..line.len()].clone()
+    let semi = left.find(";") ?? left.len()
+    let key = if semi < left.len() { left[0..semi].clone() } else { left.clone() }
+    let params = if semi < left.len() { left[semi + 1..left.len()].clone() } else { "" }
+    (std.text.ascii_upper_str(key), val, params)
+}
+
+priv fn ics_when(params: str, raw: str) -> str {
+    let tz = ics_tzid(params)
+    let utc = ics_to_utc(raw, tz)
+    utc
+}
+
+priv fn ics_tzid(params: str) -> str {
+    let key = "TZID="
+    let at = params.find(key) ?? params.len()
+    if at >= params.len() {
+        if params.contains("VALUE=DATE") {
+            return "DATE"
+        }
+        return ""
+    }
+    let rest = params[at + 5..params.len()]
+    let end = rest.find(";") ?? rest.len()
+    rest[0..end].clone()
+}
+
+priv fn ics_to_utc(raw: str, tz: str) -> str {
+    if raw.len() < 8 {
+        return raw.clone()
+    }
+    let year = ics_num(raw, 0, 4)
+    let month = ics_num(raw, 4, 2)
+    let day = ics_num(raw, 6, 2)
+    if raw.len() == 8 || tz == "DATE" {
+        let s = ""
+        s.push_u64(year)
+        s.push("-")
+        ics_pad(mut s, month)
+        s.push("-")
+        ics_pad(mut s, day)
+        s.push(" UTC")
+        return s
+    }
+    if raw.len() < 15 {
+        return raw.clone()
+    }
+    let hour = ics_num(raw, 9, 2)
+    let min = ics_num(raw, 11, 2)
+    let sec = ics_num(raw, 13, 2)
+    let zulu = raw.ends_with("Z")
+    let offset = if zulu { 0 } else { ics_tz_offset(tz, year, month, day) }
+    let unix = ics_unix(year, month, day, hour, min, sec)
+    let adj = if offset >= 0 {
+        if unix >= offset.to_u64() * 60 { unix - offset.to_u64() * 60 } else { 0 }
+    } else {
+        unix + ((0 - offset).to_u64() * 60)
+    }
+    let stamp = w13_unix_utc(adj)
+    if !zulu && !tz.is_empty() && tz != "DATE" {
+        let s = stamp.clone()
+        s.push(" (")
+        s.push(tz)
+        s.push(")")
+        return s
+    }
+    stamp
+}
+
+priv fn ics_tz_offset(tz: str, year: u64, month: u64, day: u64) -> i64 {
+    // Common zones. US daylight time runs from the second Sunday in March
+    // through the first Sunday in November.
+    let dst = ics_us_dst(year, month, day)
+    if tz == "America/New_York" || tz == "US/Eastern" {
+        return if dst { -240 } else { -300 }
+    }
+    if tz == "America/Chicago" {
+        return if dst { -300 } else { -360 }
+    }
+    if tz == "America/Denver" {
+        return if dst { -360 } else { -420 }
+    }
+    if tz == "America/Los_Angeles" || tz == "US/Pacific" {
+        return if dst { -420 } else { -480 }
+    }
+    if tz == "Europe/London" {
+        return 0
+    }
+    if tz == "Europe/Paris" || tz == "Europe/Berlin" {
+        return 60
+    }
+    if tz == "Asia/Kolkata" {
+        return 330
+    }
+    if tz == "UTC" || tz == "GMT" {
+        return 0
+    }
+    0
+}
+
+priv fn ics_us_dst(year: u64, month: u64, day: u64) -> bool {
+    if month < 3 || month > 11 {
+        return false
+    }
+    if month > 3 && month < 11 {
+        return true
+    }
+    if month == 3 {
+        return day >= ics_nth_sunday(year, 3, 2)
+    }
+    day < ics_nth_sunday(year, 11, 1)
+}
+
+priv fn ics_nth_sunday(year: u64, month: u64, nth: u64) -> u64 {
+    let weekday = ics_weekday(year, month, 1)
+    let first = if weekday == 0 { 1 } else { 8 - weekday }
+    first + (nth - 1) * 7
+}
+
+priv fn ics_weekday(year: u64, month: u64, day: u64) -> u64 {
+    // 0 = Sunday. 1970-01-01 was Thursday (4).
+    (ics_days_from_civil(year, month, day) + 4) % 7
+}
+
+priv fn ics_unix(year: u64, month: u64, day: u64, hour: u64, min: u64, sec: u64) -> u64 {
+    let days = ics_days_from_civil(year, month, day)
+    days * 86400 + hour * 3600 + min * 60 + sec
+}
+
+priv fn ics_days_from_civil(year: u64, month: u64, day: u64) -> u64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+
+priv fn ics_num(s: str, at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < n && at + i < s.len() {
+        let b = s.byte(at + i)
+        if b < '0' || b > '9' {
+            break
+        }
+        v = v * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    v
+}
+
+priv fn ics_pad(mut s: str, n: u64) {
+    if n < 10 {
+        s.push("0")
+    }
+    s.push_u64(n)
+}
