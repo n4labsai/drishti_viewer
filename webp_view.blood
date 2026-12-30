@@ -1,0 +1,209 @@
+namespace drishti
+
+const WEBP_MAX_CHUNKS: u64 = 1024
+
+pub struct WebpInfo {
+    pub codec: str
+    pub w: u64
+    pub h: u64
+    pub alpha: bool
+    pub animation: bool
+    pub icc: bool
+    pub exif: bool
+    pub xmp: bool
+    pub chunks: u64
+    pub truncated: bool
+    pub note: str
+}
+
+pub fn render_webp_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let info = webp_empty()
+    let parse_err = ""
+    try {
+        info = webp_parse(path, data)?
+    } catch {
+        Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+            parse_err = detail
+        },
+        Error.Missing { path: missing } => {
+            parse_err = missing
+        }
+    }
+    if !parse_err.is_empty() {
+        if !opts.plain {
+            header_line(mut out, path, .Webp, human_size(data.len()), opts.color)
+        }
+        img12_soft_fail(path, parse_err, opts, mut out)?
+        return
+    }
+    if !opts.plain {
+        let extra = ""
+        extra.push_u64(info.w)
+        extra.push("x")
+        extra.push_u64(info.h)
+        extra.push("  ")
+        extra.push(human_size(data.len()))
+        header_line(mut out, path, .Webp, extra, opts.color)
+    }
+    out.push_str("format: WebP\n")
+    out.push_str("codec: ")
+    out.push_str(info.codec)
+    out.push_byte('\n')
+    out.push_str("dimensions: ")
+    out.push_str(push_u64_str(info.w))
+    out.push_str("x")
+    out.push_str(push_u64_str(info.h))
+    out.push_byte('\n')
+    out.push_str(if info.alpha { "alpha: yes\n" } else { "alpha: no\n" })
+    out.push_str(if info.animation { "animation: yes\n" } else { "animation: no\n" })
+    out.push_str(if info.icc { "icc: yes\n" } else { "icc: no\n" })
+    out.push_str(if info.exif { "exif: yes\n" } else { "exif: no\n" })
+    if info.xmp {
+        out.push_str("xmp: yes\n")
+    }
+    out.push_str("chunks: ")
+    out.push_str(push_u64_str(info.chunks))
+    out.push_byte('\n')
+    if info.truncated || !info.note.is_empty() {
+        let detail = if info.note.is_empty() { "truncated WebP" } else { info.note.clone() }
+        img12_soft_fail(path, detail, opts, mut out)?
+        if opts.all {
+            return
+        }
+    }
+    if !opts.preview {
+        return
+    }
+    let raster = img12_from_decoded(data)
+    if raster.ok {
+        img12_preview(raster, opts, mut out)
+        return
+    }
+    out.push_str("note: native WebP decode failed")
+    if info.codec == "VP8L" {
+        out.push_str(" for VP8L")
+    }
+    out.push_byte('\n')
+    out.push_str("note: install ffmpeg or dwebp for a thumbnail bridge\n")
+}
+
+pub fn webp_parse(path: str, data: [u8]) -> WebpInfo fails { Error } {
+    if data.len() < 16 || !starts_with_bytes(data, b"RIFF") || !bytes_eq_at(data, 8, b"WEBP") {
+        fail .Malformed { path: path.clone(), detail: "not a WebP file: missing RIFF/WEBP signature" }
+    }
+    let riff = img12_u32(data, 4, true)
+    let info = webp_empty()
+    if riff + 8 > data.len() {
+        info.truncated = true
+        info.note = "truncated WebP: RIFF size extends past end of file"
+    }
+    let at: u64 = 12
+    let end = std.num.min(data.len(), riff + 8)
+    while at + 8 <= end {
+        if info.chunks >= WEBP_MAX_CHUNKS {
+            fail .Limit { path: path.clone(), detail: "WebP chunk count exceeds 1024" }
+        }
+        let four = img12_ascii(data, at, 4)
+        let size = img12_u32(data, at + 4, true)
+        let body = at + 8
+        if body + size > data.len() {
+            info.truncated = true
+            info.note = "truncated WebP chunk"
+            break
+        }
+        info.chunks += 1
+        if four == "VP8 " {
+            info.codec = "VP8"
+            webp_vp8_dims(data, body, size, mut info)
+        }
+        if four == "VP8L" {
+            info.codec = "VP8L"
+            webp_vp8l_dims(data, body, size, mut info)
+        }
+        if four == "VP8X" {
+            info.codec = if info.codec.is_empty() { "VP8X" } else { info.codec.clone() }
+            webp_vp8x(data, body, size, mut info)
+        }
+        if four == "ALPH" {
+            info.alpha = true
+        }
+        if four == "ICCP" {
+            info.icc = true
+        }
+        if four == "EXIF" {
+            info.exif = true
+        }
+        if four == "XMP " {
+            info.xmp = true
+        }
+        if four == "ANIM" || four == "ANMF" {
+            info.animation = true
+        }
+        let step = 8 + size + (size % 2)
+        if step < 8 {
+            fail .Malformed { path: path.clone(), detail: "WebP chunk size does not advance" }
+        }
+        at += step
+    }
+    if info.codec.is_empty() {
+        fail .Malformed { path: path.clone(), detail: "WebP has no VP8, VP8L, or VP8X chunk" }
+    }
+    if info.w == 0 || info.h == 0 {
+        fail .Malformed { path: path.clone(), detail: "WebP dimensions are missing" }
+    }
+    info
+}
+
+priv fn webp_empty() -> WebpInfo {
+    WebpInfo { codec: "", w: 0, h: 0, alpha: false, animation: false, icc: false, exif: false, xmp: false, chunks: 0, truncated: false, note: "" }
+}
+
+priv fn webp_vp8_dims(data: [u8], body: u64, size: u64, mut info: WebpInfo) {
+    if size < 10 || body + 10 > data.len() {
+        return
+    }
+    if data[body + 3] != 0x9d || data[body + 4] != 0x01 || data[body + 5] != 0x2a {
+        return
+    }
+    info.w = img12_u16(data, body + 6, true) & 0x3fff
+    info.h = img12_u16(data, body + 8, true) & 0x3fff
+}
+
+priv fn webp_vp8l_dims(data: [u8], body: u64, size: u64, mut info: WebpInfo) {
+    if size < 5 || body + 5 > data.len() {
+        return
+    }
+    if data[body] != 0x2f {
+        return
+    }
+    let bits = img12_u32(data, body + 1, true)
+    info.w = (bits & 0x3fff) + 1
+    info.h = ((bits >> 14) & 0x3fff) + 1
+    if ((bits >> 28) & 1) != 0 {
+        info.alpha = true
+    }
+}
+
+priv fn webp_vp8x(data: [u8], body: u64, size: u64, mut info: WebpInfo) {
+    if size < 10 || body + 10 > data.len() {
+        return
+    }
+    let flags = data[body]
+    if (flags & 0x20) != 0 {
+        info.icc = true
+    }
+    if (flags & 0x10) != 0 {
+        info.alpha = true
+    }
+    if (flags & 0x08) != 0 {
+        info.exif = true
+    }
+    if (flags & 0x04) != 0 {
+        info.xmp = true
+    }
+    if (flags & 0x02) != 0 {
+        info.animation = true
+    }
+    info.w = 1 + (data[body + 4].to_u64() | (data[body + 5].to_u64() << 8) | (data[body + 6].to_u64() << 16))
+    info.h = 1 + (data[body + 7].to_u64() | (data[body + 8].to_u64() << 8) | (data[body + 9].to_u64() << 16))
+}

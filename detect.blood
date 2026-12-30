@@ -47,6 +47,18 @@ priv fn magic_kind(prefix: [u8]) -> Option<Kind> {
     if starts_with_bytes(prefix, b"RIFF") && bytes_eq_at(prefix, 8, b"WEBP") {
         return .Some(.Webp)
     }
+    if looks_bmp(prefix) {
+        return .Some(.Bmp)
+    }
+    if looks_tiff(prefix) {
+        return .Some(.Tiff)
+    }
+    if looks_ico(prefix) {
+        return .Some(.Ico)
+    }
+    if looks_svg(prefix) {
+        return .Some(.Svg)
+    }
     if starts_with_bytes(prefix, b"%PDF") {
         return .Some(.Pdf)
     }
@@ -147,8 +159,11 @@ priv fn ftyp_kind(prefix: [u8]) -> Kind {
     if bytes_eq_at(prefix, 8, b"M4A ") || bytes_eq_at(prefix, 8, b"M4B ") || bytes_eq_at(prefix, 8, b"M4P ") || bytes_eq_at(prefix, 8, b"F4A ") || bytes_eq_at(prefix, 8, b"F4B ") {
         return .M4a
     }
-    if bytes_eq_at(prefix, 8, b"avif") || bytes_eq_at(prefix, 8, b"avis") || bytes_eq_at(prefix, 8, b"heic") || bytes_eq_at(prefix, 8, b"heix") || bytes_eq_at(prefix, 8, b"mif1") || bytes_eq_at(prefix, 8, b"msf1") || bytes_eq_at(prefix, 8, b"miaf") {
-        return .Binary
+    if bytes_eq_at(prefix, 8, b"avif") || bytes_eq_at(prefix, 8, b"avis") {
+        return .Avif
+    }
+    if bytes_eq_at(prefix, 8, b"heic") || bytes_eq_at(prefix, 8, b"heix") || bytes_eq_at(prefix, 8, b"hevc") || bytes_eq_at(prefix, 8, b"hevx") || bytes_eq_at(prefix, 8, b"mif1") || bytes_eq_at(prefix, 8, b"msf1") || bytes_eq_at(prefix, 8, b"miaf") {
+        return .Heic
     }
     if bytes_eq_at(prefix, 8, b"qt  ") {
         return .Mov
@@ -199,7 +214,7 @@ priv fn refine_container(path: str, prefix: [u8], kind: Kind) -> Kind {
         }
         return .Zip
     }
-    if kind is .Mp4 || kind is .Mov || kind is .M4a {
+    if kind is .Mp4 || kind is .Mov || kind is .M4a || kind is .Avif || kind is .Heic {
         return refine_bmff(path, kind)
     }
     if kind is .Mkv || kind is .Webm {
@@ -235,6 +250,12 @@ priv fn refine_bmff(path: str, kind: Kind) -> Kind {
             return .M4a
         }
         return .Mp4
+    }
+    if ext == "avif" || ext == "avs" {
+        return .Avif
+    }
+    if ext == "heic" || ext == "heif" || ext == "hif" {
+        return .Heic
     }
     kind
 }
@@ -292,7 +313,13 @@ priv fn looks_ooxml_xlsx(prefix: [u8]) -> bool {
 
 priv fn sniff_text_kind(prefix: [u8]) -> Option<Kind> {
     let i = skip_text_lead(prefix)
+    if looks_svg_at(prefix, i) {
+        return .Some(.Svg)
+    }
     if looks_xml_decl(prefix, i) {
+        if prefix_has(prefix, "<svg") || prefix_has(prefix, "<SVG") {
+            return .Some(.Svg)
+        }
         return .Some(.Xml)
     }
     if looks_yaml_doc(prefix, i) {
@@ -434,6 +461,17 @@ priv fn kind_from_ext(ext: str) -> Option<Kind> {
         "jpeg" => .Some(.Jpeg),
         "gif" => .Some(.Gif),
         "webp" => .Some(.Webp),
+        "svg" => .Some(.Svg),
+        "bmp" => .Some(.Bmp),
+        "dib" => .Some(.Bmp),
+        "tif" => .Some(.Tiff),
+        "tiff" => .Some(.Tiff),
+        "ico" => .Some(.Ico),
+        "cur" => .Some(.Ico),
+        "avif" => .Some(.Avif),
+        "heic" => .Some(.Heic),
+        "heif" => .Some(.Heic),
+        "hif" => .Some(.Heic),
         "zip" => .Some(.Zip),
         "tar" => .Some(.Tar),
         "gz" => .Some(.Gzip),
@@ -497,6 +535,43 @@ pub fn lang_for_path(path: str) -> str {
 
 priv fn looks_tar_magic(prefix: [u8]) -> bool {
     bytes_eq_at(prefix, 257, b"ustar")
+}
+
+priv fn looks_bmp(prefix: [u8]) -> bool {
+    prefix.len() >= 2 && prefix[0] == 'B' && prefix[1] == 'M'
+}
+
+priv fn looks_tiff(prefix: [u8]) -> bool {
+    if prefix.len() < 4 {
+        return false
+    }
+    if prefix[0] == 'I' && prefix[1] == 'I' && ((prefix[2] == 42 && prefix[3] == 0) || (prefix[2] == 43 && prefix[3] == 0)) {
+        return true
+    }
+    prefix[0] == 'M' && prefix[1] == 'M' && ((prefix[2] == 0 && prefix[3] == 42) || (prefix[2] == 0 && prefix[3] == 43))
+}
+
+priv fn looks_ico(prefix: [u8]) -> bool {
+    if prefix.len() < 6 {
+        return false
+    }
+    if prefix[0] != 0 || prefix[1] != 0 {
+        return false
+    }
+    let kind = prefix[2].to_u64() | (prefix[3].to_u64() << 8)
+    let count = prefix[4].to_u64() | (prefix[5].to_u64() << 8)
+    (kind == 1 || kind == 2) && count >= 1 && count <= 256
+}
+
+priv fn looks_svg(prefix: [u8]) -> bool {
+    looks_svg_at(prefix, skip_text_lead(prefix))
+}
+
+priv fn looks_svg_at(prefix: [u8], i: u64) -> bool {
+    if i + 4 > prefix.len() {
+        return false
+    }
+    prefix[i] == '<' && (prefix[i + 1] == 's' || prefix[i + 1] == 'S') && (prefix[i + 2] == 'v' || prefix[i + 2] == 'V') && (prefix[i + 3] == 'g' || prefix[i + 3] == 'G')
 }
 
 priv fn looks_zstd_skippable(prefix: [u8]) -> bool {

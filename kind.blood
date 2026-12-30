@@ -52,6 +52,12 @@ pub enum Kind {
     Rar
     Xz
     Bz2
+    Svg
+    Bmp
+    Tiff
+    Ico
+    Avif
+    Heic
 }
 
 pub fn Kind.label(k: Kind) -> str {
@@ -104,6 +110,12 @@ pub fn Kind.label(k: Kind) -> str {
         .Rar => "rar",
         .Xz => "xz",
         .Bz2 => "bz2",
+        .Svg => "svg",
+        .Bmp => "bmp",
+        .Tiff => "tiff",
+        .Ico => "ico",
+        .Avif => "avif",
+        .Heic => "heic",
     }
 }
 
@@ -152,6 +164,13 @@ pub fn Kind.is_wave_video(k: Kind) -> bool {
 pub fn Kind.is_image(k: Kind) -> bool {
     match k {
         .Png | .Jpeg | .Gif | .Webp => true,
+        _ => false,
+    }
+}
+
+pub fn Kind.is_wave_image(k: Kind) -> bool {
+    match k {
+        .Svg | .Bmp | .Tiff | .Ico | .Avif | .Heic => true,
         _ => false,
     }
 }

@@ -1,0 +1,779 @@
+namespace drishti
+
+const TIFF_MAX_IFD: u64 = 64
+const TIFF_MAX_TAGS: u64 = 256
+const TIFF_MAX_STRIPS: u64 = 4096
+
+pub struct TiffIfd {
+    pub w: u64
+    pub h: u64
+    pub bits: u64
+    pub compression: u64
+    pub photometric: u64
+    pub samples: u64
+    pub rows_per_strip: u64
+    pub planar: u64
+    pub predictor: u64
+    pub strip_off: Vec<u64>
+    pub strip_cnt: Vec<u64>
+    pub tiled: bool
+    pub exif_off: u64
+    pub datetime: str
+    pub make: str
+    pub model: str
+}
+
+pub struct TiffInfo {
+    pub le: bool
+    pub big: bool
+    pub pages: u64
+    pub ifds: Vec<TiffIfd>
+    pub truncated: bool
+    pub note: str
+}
+
+pub fn render_tiff_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let info = tiff_empty()
+    let parse_err = ""
+    try {
+        info = tiff_parse(path, data)?
+    } catch {
+        Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+            parse_err = detail
+        },
+        Error.Missing { path: missing } => {
+            parse_err = missing
+        }
+    }
+    if !parse_err.is_empty() {
+        if !opts.plain {
+            header_line(mut out, path, .Tiff, human_size(data.len()), opts.color)
+        }
+        img12_soft_fail(path, parse_err, opts, mut out)?
+        return
+    }
+    let first = if info.ifds.is_empty() { tiff_empty_ifd() } else { info.ifds[0].clone() }
+    if !opts.plain {
+        let extra = ""
+        extra.push_u64(first.w)
+        extra.push("x")
+        extra.push_u64(first.h)
+        extra.push("  ")
+        extra.push(human_size(data.len()))
+        header_line(mut out, path, .Tiff, extra, opts.color)
+    }
+    out.push_str("format: TIFF\n")
+    out.push_str("byte order: ")
+    out.push_str(if info.le { "II little-endian" } else { "MM big-endian" })
+    out.push_byte('\n')
+    if info.big {
+        out.push_str("variant: BigTIFF\n")
+    } else {
+        out.push_str("variant: classic TIFF\n")
+    }
+    out.push_str("pages: ")
+    out.push_str(push_u64_str(info.pages))
+    out.push_byte('\n')
+    out.push_str("dimensions: ")
+    out.push_str(push_u64_str(first.w))
+    out.push_str("x")
+    out.push_str(push_u64_str(first.h))
+    out.push_byte('\n')
+    out.push_str("compression: ")
+    out.push_str(tiff_comp_name(first.compression))
+    out.push_byte('\n')
+    out.push_str("photometric: ")
+    out.push_str(tiff_photo_name(first.photometric))
+    out.push_byte('\n')
+    out.push_str("bits: ")
+    out.push_str(push_u64_str(first.bits))
+    out.push_str("  samples: ")
+    out.push_str(push_u64_str(first.samples))
+    out.push_byte('\n')
+    if first.tiled {
+        out.push_str("layout: tiled\n")
+    } else {
+        out.push_str("strips: ")
+        out.push_str(push_u64_str(first.strip_off.len()))
+        out.push_byte('\n')
+    }
+    if !first.datetime.is_empty() {
+        out.push_str("datetime: ")
+        out.push_str(tiff_utc_datetime(first.datetime))
+        out.push_byte('\n')
+    }
+    if !first.make.is_empty() {
+        out.push_str("make: ")
+        out.push_str(first.make)
+        out.push_byte('\n')
+    }
+    if !first.model.is_empty() {
+        out.push_str("model: ")
+        out.push_str(first.model)
+        out.push_byte('\n')
+    }
+    if first.exif_off > 0 {
+        tiff_write_exif(path, data, info.le, info.big, first.exif_off, mut out)
+    }
+    if info.pages > 1 {
+        out.push_str("multi-page: yes\n")
+        let i: u64 = 0
+        while i < info.ifds.len() && i < 16 {
+            let p = info.ifds[i].clone()
+            out.push_str("page ")
+            out.push_str(push_u64_str(i + 1))
+            out.push_str(": ")
+            out.push_str(push_u64_str(p.w))
+            out.push_str("x")
+            out.push_str(push_u64_str(p.h))
+            out.push_str("  ")
+            out.push_str(tiff_comp_name(p.compression))
+            out.push_byte('\n')
+            i += 1
+        }
+    }
+    if info.truncated || !info.note.is_empty() {
+        let detail = if info.note.is_empty() { "truncated TIFF" } else { info.note.clone() }
+        img12_soft_fail(path, detail, opts, mut out)?
+        if opts.all {
+            return
+        }
+    }
+    if !opts.preview {
+        return
+    }
+    if first.compression != 1 && first.compression != 5 && first.compression != 8 && first.compression != 32773 && first.compression != 32946 {
+        out.push_str("note: preview decode supports uncompressed, PackBits, LZW, and Deflate; this file uses ")
+        out.push_str(tiff_comp_name(first.compression))
+        out.push_byte('\n')
+        return
+    }
+    let raster = Img12Raster { w: 0, h: 0, pixels: [], ok: false }
+    let dec_err = ""
+    try {
+        raster = tiff_decode_preview(path, data)?
+    } catch {
+        Error.Malformed { detail, .. } | Error.Limit { detail, .. } => {
+            dec_err = detail
+        },
+        Error.Io { detail, .. } => {
+            dec_err = detail
+        },
+        Error.Missing { path: missing } => {
+            dec_err = missing
+        }
+    }
+    if !dec_err.is_empty() {
+        img12_soft_fail(path, dec_err, opts, mut out)?
+        return
+    }
+    img12_preview(raster, opts, mut out)
+}
+
+pub fn tiff_decode_preview(path: str, data: [u8]) -> Img12Raster fails { Error } {
+    let info = tiff_parse(path, data)?
+    if info.ifds.is_empty() {
+        fail .Malformed { path: path.clone(), detail: "TIFF has no image directories" }
+    }
+    tiff_decode_ifd(path, data, info, info.ifds[0].clone())?
+}
+
+priv fn tiff_empty() -> TiffInfo {
+    TiffInfo { le: true, big: false, pages: 0, ifds: [], truncated: false, note: "" }
+}
+
+priv fn tiff_empty_ifd() -> TiffIfd {
+    TiffIfd {
+        w: 0,
+        h: 0,
+        bits: 1,
+        compression: 1,
+        photometric: 1,
+        samples: 1,
+        rows_per_strip: 0,
+        planar: 1,
+        predictor: 1,
+        strip_off: [],
+        strip_cnt: [],
+        tiled: false,
+        exif_off: 0,
+        datetime: "",
+        make: "",
+        model: "",
+    }
+}
+
+pub fn tiff_parse(path: str, data: [u8]) -> TiffInfo fails { Error } {
+    if data.len() < 8 {
+        fail .Malformed { path: path.clone(), detail: "truncated TIFF header" }
+    }
+    let le = data[0] == 'I' && data[1] == 'I'
+    let be = data[0] == 'M' && data[1] == 'M'
+    if !le && !be {
+        fail .Malformed { path: path.clone(), detail: "not a TIFF file: missing II or MM signature" }
+    }
+    let magic = img12_u16(data, 2, le)
+    let big = magic == 43
+    if magic != 42 && magic != 43 {
+        fail .Malformed { path: path.clone(), detail: "TIFF magic is not 42 or 43" }
+    }
+    let info = tiff_empty()
+    info.le = le
+    info.big = big
+    let next = if big {
+        if data.len() < 16 {
+            fail .Malformed { path: path.clone(), detail: "truncated BigTIFF header" }
+        }
+        let off_size = img12_u16(data, 4, le)
+        if off_size != 8 {
+            fail .Malformed { path: path.clone(), detail: "BigTIFF offset size is not 8" }
+        }
+        img12_u64(data, 8, le)
+    } else {
+        img12_u32(data, 4, le)
+    }
+    let seen = Vec.new()
+    while next != 0 {
+        if info.pages >= TIFF_MAX_IFD {
+            fail .Limit { path: path.clone(), detail: "TIFF IFD count exceeds 64" }
+        }
+        if tiff_seen(seen, next) {
+            fail .Malformed { path: path.clone(), detail: "TIFF IFD cycle detected" }
+        }
+        seen.push(next)
+        if next >= data.len() {
+            info.truncated = true
+            info.note = "truncated TIFF: IFD offset is past end of file"
+            break
+        }
+        let parsed = tiff_read_ifd(path, data, le, big, next)?
+        info.ifds.push(parsed.0)
+        next = parsed.1
+        info.pages += 1
+    }
+    if info.pages == 0 {
+        fail .Malformed { path: path.clone(), detail: "TIFF has no IFD" }
+    }
+    info
+}
+
+priv fn tiff_seen(seen: Vec<u64>, off: u64) -> bool {
+    for v in seen {
+        if v == off {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tiff_read_ifd(path: str, data: [u8], le: bool, big: bool, at: u64) -> (TiffIfd, u64) fails { Error } {
+    let count_n: u64 = if big { 8 } else { 2 }
+    if at + count_n > data.len() {
+        fail .Malformed { path: path.clone(), detail: "truncated TIFF IFD count" }
+    }
+    let count = if big { img12_u64(data, at, le) } else { img12_u16(data, at, le) }
+    if count > TIFF_MAX_TAGS {
+        fail .Limit { path: path.clone(), detail: "TIFF tag count exceeds 256" }
+    }
+    let entry: u64 = if big { 20 } else { 12 }
+    let table = at + count_n
+    if table + count * entry + count_n > data.len() {
+        fail .Malformed { path: path.clone(), detail: "truncated TIFF IFD entries" }
+    }
+    let ifd = tiff_empty_ifd()
+    let bits_vals = Vec.new()
+    let i: u64 = 0
+    while i < count {
+        let e = table + i * entry
+        let tag = img12_u16(data, e, le)
+        let typ = img12_u16(data, e + 2, le)
+        let n = if big { img12_u64(data, e + 4, le) } else { img12_u32(data, e + 4, le) }
+        let val_at = e + if big { 12 } else { 8 }
+        if tag == 256 {
+            ifd.w = tiff_scalar(data, le, big, typ, n, val_at)
+        }
+        if tag == 257 {
+            ifd.h = tiff_scalar(data, le, big, typ, n, val_at)
+        }
+        if tag == 258 {
+            bits_vals = tiff_vals(path, data, le, big, typ, n, val_at)?
+            if !bits_vals.is_empty() {
+                ifd.bits = bits_vals[0]
+            }
+        }
+        if tag == 259 {
+            ifd.compression = tiff_scalar(data, le, big, typ, n, val_at)
+        }
+        if tag == 262 {
+            ifd.photometric = tiff_scalar(data, le, big, typ, n, val_at)
+        }
+        if tag == 273 {
+            ifd.strip_off = tiff_vals(path, data, le, big, typ, n, val_at)?
+        }
+        if tag == 277 {
+            ifd.samples = tiff_scalar(data, le, big, typ, n, val_at)
+        }
+        if tag == 278 {
+            ifd.rows_per_strip = tiff_scalar(data, le, big, typ, n, val_at)
+        }
+        if tag == 279 {
+            ifd.strip_cnt = tiff_vals(path, data, le, big, typ, n, val_at)?
+        }
+        if tag == 284 {
+            ifd.planar = tiff_scalar(data, le, big, typ, n, val_at)
+        }
+        if tag == 317 {
+            ifd.predictor = tiff_scalar(data, le, big, typ, n, val_at)
+        }
+        if tag == 322 || tag == 324 {
+            ifd.tiled = true
+        }
+        if tag == 306 {
+            ifd.datetime = tiff_ascii(path, data, le, big, n, val_at)?
+        }
+        if tag == 271 {
+            ifd.make = tiff_ascii(path, data, le, big, n, val_at)?
+        }
+        if tag == 272 {
+            ifd.model = tiff_ascii(path, data, le, big, n, val_at)?
+        }
+        if tag == 34665 {
+            ifd.exif_off = tiff_scalar(data, le, big, typ, n, val_at)
+        }
+        i += 1
+    }
+    if ifd.samples == 0 {
+        ifd.samples = if ifd.photometric == 2 { 3 } else { 1 }
+    }
+    if ifd.rows_per_strip == 0 {
+        ifd.rows_per_strip = ifd.h
+    }
+    if ifd.strip_off.len() > TIFF_MAX_STRIPS {
+        fail .Limit { path: path.clone(), detail: "TIFF strip count exceeds 4096" }
+    }
+    let next_at = table + count * entry
+    let next = if big { img12_u64(data, next_at, le) } else { img12_u32(data, next_at, le) }
+    (ifd, next)
+}
+
+priv fn tiff_type_size(typ: u64) -> u64 {
+    if typ == 1 || typ == 2 || typ == 6 || typ == 7 {
+        return 1
+    }
+    if typ == 3 || typ == 8 {
+        return 2
+    }
+    if typ == 4 || typ == 9 || typ == 11 {
+        return 4
+    }
+    if typ == 5 || typ == 10 || typ == 12 || typ == 16 || typ == 17 || typ == 18 {
+        return 8
+    }
+    1
+}
+
+priv fn tiff_scalar(data: [u8], le: bool, big: bool, typ: u64, n: u64, val_at: u64) -> u64 {
+    if n == 0 {
+        return 0
+    }
+    let size = tiff_type_size(typ)
+    let inline = if big { 8 } else { 4 }
+    let at = if n * size <= inline { val_at } else { if big { img12_u64(data, val_at, le) } else { img12_u32(data, val_at, le) } }
+    tiff_read_num(data, le, typ, at)
+}
+
+priv fn tiff_vals(path: str, data: [u8], le: bool, big: bool, typ: u64, n: u64, val_at: u64) -> Vec<u64> fails { Error } {
+    let out = Vec.new()
+    if n > TIFF_MAX_STRIPS {
+        fail .Limit { path: path.clone(), detail: "TIFF value count exceeds 4096" }
+    }
+    let size = tiff_type_size(typ)
+    let inline = if big { 8 } else { 4 }
+    let at0 = if n * size <= inline { val_at } else { if big { img12_u64(data, val_at, le) } else { img12_u32(data, val_at, le) } }
+    let i: u64 = 0
+    while i < n {
+        out.push(tiff_read_num(data, le, typ, at0 + i * size))
+        i += 1
+    }
+    out
+}
+
+priv fn tiff_read_num(data: [u8], le: bool, typ: u64, at: u64) -> u64 {
+    if typ == 3 || typ == 8 {
+        return img12_u16(data, at, le)
+    }
+    if typ == 16 || typ == 17 || typ == 18 {
+        return img12_u64(data, at, le)
+    }
+    if typ == 1 || typ == 2 || typ == 6 || typ == 7 {
+        if at < data.len() {
+            return data[at].to_u64()
+        }
+        return 0
+    }
+    img12_u32(data, at, le)
+}
+
+priv fn tiff_ascii(path: str, data: [u8], le: bool, big: bool, n: u64, val_at: u64) -> str fails { Error } {
+    if n == 0 {
+        return ""
+    }
+    if n > 1024 {
+        fail .Limit { path: path.clone(), detail: "TIFF ASCII tag exceeds 1024 bytes" }
+    }
+    let inline = if big { 8 } else { 4 }
+    let at = if n <= inline { val_at } else { if big { img12_u64(data, val_at, le) } else { img12_u32(data, val_at, le) } }
+    img12_ascii(data, at, n)
+}
+
+priv fn tiff_comp_name(c: u64) -> str {
+    if c == 1 {
+        return "uncompressed"
+    }
+    if c == 2 {
+        return "CCITT"
+    }
+    if c == 5 {
+        return "LZW"
+    }
+    if c == 6 || c == 7 {
+        return "JPEG"
+    }
+    if c == 8 || c == 32946 {
+        return "Deflate"
+    }
+    if c == 32773 {
+        return "PackBits"
+    }
+    "unknown"
+}
+
+priv fn tiff_photo_name(p: u64) -> str {
+    if p == 0 {
+        return "WhiteIsZero"
+    }
+    if p == 1 {
+        return "BlackIsZero"
+    }
+    if p == 2 {
+        return "RGB"
+    }
+    if p == 3 {
+        return "Palette"
+    }
+    if p == 5 {
+        return "CMYK"
+    }
+    if p == 6 {
+        return "YCbCr"
+    }
+    "unknown"
+}
+
+priv fn tiff_utc_datetime(raw: str) -> str {
+    // EXIF DateTime is "YYYY:MM:DD HH:MM:SS" and is treated as UTC.
+    if raw.len() >= 19 && raw.byte(4) == ':' && raw.byte(7) == ':' {
+        let s = ""
+        s.push(raw[0..4])
+        s.push("-")
+        s.push(raw[5..7])
+        s.push("-")
+        s.push(raw[8..10])
+        s.push(" ")
+        s.push(raw[11..19])
+        s.push(" UTC")
+        return s
+    }
+    raw.clone()
+}
+
+priv fn tiff_write_exif(path: str, data: [u8], le: bool, big: bool, off: u64, mut out: std.bytes.Bytes) {
+    out.push_str("exif: IFD at ")
+    out.push_str(push_u64_str(off))
+    out.push_byte('\n')
+    try {
+        let parsed = tiff_read_ifd(path, data, le, big, off)?
+        if !parsed.0.datetime.is_empty() {
+            out.push_str("exif datetime: ")
+            out.push_str(tiff_utc_datetime(parsed.0.datetime))
+            out.push_byte('\n')
+        }
+        if !parsed.0.make.is_empty() {
+            out.push_str("exif make: ")
+            out.push_str(parsed.0.make)
+            out.push_byte('\n')
+        }
+    } catch {
+        Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+            out.push_str("note: EXIF IFD could not be read\n")
+        },
+        Error.Missing { path: missing } => {
+            out.push_str("note: EXIF IFD could not be read\n")
+            let _ = missing
+        }
+    }
+}
+
+priv fn tiff_decode_ifd(path: str, data: [u8], info: TiffInfo, ifd: TiffIfd) -> Img12Raster fails { Error } {
+    if ifd.tiled {
+        fail .Malformed { path: path.clone(), detail: "tiled TIFF preview is not decoded" }
+    }
+    if ifd.planar != 1 {
+        fail .Malformed { path: path.clone(), detail: "planar TIFF preview is not decoded" }
+    }
+    let raster = img12_alloc(path, ifd.w, ifd.h)?
+    let raw = tiff_read_strips(path, data, ifd)?
+    tiff_paint(path, raw, ifd, mut raster)?
+    let _ = info
+    raster
+}
+
+priv fn tiff_read_strips(path: str, data: [u8], ifd: TiffIfd) -> Vec<u8> fails { Error } {
+    let out = Vec.new()
+    if ifd.strip_off.is_empty() {
+        fail .Malformed { path: path.clone(), detail: "TIFF has no strip offsets" }
+    }
+    let i: u64 = 0
+    while i < ifd.strip_off.len() {
+        let off = ifd.strip_off[i]
+        let cnt = if i < ifd.strip_cnt.len() { ifd.strip_cnt[i] } else { 0 }
+        if off > data.len() || cnt > data.len() || off + cnt > data.len() {
+            fail .Malformed { path: path.clone(), detail: "truncated TIFF strip" }
+        }
+        let chunk = tiff_decode_chunk(path, data[off..off + cnt], ifd.compression)?
+        for b in chunk {
+            out.push(b)
+        }
+        if out.len() > IMG12_MAX_PIXELS * 8 {
+            fail .Limit { path: path.clone(), detail: "TIFF decompressed strips exceed preview budget" }
+        }
+        i += 1
+    }
+    if ifd.predictor == 2 {
+        tiff_undo_predictor(mut out, ifd)
+    }
+    out
+}
+
+priv fn tiff_decode_chunk(path: str, chunk: [u8], compression: u64) -> Vec<u8> fails { Error } {
+    if compression == 1 {
+        let out = Vec.with_capacity(chunk.len())
+        for b in chunk {
+            out.push(b)
+        }
+        return out
+    }
+    if compression == 32773 {
+        return tiff_packbits(path, chunk)?
+    }
+    if compression == 5 {
+        return tiff_lzw(path, chunk)?
+    }
+    if compression == 8 || compression == 32946 {
+        let opts = std.compress.deflate.Options { max_out: 16_777_216, max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS, size_hint: 65536 }
+        try {
+            return std.compress.deflate.inflate_zlib(chunk, opts)?
+        } catch {
+            std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => {
+                try {
+                    return std.compress.deflate.inflate_raw(chunk, 16_777_216)?
+                } catch {
+                    std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => {
+                        fail .Malformed { path: path.clone(), detail: "TIFF Deflate strip could not be inflated" }
+                    }
+                }
+            }
+        }
+    }
+    fail .Malformed { path: path.clone(), detail: "unsupported TIFF compression" }
+}
+
+priv fn tiff_packbits(path: str, chunk: [u8]) -> Vec<u8> fails { Error } {
+    let out = Vec.new()
+    let i: u64 = 0
+    while i < chunk.len() {
+        let n = chunk[i]
+        i += 1
+        if n <= 127 {
+            let count = n.to_u64() + 1
+            let k: u64 = 0
+            while k < count {
+                if i >= chunk.len() {
+                    fail .Malformed { path: path.clone(), detail: "truncated TIFF PackBits literal" }
+                }
+                out.push(chunk[i])
+                i += 1
+                k += 1
+            }
+        } else {
+            if n == 128 {
+                continue
+            }
+            if i >= chunk.len() {
+                fail .Malformed { path: path.clone(), detail: "truncated TIFF PackBits run" }
+            }
+            let count = 257 - n.to_u64()
+            let b = chunk[i]
+            i += 1
+            let k: u64 = 0
+            while k < count {
+                out.push(b)
+                k += 1
+            }
+        }
+        if out.len() > IMG12_MAX_PIXELS * 8 {
+            fail .Limit { path: path.clone(), detail: "TIFF PackBits output exceeds preview budget" }
+        }
+    }
+    out
+}
+
+priv fn tiff_lzw(path: str, chunk: [u8]) -> Vec<u8> fails { Error } {
+    let out = Vec.new()
+    let table = Vec.new()
+    tiff_lzw_reset(mut table)
+    let code_size: u64 = 9
+    let bitbuf: u64 = 0
+    let bits: u64 = 0
+    let at: u64 = 0
+    let prev: i64 = -1
+    let steps: u64 = 0
+    while true {
+        if steps > 8_000_000 {
+            fail .Limit { path: path.clone(), detail: "TIFF LZW stream exceeds step budget" }
+        }
+        steps += 1
+        while bits < code_size {
+            if at >= chunk.len() {
+                return out
+            }
+            bitbuf = (bitbuf << 8) | chunk[at].to_u64()
+            bits += 8
+            at += 1
+        }
+        bits -= code_size
+        let code = (bitbuf >> bits) & ((1 << code_size) - 1)
+        if code == 257 {
+            return out
+        }
+        if code == 256 {
+            table.clear()
+            tiff_lzw_reset(mut table)
+            code_size = 9
+            prev = -1
+            continue
+        }
+        let entry = Vec.new()
+        if code < table.len() {
+            entry = table[code].clone()
+        } else {
+            if prev < 0 || code != table.len() {
+                fail .Malformed { path: path.clone(), detail: "corrupt TIFF LZW code" }
+            }
+            entry = table[prev.to_u64()].clone()
+            if entry.is_empty() {
+                fail .Malformed { path: path.clone(), detail: "corrupt TIFF LZW code" }
+            }
+            entry.push(entry[0])
+        }
+        for b in entry {
+            out.push(b)
+        }
+        if prev >= 0 && table.len() < 4096 {
+            let add = table[prev.to_u64()].clone()
+            if !entry.is_empty() {
+                add.push(entry[0])
+            }
+            table.push(add)
+            if table.len() > ((1 << code_size) - 1) && code_size < 12 {
+                code_size += 1
+            }
+        }
+        prev = code.to_i64()
+        if out.len() > IMG12_MAX_PIXELS * 8 {
+            fail .Limit { path: path.clone(), detail: "TIFF LZW output exceeds preview budget" }
+        }
+    }
+    out
+}
+
+priv fn tiff_lzw_reset(mut table: Vec<Vec<u8>>) {
+    let i: u64 = 0
+    while i < 256 {
+        table.push([i.to_u8()])
+        i += 1
+    }
+    table.push([])
+    table.push([])
+}
+
+priv fn tiff_undo_predictor(mut raw: Vec<u8>, ifd: TiffIfd) {
+    let spp = if ifd.samples == 0 { 1 } else { ifd.samples }
+    let stride = ifd.w * spp
+    if stride == 0 {
+        return
+    }
+    let y: u64 = 0
+    while y < ifd.h {
+        let row = y * stride
+        let x = spp
+        while x < stride {
+            if row + x < raw.len() && row + x >= spp {
+                raw[row + x] = raw[row + x] + raw[row + x - spp]
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn tiff_paint(path: str, raw: [u8], ifd: TiffIfd, mut raster: Img12Raster) fails { Error } {
+    if ifd.bits != 8 && ifd.bits != 1 && ifd.bits != 16 {
+        fail .Malformed { path: path.clone(), detail: "TIFF preview supports 1, 8, and 16-bit samples" }
+    }
+    let y: u64 = 0
+    while y < ifd.h {
+        let x: u64 = 0
+        while x < ifd.w {
+            let c = tiff_sample(raw, ifd, x, y)
+            img12_put(mut raster, x, y, c.0, c.1, c.2, 255)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn tiff_sample(raw: [u8], ifd: TiffIfd, x: u64, y: u64) -> (u8, u8, u8) {
+    if ifd.photometric == 2 && ifd.bits == 8 && ifd.samples >= 3 {
+        let i = (y * ifd.w + x) * ifd.samples
+        if i + 2 >= raw.len() {
+            return (0, 0, 0)
+        }
+        return (raw[i], raw[i + 1], raw[i + 2])
+    }
+    if ifd.bits == 8 {
+        let i = y * ifd.w + x
+        if i >= raw.len() {
+            return (0, 0, 0)
+        }
+        let v = raw[i]
+        if ifd.photometric == 0 {
+            return (255 - v, 255 - v, 255 - v)
+        }
+        return (v, v, v)
+    }
+    if ifd.bits == 1 {
+        let i = y * ((ifd.w + 7) / 8) + x / 8
+        if i >= raw.len() {
+            return (0, 0, 0)
+        }
+        let bit = (7 - (x % 8)).to_u8()
+        let on = ((raw[i] >> bit) & 1) != 0
+        let white = if ifd.photometric == 0 { on } else { !on }
+        if white {
+            return (255, 255, 255)
+        }
+        return (0, 0, 0)
+    }
+    (0, 0, 0)
+}
