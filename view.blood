@@ -63,6 +63,14 @@ pub fn render_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { s
         render_mov_path(path, opts, mut out)?
         return
     }
+    if kind is .Mkv {
+        render_mkv_path(path, opts, mut out)?
+        return
+    }
+    if kind is .Webm {
+        render_webm_path(path, opts, mut out)?
+        return
+    }
     let data = read_all(path)?
     render_bytes(path, data, kind, opts, mut out)?
 }
@@ -89,6 +97,8 @@ pub fn render_bytes(path: str, data: [u8], kind: Kind, opts: Options, mut out: s
         .M4a => render_m4a_bytes(path, data, opts, mut out)?,
         .Mp4 => render_mp4_bytes(path, data, opts, mut out)?,
         .Mov => render_mov_bytes(path, data, opts, mut out)?,
+        .Mkv => render_mkv_bytes(path, data, opts, mut out)?,
+        .Webm => render_webm_bytes(path, data, opts, mut out)?,
         .Xlsx => render_xlsx_bytes(path, data, opts, mut out)?,
         .Docx => render_docx_bytes(path, data, opts, mut out)?,
         .Pdf => render_pdf_bytes(path, data, opts, mut out)?,

@@ -1,0 +1,431 @@
+namespace drishti
+
+const MKV_STORY_FRAMES: u64 = 6
+const MKV_THUMB_W: u64 = 48
+const MKV_THUMB_H: u64 = 27
+const MKV_THUMB_BYTES: u64 = 48 * 27 * 3
+const MKV_STORY_CAP: u64 = 65_536
+
+pub fn render_mkv_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Host } fails { Error } {
+    let src = aud_src_path(path)?
+    let info = parse_mkv(src)?
+    render_mkv_src(src, info, .Mkv, opts, mut out)
+    mkv_preview(path, src, info, opts, mut out)
+}
+
+pub fn render_webm_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Host } fails { Error } {
+    let src = aud_src_path(path)?
+    let info = parse_mkv(src)?
+    render_mkv_src(src, info, .Webm, opts, mut out)
+    mkv_preview(path, src, info, opts, mut out)
+}
+
+pub fn render_mkv_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let src = aud_src_bytes(path, data)
+    let info = parse_mkv(src)?
+    render_mkv_src(src, info, .Mkv, opts, mut out)
+    if opts.preview {
+        out.push_str("note: preview needs a file path and ffmpeg for MKV\n")
+    }
+}
+
+pub fn render_webm_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let src = aud_src_bytes(path, data)
+    let info = parse_mkv(src)?
+    render_mkv_src(src, info, .Webm, opts, mut out)
+    if opts.preview {
+        out.push_str("note: preview needs a file path and ffmpeg for WebM\n")
+    }
+}
+
+priv fn render_mkv_src(src: AudSrc, info: MkvInfo, kind: Kind, opts: Options, mut out: std.bytes.Bytes) {
+    if !opts.plain {
+        let extra = human_size(src.size)
+        extra.push("  ")
+        extra.push(mkv_duration_str(info))
+        header_line(mut out, src.path, kind, extra, opts.color)
+    }
+    if info.doctype == "webm" || kind is .Webm {
+        out.push_str("format: WebM / EBML\n")
+    } else {
+        out.push_str("format: Matroska / EBML\n")
+    }
+    out.push_str("doctype: ")
+    out.push_str(info.doctype)
+    out.push_byte('\n')
+    if info.doctype_version > 0 {
+        out.push_str("doctype version: ")
+        out.push_str(push_u64_str(info.doctype_version))
+        out.push_byte('\n')
+    }
+    out.push_str("duration: ")
+    out.push_str(mkv_duration_str(info))
+    out.push_byte('\n')
+    out.push_str("timestamp scale: ")
+    out.push_str(push_u64_str(info.timestamp_scale))
+    out.push_byte('\n')
+    if !info.title.is_empty() {
+        out.push_str("title: ")
+        out.push_str(info.title)
+        out.push_byte('\n')
+    }
+    if !info.muxing_app.is_empty() {
+        out.push_str("muxing app: ")
+        out.push_str(info.muxing_app)
+        out.push_byte('\n')
+    }
+    if !info.writing_app.is_empty() {
+        out.push_str("writing app: ")
+        out.push_str(info.writing_app)
+        out.push_byte('\n')
+    }
+    if info.has_date {
+        out.push_str("date: ")
+        out.push_str(mkv_date_str(info.date_utc))
+        out.push_byte('\n')
+    }
+    let kbps = mkv_bitrate_kbps(src.size, info)
+    if kbps > 0 {
+        out.push_str("bitrate: ")
+        out.push_str(push_u64_str(kbps))
+        out.push_str(" kbps\n")
+    }
+    out.push_str("tracks: ")
+    out.push_str(push_u64_str(info.tracks.len()))
+    out.push_byte('\n')
+    mkv_write_tracks(info, mut out)
+    mkv_write_tags(info, mut out)
+}
+
+priv fn mkv_write_tracks(info: MkvInfo, mut out: std.bytes.Bytes) {
+    if info.tracks.is_empty() {
+        return
+    }
+    out.push_str("track  type  codec  detail\n")
+    for t in info.tracks {
+        out.push_str(push_u64_str(t.number))
+        out.push_str("  ")
+        out.push_str(mkv_track_kind(t.kind))
+        out.push_str("  ")
+        out.push_str(mkv_codec_name(t.codec))
+        out.push_str("  ")
+        if t.kind == 1 {
+            out.push_str(push_u64_str(t.width))
+            out.push_byte('x')
+            out.push_str(push_u64_str(t.height))
+            if t.display_w > 0 && t.display_h > 0 && (t.display_w != t.width || t.display_h != t.height) {
+                out.push_str("  display=")
+                out.push_str(push_u64_str(t.display_w))
+                out.push_byte('x')
+                out.push_str(push_u64_str(t.display_h))
+            }
+            if t.fps_milli > 0 {
+                out.push_str("  ")
+                out.push_str(push_u64_str(t.fps_milli / 1000))
+                out.push_byte('.')
+                let frac = t.fps_milli % 1000
+                if frac < 100 {
+                    out.push_byte('0')
+                }
+                if frac < 10 {
+                    out.push_byte('0')
+                }
+                out.push_str(push_u64_str(frac))
+                out.push_str(" fps")
+            }
+        } else {
+            if t.kind == 2 {
+                if t.sample_rate > 0 {
+                    out.push_str(push_u64_str(t.sample_rate))
+                    out.push_str(" Hz")
+                }
+                if t.channels > 0 {
+                    out.push_str("  ")
+                    out.push_str(push_u64_str(t.channels))
+                    out.push_str(" ch")
+                }
+                if t.bit_depth > 0 {
+                    out.push_str("  ")
+                    out.push_str(push_u64_str(t.bit_depth))
+                    out.push_str("-bit")
+                }
+            }
+        }
+        if !t.language.is_empty() {
+            out.push_str("  lang=")
+            out.push_str(t.language)
+        }
+        if !t.name.is_empty() {
+            out.push_str("  ")
+            out.push_str(t.name)
+        }
+        if t.default {
+            out.push_str("  default")
+        }
+        if t.forced {
+            out.push_str("  forced")
+        }
+        out.push_byte('\n')
+    }
+}
+
+priv fn mkv_write_tags(info: MkvInfo, mut out: std.bytes.Bytes) {
+    for tag in info.tags {
+        out.push_str("tag: ")
+        out.push_str(tag)
+        out.push_byte('\n')
+    }
+    if !info.chapters.is_empty() {
+        out.push_str("chapters: ")
+        out.push_str(push_u64_str(info.chapters.len()))
+        out.push_byte('\n')
+        for ch in info.chapters {
+            out.push_str("chapter: ")
+            out.push_str(ch)
+            out.push_byte('\n')
+        }
+    }
+    for att in info.attachments {
+        out.push_str("attachment: ")
+        out.push_str(att.name)
+        out.push_str("  ")
+        out.push_str(att.mime)
+        out.push_str("  ")
+        out.push_str(human_size(att.size))
+        out.push_byte('\n')
+    }
+    if info.cues > 0 {
+        out.push_str("cues: ")
+        out.push_str(push_u64_str(info.cues))
+        out.push_byte('\n')
+    }
+    if info.clusters > 0 {
+        out.push_str("clusters: ")
+        out.push_str(push_u64_str(info.clusters))
+        if info.has_first_cluster {
+            out.push_str("  first timestamp=")
+            out.push_str(push_u64_str(info.first_cluster_ts))
+        }
+        out.push_byte('\n')
+    }
+    for note in info.notes {
+        out.push_str("note: ")
+        out.push_str(note)
+        out.push_byte('\n')
+    }
+}
+
+priv fn mkv_preview(path: str, src: AudSrc, info: MkvInfo, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Host } {
+    if !opts.preview {
+        return
+    }
+    if info.audio_only || !mkv_has_video(info) {
+        let cols = if opts.width < 8 { 8 } else { opts.width }
+        aud_preview_wave(path, src, cols, opts, mut out, [])
+        return
+    }
+    mkv_preview_story(path, src, info, opts, mut out)
+}
+
+priv fn mkv_preview_story(path: str, src: AudSrc, info: MkvInfo, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Host } {
+    if src.use_mem {
+        out.push_str("note: storyboard preview needs a file path and ffmpeg\n")
+        return
+    }
+    let frames = mkv_ffmpeg_story(path, info, MKV_STORY_FRAMES)
+    if frames.is_empty() {
+        out.push_str("note: no storyboard decoder found (install ffmpeg for MKV/WebM thumbnails)\n")
+        return
+    }
+    out.push_str("storyboard:\n")
+    let i: u64 = 0
+    while i < frames.len() {
+        mkv_write_thumb(frames[i], opts, mut out)
+        i += 1
+    }
+}
+
+pub fn mkv_ffmpeg_story(path: str, info: MkvInfo, count: u64) -> Vec<Vec<u8>> needs { std.sys.Host } {
+    let frames = Vec.new()
+    let n = if count == 0 { 1 } else { std.num.min(count, MKV_STORY_FRAMES) }
+    let duration_ms = if info.duration_ns > 0 { info.duration_ns / 1_000_000 } else { 1000 }
+    let raw = mkv_ffmpeg_strip(path, n, duration_ms)
+    let i: u64 = 0
+    while i < n {
+        let start = i * MKV_THUMB_BYTES
+        if start + MKV_THUMB_BYTES > raw.len() {
+            break
+        }
+        frames.push(aud_slice(raw, start, MKV_THUMB_BYTES))
+        i += 1
+    }
+    frames
+}
+
+priv fn mkv_ffmpeg_strip(path: str, count: u64, duration_ms: u64) -> Vec<u8> needs { std.sys.Host } {
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.arg(mut cmd, "-nostdin")
+    std.sys.arg(mut cmd, "-hide_banner")
+    std.sys.arg(mut cmd, "-v")
+    std.sys.arg(mut cmd, "error")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, "-vf")
+    std.sys.arg(mut cmd, mkv_story_filter(count, duration_ms))
+    std.sys.arg(mut cmd, "-frames:v")
+    std.sys.arg(mut cmd, push_u64_str(count))
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "rawvideo")
+    std.sys.arg(mut cmd, "-pix_fmt")
+    std.sys.arg(mut cmd, "rgb24")
+    std.sys.arg(mut cmd, "-")
+    std.sys.timeout(mut cmd, 8_000_000_000)
+    try {
+        let got = std.sys.run_bytes(cmd, MKV_STORY_CAP)?
+        if got.spawn is .Some(_) {
+            return []
+        }
+        got.stdout
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+}
+
+priv fn mkv_story_filter(count: u64, duration_ms: u64) -> str {
+    let fps_milli = if duration_ms == 0 { 1000 } else { count * 1_000_000 / duration_ms }
+    if fps_milli == 0 {
+        fps_milli = 1
+    }
+    let s = "fps="
+    s.push_u64(fps_milli / 1000)
+    s.push(".")
+    let frac = fps_milli % 1000
+    if frac < 100 {
+        s.push("0")
+    }
+    if frac < 10 {
+        s.push("0")
+    }
+    s.push_u64(frac)
+    s.push(",scale=48:27")
+    s
+}
+
+priv fn mkv_write_thumb(rgb: Vec<u8>, opts: Options, mut out: std.bytes.Bytes) {
+    let glyphs = " .:-=+*#%@"
+    let y: u64 = 0
+    while y < MKV_THUMB_H {
+        let x: u64 = 0
+        while x < MKV_THUMB_W {
+            let at = (y * MKV_THUMB_W + x) * 3
+            let lum = if at + 2 < rgb.len() {
+                (rgb[at].to_u64() * 3 + rgb[at + 1].to_u64() * 6 + rgb[at + 2].to_u64()) / 10
+            } else {
+                0
+            }
+            let idx = lum * (glyphs.len() - 1) / 255
+            if opts.color {
+                mkv_ansi_pixel(rgb, at, mut out)
+                out.push_byte(glyphs.byte(idx))
+                out.push_byte(27)
+                out.push_str("[0m")
+            } else {
+                out.push_byte(glyphs.byte(idx))
+            }
+            x += 1
+        }
+        out.push_byte('\n')
+        y += 1
+    }
+}
+
+priv fn mkv_ansi_pixel(rgb: Vec<u8>, at: u64, mut out: std.bytes.Bytes) {
+    out.push_byte(27)
+    out.push_str("[38;2;")
+    let r = if at < rgb.len() { rgb[at].to_u64() } else { 0 }
+    let g = if at + 1 < rgb.len() { rgb[at + 1].to_u64() } else { 0 }
+    let b = if at + 2 < rgb.len() { rgb[at + 2].to_u64() } else { 0 }
+    out.push_u64(r)
+    out.push_byte(';')
+    out.push_u64(g)
+    out.push_byte(';')
+    out.push_u64(b)
+    out.push_byte('m')
+}
+
+pub fn mkv_gui_raster(path: str, width: u64, height: u64) -> (u32, u32, Vec<u8>) needs { std.sys.Fs, std.sys.Host } fails { Error } {
+    let src = aud_src_path(path)?
+    let info = parse_mkv(src)?
+    if info.audio_only || !mkv_has_video(info) {
+        let pcm = aud_ffmpeg_pcm(path)
+        let peaks = aud_peaks_from_pcm16(pcm, width)
+        return aud_raster(peaks, width, height)
+    }
+    let frames = mkv_ffmpeg_story(path, info, MKV_STORY_FRAMES)
+    mkv_story_raster(frames, width, height)
+}
+
+priv fn mkv_story_raster(frames: Vec<Vec<u8>>, width: u64, height: u64) -> (u32, u32, Vec<u8>) {
+    let n = if frames.is_empty() { 1 } else { frames.len() }
+    let tw = MKV_THUMB_W
+    let th = MKV_THUMB_H
+    let w = std.num.max(width, tw * n)
+    let h = std.num.max(height, th)
+    let pixels: Vec<u8> = Vec.with_capacity(w * h * 4)
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            pixels.push(0x0d)
+            pixels.push(0x11)
+            pixels.push(0x17)
+            pixels.push(0xff)
+            x += 1
+        }
+        y += 1
+    }
+    let i: u64 = 0
+    while i < frames.len() {
+        let rgb = frames[i].clone()
+        let ox = i * tw
+        let yy: u64 = 0
+        while yy < th && yy < h {
+            let xx: u64 = 0
+            while xx < tw && ox + xx < w {
+                let src = (yy * tw + xx) * 3
+                let dst = (yy * w + ox + xx) * 4
+                if src + 2 < rgb.len() && dst + 3 < pixels.len() {
+                    pixels[dst] = rgb[src]
+                    pixels[dst + 1] = rgb[src + 1]
+                    pixels[dst + 2] = rgb[src + 2]
+                    pixels[dst + 3] = 0xff
+                }
+                xx += 1
+            }
+            yy += 1
+        }
+        i += 1
+    }
+    (w.to_u32(), h.to_u32(), pixels)
+}
+
+pub fn mkv_play_file(path: str, audio_only: bool) -> str needs { std.sys.Host } {
+    if audio_only {
+        return audio_play_file(path)
+    }
+    video_play_file(path)
+}
+
+pub fn mkv_play_from_path(path: str) -> str needs { std.sys.Fs, std.sys.Host } {
+    let ext = extension_lower(path)
+    if ext == "mka" || ext == "weba" {
+        return audio_play_file(path)
+    }
+    try {
+        let src = aud_src_path(path)?
+        let info = parse_mkv(src)?
+        mkv_play_file(path, info.audio_only || !mkv_has_video(info))
+    } catch {
+        Error.Malformed { .. } | Error.Limit { .. } | Error.Io { .. } | Error.Missing { .. } => video_play_file(path)
+    }
+}

@@ -87,6 +87,11 @@ pub fn gui_badge_for_path(path: str, kind: Kind, is_dir: bool) -> str {
         "mp4" => "MP4",
         "m4v" => "MP4",
         "mov" => "MOV",
+        "mkv" => "MKV",
+        "mka" => "MKA",
+        "mk3d" => "MKV",
+        "webm" => "WEBM",
+        "weba" => "WEBA",
         "xsd" => "XML",
         "xsl" => "XML",
         "xslt" => "XML",
@@ -140,6 +145,8 @@ pub fn gui_badge(kind: Kind, is_dir: bool) -> str {
         .M4a => "M4A",
         .Mp4 => "MP4",
         .Mov => "MOV",
+        .Mkv => "MKV",
+        .Webm => "WEBM",
     }
 }
 
@@ -458,6 +465,21 @@ priv fn gui_read_doc(path: str, part: u64) -> GuiDoc needs { std.sys.Fs, std.sys
     if kind is .Mp3 || kind is .Flac || kind is .Ogg || kind is .Opus || kind is .M4a {
         try {
             let raster = audio_gui_raster(path, kind, 320, 96)?
+            doc.image_w = raster.0
+            doc.image_h = raster.1
+            doc.pixels = raster.2
+        } catch {
+            Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                doc.error = detail
+            },
+            Error.Missing { path: missing } => {
+                doc.error = missing
+            }
+        }
+    }
+    if kind is .Mkv || kind is .Webm {
+        try {
+            let raster = mkv_gui_raster(path, 320, 96)?
             doc.image_w = raster.0
             doc.image_h = raster.1
             doc.pixels = raster.2

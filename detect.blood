@@ -95,10 +95,28 @@ priv fn magic_kind(prefix: [u8]) -> Option<Kind> {
     if looks_qt_atom(prefix) {
         return .Some(.Mov)
     }
+    if starts_with_bytes(prefix, b"\x1a\x45\xdf\xa3") {
+        return .Some(ebml_kind_from_prefix(path_doctype_fallback(prefix), prefix))
+    }
     if starts_with_bytes(prefix, b"RIFF") && bytes_eq_at(prefix, 8, b"AVI ") {
         return .Some(.Video)
     }
     .None
+}
+
+priv fn path_doctype_fallback(prefix: [u8]) -> str {
+    mkv_sniff_doctype(prefix)
+}
+
+priv fn ebml_kind_from_prefix(doctype: str, prefix: [u8]) -> Kind {
+    if doctype == "webm" {
+        return .Webm
+    }
+    if doctype == "matroska" {
+        return .Mkv
+    }
+    let _ = prefix
+    .Mkv
 }
 
 priv fn ftyp_kind(prefix: [u8]) -> Kind {
@@ -162,6 +180,23 @@ priv fn refine_container(path: str, prefix: [u8], kind: Kind) -> Kind {
     }
     if kind is .Mp4 || kind is .Mov || kind is .M4a {
         return refine_bmff(path, kind)
+    }
+    if kind is .Mkv || kind is .Webm {
+        return refine_ebml(path, kind)
+    }
+    kind
+}
+
+priv fn refine_ebml(path: str, kind: Kind) -> Kind {
+    let ext = extension_lower(path)
+    if ext == "webm" || ext == "weba" {
+        return .Webm
+    }
+    if ext == "mkv" || ext == "mka" || ext == "mk3d" {
+        if kind is .Webm {
+            return .Webm
+        }
+        return .Mkv
     }
     kind
 }
@@ -398,8 +433,11 @@ priv fn kind_from_ext(ext: str) -> Option<Kind> {
         "aac" => .Some(.Audio),
         "mp4" => .Some(.Mp4),
         "m4v" => .Some(.Mp4),
-        "webm" => .Some(.Video),
-        "mkv" => .Some(.Video),
+        "webm" => .Some(.Webm),
+        "weba" => .Some(.Webm),
+        "mkv" => .Some(.Mkv),
+        "mka" => .Some(.Mkv),
+        "mk3d" => .Some(.Mkv),
         "mov" => .Some(.Mov),
         "avi" => .Some(.Video),
         _ => .None,

@@ -43,6 +43,8 @@ pub enum Kind {
     M4a
     Mp4
     Mov
+    Mkv
+    Webm
 }
 
 pub fn Kind.label(k: Kind) -> str {
@@ -86,6 +88,8 @@ pub fn Kind.label(k: Kind) -> str {
         .M4a => "m4a",
         .Mp4 => "mp4",
         .Mov => "mov",
+        .Mkv => "mkv",
+        .Webm => "webm",
     }
 }
 
@@ -110,9 +114,16 @@ pub fn Kind.is_bmff(k: Kind) -> bool {
     }
 }
 
+pub fn Kind.is_ebml(k: Kind) -> bool {
+    match k {
+        .Mkv | .Webm => true,
+        _ => false,
+    }
+}
+
 pub fn Kind.is_wave_video(k: Kind) -> bool {
     match k {
-        .Mp4 | .Mov => true,
+        .Mp4 | .Mov | .Mkv | .Webm => true,
         _ => false,
     }
 }
