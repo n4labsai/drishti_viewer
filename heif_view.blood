@@ -1,0 +1,539 @@
+namespace drishti
+
+const HEIF_MAX_ITEMS: u64 = 256
+const HEIF_MAX_PROPS: u64 = 256
+
+pub struct HeifItem {
+    pub id: u64
+    pub kind: str
+    pub name: str
+}
+
+pub struct HeifInfo {
+    pub brand: str
+    pub brands: Vec<str>
+    pub primary: u64
+    pub items: Vec<HeifItem>
+    pub w: u64
+    pub h: u64
+    pub pixi: str
+    pub colr: str
+    pub thumbs: u64
+    pub grids: u64
+    pub exif: u64
+    pub truncated: bool
+    pub note: str
+    pub primary_props: Vec<u64>
+}
+
+pub fn render_heif_path(path: str, kind: Kind, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Host } fails { Error } {
+    let data = read_all(path)?
+    render_heif_bytes(path, data, kind, opts, mut out)?
+    if opts.preview {
+        heif_preview(path, kind, opts, mut out)
+    }
+}
+
+pub fn render_heif_bytes(path: str, data: [u8], kind: Kind, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let info = heif_empty()
+    let parse_err = ""
+    try {
+        info = heif_parse(path, data)?
+    } catch {
+        Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+            parse_err = detail
+        },
+        Error.Missing { path: missing } => {
+            parse_err = missing
+        }
+    }
+    if !parse_err.is_empty() {
+        if !opts.plain {
+            header_line(mut out, path, kind, human_size(data.len()), opts.color)
+        }
+        img12_soft_fail(path, parse_err, opts, mut out)?
+        return
+    }
+    if !opts.plain {
+        let extra = ""
+        if info.w > 0 && info.h > 0 {
+            extra.push_u64(info.w)
+            extra.push("x")
+            extra.push_u64(info.h)
+            extra.push("  ")
+        }
+        extra.push(human_size(data.len()))
+        header_line(mut out, path, kind, extra, opts.color)
+    }
+    out.push_str(if kind is .Avif { "format: AVIF\n" } else { "format: HEIF\n" })
+    if !info.brand.is_empty() {
+        out.push_str("brand: ")
+        out.push_str(info.brand)
+        out.push_byte('\n')
+    }
+    if !info.brands.is_empty() {
+        out.push_str("compatible brands:")
+        for b in info.brands {
+            out.push_str(" ")
+            out.push_str(b)
+        }
+        out.push_byte('\n')
+    }
+    if info.primary > 0 {
+        out.push_str("primary item: ")
+        out.push_str(push_u64_str(info.primary))
+        out.push_byte('\n')
+    }
+    if info.w > 0 && info.h > 0 {
+        out.push_str("dimensions: ")
+        out.push_str(push_u64_str(info.w))
+        out.push_str("x")
+        out.push_str(push_u64_str(info.h))
+        out.push_byte('\n')
+    }
+    if !info.pixi.is_empty() {
+        out.push_str("pixi: ")
+        out.push_str(info.pixi)
+        out.push_byte('\n')
+    }
+    if !info.colr.is_empty() {
+        out.push_str("colr: ")
+        out.push_str(info.colr)
+        out.push_byte('\n')
+    }
+    out.push_str("items: ")
+    out.push_str(push_u64_str(info.items.len()))
+    out.push_byte('\n')
+    let i: u64 = 0
+    while i < info.items.len() && i < 32 {
+        let it = info.items[i].clone()
+        out.push_str("  item ")
+        out.push_str(push_u64_str(it.id))
+        out.push_str("  ")
+        out.push_str(it.kind)
+        if !it.name.is_empty() {
+            out.push_str("  ")
+            out.push_str(it.name)
+        }
+        out.push_byte('\n')
+        i += 1
+    }
+    if info.grids > 0 {
+        out.push_str("grid items: ")
+        out.push_str(push_u64_str(info.grids))
+        out.push_byte('\n')
+    }
+    if info.thumbs > 0 {
+        out.push_str("thumbnail items: ")
+        out.push_str(push_u64_str(info.thumbs))
+        out.push_byte('\n')
+    }
+    if info.exif > 0 {
+        out.push_str("exif items: ")
+        out.push_str(push_u64_str(info.exif))
+        out.push_byte('\n')
+    }
+    if info.truncated || !info.note.is_empty() {
+        let detail = if info.note.is_empty() { "truncated HEIF/AVIF" } else { info.note.clone() }
+        img12_soft_fail(path, detail, opts, mut out)?
+        if opts.all {
+            return
+        }
+    }
+}
+
+priv fn heif_preview(path: str, kind: Kind, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Host } {
+    if path.is_empty() {
+        out.push_str("note: preview needs a file path and ffmpeg or heif-convert\n")
+        return
+    }
+    let raster = img12_bridge_raster(path, kind)
+    if raster.ok {
+        img12_preview(raster, opts, mut out)
+        return
+    }
+    out.push_str("note: no preview decoder found (install ffmpeg or heif-convert for AVIF/HEIC thumbnails)\n")
+}
+
+pub fn heif_parse(path: str, data: [u8]) -> HeifInfo needs { std.sys.Fs } fails { Error } {
+    if data.len() < 16 {
+        fail .Malformed { path: path.clone(), detail: "truncated HEIF/AVIF file" }
+    }
+    let src = aud_src_bytes(path, data)
+    let info = heif_empty()
+    let at: u64 = 0
+    let boxes: u64 = 0
+    let found_meta = false
+    while at + 8 <= src.size {
+        if boxes >= 4096 {
+            fail .Limit { path: path.clone(), detail: "HEIF box count exceeds 4096" }
+        }
+        let bx = bmff_read_box(src, at)?
+        boxes += 1
+        if bx.kind == "ftyp" {
+            heif_read_ftyp(src, bx, mut info)?
+        }
+        if bx.kind == "meta" {
+            found_meta = true
+            heif_read_meta(src, bx, mut info)?
+        }
+        if bx.next <= at {
+            fail .Malformed { path: path.clone(), detail: "HEIF box size does not advance" }
+        }
+        at = bx.next
+        if bx.size == 0 {
+            break
+        }
+    }
+    if at < src.size && src.size - at >= 8 {
+        info.truncated = true
+        info.note = "truncated HEIF/AVIF: trailing incomplete box"
+    }
+    if info.brand.is_empty() && !found_meta {
+        fail .Malformed { path: path.clone(), detail: "not a HEIF/AVIF file: no ftyp or meta box" }
+    }
+    if !found_meta {
+        info.truncated = true
+        info.note = "truncated HEIF/AVIF: missing meta box"
+    }
+    info
+}
+
+priv fn heif_empty() -> HeifInfo {
+    HeifInfo { brand: "", brands: [], primary: 0, items: [], w: 0, h: 0, pixi: "", colr: "", thumbs: 0, grids: 0, exif: 0, truncated: false, note: "", primary_props: [] }
+}
+
+priv fn heif_read_ftyp(src: AudSrc, bx: BmffBox, mut info: HeifInfo) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len < 8 {
+        fail .Malformed { path: src.path.clone(), detail: "truncated HEIF ftyp box" }
+    }
+    let take = std.num.min(bx.body_len, 256)
+    let body = aud_read(src, bx.body_at, take)?
+    info.brand = bmff_fourcc(body, 0)
+    let at: u64 = 8
+    while at + 4 <= body.len() {
+        info.brands.push(bmff_fourcc(body, at))
+        at += 4
+        if info.brands.len() >= 32 {
+            break
+        }
+    }
+}
+
+priv fn heif_read_meta(src: AudSrc, bx: BmffBox, mut info: HeifInfo) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len < 4 {
+        fail .Malformed { path: src.path.clone(), detail: "truncated HEIF meta box" }
+    }
+    heif_walk(src, bx.body_at + 4, bx.body_at + bx.body_len, 1, mut info)?
+}
+
+priv fn heif_walk(src: AudSrc, start: u64, end: u64, depth: u64, mut info: HeifInfo) needs { std.sys.Fs } fails { Error } {
+    if depth > 12 {
+        fail .Limit { path: src.path.clone(), detail: "HEIF nesting exceeds depth 12" }
+    }
+    let at = start
+    let boxes: u64 = 0
+    while at + 8 <= end {
+        if boxes >= 4096 {
+            fail .Limit { path: src.path.clone(), detail: "HEIF box count exceeds 4096" }
+        }
+        let bx = bmff_read_box(src, at)?
+        boxes += 1
+        if bx.next > end {
+            fail .Malformed { path: src.path.clone(), detail: "HEIF child box extends past parent" }
+        }
+        if bx.kind == "pitm" {
+            heif_read_pitm(src, bx, mut info)?
+        }
+        if bx.kind == "iinf" {
+            heif_read_iinf(src, bx, mut info)?
+        }
+        if bx.kind == "iprp" {
+            heif_read_iprp(src, bx, depth, mut info)?
+        }
+        if bx.kind == "ipco" {
+            heif_walk_ipco(src, bx.body_at, bx.body_at + bx.body_len, mut info)?
+        }
+        if bx.kind == "ispe" {
+            heif_read_ispe(src, bx, mut info, 0)?
+        }
+        if bx.kind == "pixi" {
+            heif_read_pixi(src, bx, mut info)?
+        }
+        if bx.kind == "colr" {
+            heif_read_colr(src, bx, mut info)?
+        }
+        if bx.kind == "iref" {
+            heif_read_iref(src, bx, mut info)?
+        }
+        if bx.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "HEIF box size does not advance" }
+        }
+        at = bx.next
+        if bx.size == 0 {
+            break
+        }
+    }
+}
+
+priv fn heif_read_pitm(src: AudSrc, bx: BmffBox, mut info: HeifInfo) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len < 6 {
+        return
+    }
+    let body = aud_read(src, bx.body_at, std.num.min(bx.body_len, 8))?
+    let ver = body[0]
+    if ver == 0 {
+        info.primary = img12_u16(body, 4, false)
+    } else {
+        if body.len() >= 8 {
+            info.primary = img12_u32(body, 4, false)
+        }
+    }
+}
+
+priv fn heif_read_iinf(src: AudSrc, bx: BmffBox, mut info: HeifInfo) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len < 6 {
+        fail .Malformed { path: src.path.clone(), detail: "truncated HEIF iinf box" }
+    }
+    let head = aud_read(src, bx.body_at, 6)?
+    let ver = head[0]
+    let count_at = if ver == 0 { 4 } else { 4 }
+    let count = if ver == 0 {
+        img12_u16(head, count_at, false)
+    } else {
+        let wide = aud_read(src, bx.body_at, 8)?
+        img12_u32(wide, 4, false)
+    }
+    if count > HEIF_MAX_ITEMS {
+        fail .Limit { path: src.path.clone(), detail: "HEIF item count exceeds 256" }
+    }
+    let start = bx.body_at + if ver == 0 { 6 } else { 8 }
+    heif_walk_infe(src, start, bx.body_at + bx.body_len, mut info)?
+}
+
+priv fn heif_walk_infe(src: AudSrc, start: u64, end: u64, mut info: HeifInfo) needs { std.sys.Fs } fails { Error } {
+    let at = start
+    while at + 8 <= end {
+        let bx = bmff_read_box(src, at)?
+        if bx.next > end {
+            fail .Malformed { path: src.path.clone(), detail: "HEIF infe extends past iinf" }
+        }
+        if bx.kind == "infe" {
+            heif_read_infe(src, bx, mut info)?
+        }
+        if bx.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "HEIF box size does not advance" }
+        }
+        at = bx.next
+        if info.items.len() >= HEIF_MAX_ITEMS {
+            fail .Limit { path: src.path.clone(), detail: "HEIF item count exceeds 256" }
+        }
+    }
+}
+
+priv fn heif_read_infe(src: AudSrc, bx: BmffBox, mut info: HeifInfo) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len < 8 {
+        return
+    }
+    let take = std.num.min(bx.body_len, 128)
+    let body = aud_read(src, bx.body_at, take)?
+    let ver = body[0]
+    let item = HeifItem { id: 0, kind: "", name: "" }
+    if ver == 2 {
+        if body.len() < 12 {
+            return
+        }
+        item.id = img12_u16(body, 4, false)
+        item.kind = bmff_fourcc(body, 8)
+        if body.len() > 12 {
+            item.name = img12_ascii(body, 12, body.len() - 12)
+        }
+    } else {
+        if ver >= 3 {
+            if body.len() < 14 {
+                return
+            }
+            item.id = img12_u32(body, 4, false)
+            item.kind = bmff_fourcc(body, 10)
+            if body.len() > 14 {
+                item.name = img12_ascii(body, 14, body.len() - 14)
+            }
+        } else {
+            item.id = img12_u16(body, 4, false)
+            item.kind = "mime"
+        }
+    }
+    if item.kind == "grid" {
+        info.grids += 1
+    }
+    if item.kind == "Exif" || item.kind == "exif" {
+        info.exif += 1
+    }
+    info.items.push(item)
+}
+
+priv fn heif_read_iprp(src: AudSrc, bx: BmffBox, depth: u64, mut info: HeifInfo) needs { std.sys.Fs } fails { Error } {
+    let at = bx.body_at
+    let end = bx.body_at + bx.body_len
+    let ipco = BmffBox { at: 0, size: 0, hdr: 0, kind: "", body_at: 0, body_len: 0, next: 0 }
+    let have_ipco = false
+    while at + 8 <= end {
+        let child = bmff_read_box(src, at)?
+        if child.kind == "ipco" {
+            ipco = child.clone()
+            have_ipco = true
+        }
+        if child.kind == "ipma" {
+            heif_read_ipma(src, child, mut info)?
+        }
+        if child.next <= at {
+            break
+        }
+        at = child.next
+    }
+    if have_ipco {
+        heif_walk_ipco(src, ipco.body_at, ipco.body_at + ipco.body_len, mut info)?
+    }
+    let _ = depth
+}
+
+priv fn heif_walk_ipco(src: AudSrc, start: u64, end: u64, mut info: HeifInfo) needs { std.sys.Fs } fails { Error } {
+    let at = start
+    let idx: u64 = 1
+    while at + 8 <= end {
+        let child = bmff_read_box(src, at)?
+        if child.kind == "ispe" {
+            heif_read_ispe(src, child, mut info, idx)?
+        }
+        if child.kind == "pixi" {
+            heif_read_pixi(src, child, mut info)?
+        }
+        if child.kind == "colr" {
+            heif_read_colr(src, child, mut info)?
+        }
+        if child.next <= at {
+            break
+        }
+        at = child.next
+        idx += 1
+        if idx > HEIF_MAX_PROPS {
+            fail .Limit { path: src.path.clone(), detail: "HEIF property count exceeds 256" }
+        }
+    }
+}
+
+priv fn heif_read_ipma(src: AudSrc, bx: BmffBox, mut info: HeifInfo) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len < 8 {
+        return
+    }
+    let take = std.num.min(bx.body_len, 4096)
+    let body = aud_read(src, bx.body_at, take)?
+    let flags = ((body[1].to_u64() << 16) | (body[2].to_u64() << 8) | body[3].to_u64())
+    let wide = (flags & 1) != 0
+    let count = img12_u32(body, 4, false)
+    let at: u64 = 8
+    let i: u64 = 0
+    while i < count && at < body.len() {
+        let item = if body[0] < 1 { img12_u16(body, at, false) } else { img12_u32(body, at, false) }
+        at += if body[0] < 1 { 2 } else { 4 }
+        if at >= body.len() {
+            break
+        }
+        let n = body[at]
+        at += 1
+        let k: u64 = 0
+        while k < n.to_u64() && at < body.len() {
+            let prop = if wide {
+                let v = img12_u16(body, at, false) & 0x7fff
+                at += 2
+                v
+            } else {
+                let v = (body[at] & 0x7f).to_u64()
+                at += 1
+                v
+            }
+            if item == info.primary {
+                info.primary_props.push(prop)
+            }
+            k += 1
+        }
+        i += 1
+        if i > HEIF_MAX_ITEMS {
+            break
+        }
+    }
+}
+
+priv fn heif_read_ispe(src: AudSrc, bx: BmffBox, mut info: HeifInfo, idx: u64) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len < 12 {
+        return
+    }
+    let body = aud_read(src, bx.body_at, 12)?
+    let w = img12_u32(body, 4, false)
+    let h = img12_u32(body, 8, false)
+    if heif_has_prop(info.primary_props, idx) {
+        info.w = w
+        info.h = h
+        return
+    }
+    if info.w == 0 {
+        info.w = w
+        info.h = h
+    }
+}
+
+priv fn heif_has_prop(props: Vec<u64>, idx: u64) -> bool {
+    for p in props {
+        if p == idx {
+            return true
+        }
+    }
+    false
+}
+
+priv fn heif_read_pixi(src: AudSrc, bx: BmffBox, mut info: HeifInfo) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len < 5 {
+        return
+    }
+    let body = aud_read(src, bx.body_at, std.num.min(bx.body_len, 16))?
+    let n = body[4]
+    let s = ""
+    s.push_u64(n.to_u64())
+    s.push(" channels")
+    let i: u64 = 0
+    while i < n.to_u64() && 5 + i < body.len() {
+        s.push(" ")
+        s.push_u64(body[5 + i].to_u64())
+        i += 1
+    }
+    info.pixi = s
+}
+
+priv fn heif_read_colr(src: AudSrc, bx: BmffBox, mut info: HeifInfo) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len < 4 {
+        return
+    }
+    let body = aud_read(src, bx.body_at, std.num.min(bx.body_len, 16))?
+    info.colr = bmff_fourcc(body, 0)
+}
+
+priv fn heif_read_iref(src: AudSrc, bx: BmffBox, mut info: HeifInfo) needs { std.sys.Fs } fails { Error } {
+    if bx.body_len < 4 {
+        return
+    }
+    let at = bx.body_at + 4
+    let end = bx.body_at + bx.body_len
+    while at + 8 <= end {
+        let child = bmff_read_box(src, at)?
+        if child.kind == "thmb" {
+            info.thumbs += 1
+        }
+        if child.kind == "dimg" {
+            info.grids += 1
+        }
+        if child.next <= at {
+            break
+        }
+        at = child.next
+    }
+}

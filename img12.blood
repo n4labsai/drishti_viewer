@@ -1,0 +1,286 @@
+namespace drishti
+
+pub const IMG12_MAX_PIXELS: u64 = 4_000_000
+pub const IMG12_MAX_DIM: u64 = 32_768
+pub const IMG12_THUMB_CAP: u64 = 4_194_304
+
+pub struct Img12Raster {
+    pub w: u64
+    pub h: u64
+    pub pixels: Vec<u8>
+    pub ok: bool
+}
+
+pub fn img12_empty() -> Img12Raster {
+    Img12Raster { w: 0, h: 0, pixels: [], ok: false }
+}
+
+pub fn img12_fail_dims(path: str, w: u64, h: u64) -> Error {
+    if w == 0 || h == 0 {
+        return .Malformed { path: path.clone(), detail: "image dimensions are zero" }
+    }
+    if w > IMG12_MAX_DIM || h > IMG12_MAX_DIM {
+        return .Limit { path: path.clone(), detail: "image dimensions exceed 32768" }
+    }
+    let pixels = w * h
+    if pixels > IMG12_MAX_PIXELS {
+        return .Limit { path: path.clone(), detail: "image exceeds preview pixel limit" }
+    }
+    .Malformed { path: path.clone(), detail: "image dimensions are invalid" }
+}
+
+pub fn img12_ok_dims(w: u64, h: u64) -> bool {
+    if w == 0 || h == 0 {
+        return false
+    }
+    if w > IMG12_MAX_DIM || h > IMG12_MAX_DIM {
+        return false
+    }
+    w * h <= IMG12_MAX_PIXELS
+}
+
+pub fn img12_alloc(path: str, w: u64, h: u64) -> Img12Raster fails { Error } {
+    if !img12_ok_dims(w, h) {
+        fail img12_fail_dims(path, w, h)
+    }
+    let n = w * h * 4
+    Img12Raster { w, h, pixels: Vec.filled(n, 0), ok: true }
+}
+
+pub fn img12_put(mut r: Img12Raster, x: u64, y: u64, red: u8, green: u8, blue: u8, alpha: u8) {
+    if x >= r.w || y >= r.h {
+        return
+    }
+    let i = (y * r.w + x) * 4
+    if i + 3 >= r.pixels.len() {
+        return
+    }
+    r.pixels[i] = red
+    r.pixels[i + 1] = green
+    r.pixels[i + 2] = blue
+    r.pixels[i + 3] = alpha
+}
+
+pub fn img12_image(move r: Img12Raster) -> image.Image {
+    image.Image { w: r.w.to_u32(), h: r.h.to_u32(), pixels: r.pixels }
+}
+
+pub fn img12_preview(r: Img12Raster, opts: Options, mut out: std.bytes.Bytes) {
+    if !r.ok || r.w == 0 || r.h == 0 {
+        return
+    }
+    render_preview(img12_image(r.clone()), opts, mut out)
+}
+
+pub fn img12_u16(data: [u8], at: u64, le: bool) -> u64 {
+    if at + 2 > data.len() {
+        return 0
+    }
+    if le {
+        data[at].to_u64() | (data[at + 1].to_u64() << 8)
+    } else {
+        (data[at].to_u64() << 8) | data[at + 1].to_u64()
+    }
+}
+
+pub fn img12_u32(data: [u8], at: u64, le: bool) -> u64 {
+    if at + 4 > data.len() {
+        return 0
+    }
+    if le {
+        data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16) | (data[at + 3].to_u64() << 24)
+    } else {
+        (data[at].to_u64() << 24) | (data[at + 1].to_u64() << 16) | (data[at + 2].to_u64() << 8) | data[at + 3].to_u64()
+    }
+}
+
+pub fn img12_u64(data: [u8], at: u64, le: bool) -> u64 {
+    if at + 8 > data.len() {
+        return 0
+    }
+    if le {
+        img12_u32(data, at, true) | (img12_u32(data, at + 4, true) << 32)
+    } else {
+        (img12_u32(data, at, false) << 32) | img12_u32(data, at + 4, false)
+    }
+}
+
+pub fn img12_i32(data: [u8], at: u64, le: bool) -> i64 {
+    let v = img12_u32(data, at, le)
+    if v >= 2_147_483_648 {
+        let mag = 4_294_967_296 - v
+        0 - mag.to_i64()
+    } else {
+        v.to_i64()
+    }
+}
+
+pub fn img12_need(path: str, data: [u8], at: u64, n: u64, what: str) fails { Error } {
+    if at > data.len() || data.len() - at < n {
+        fail .Malformed { path: path.clone(), detail: "truncated $what" }
+    }
+}
+
+pub fn img12_soft_fail(path: str, detail: str, opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    if !opts.plain {
+        out.push_str("note: ")
+        out.push_str(detail)
+        out.push_byte('\n')
+    }
+    if opts.all {
+        fail .Malformed { path: path.clone(), detail: detail.clone() }
+    }
+}
+
+pub fn img12_ascii(data: [u8], at: u64, n: u64) -> str {
+    let s = ""
+    let i: u64 = 0
+    while i < n && at + i < data.len() {
+        let b = data[at + i]
+        if b == 0 {
+            break
+        }
+        if b >= 32 && b < 127 {
+            s.push_scalar(b.to_u32())
+        }
+        i += 1
+    }
+    s
+}
+
+pub fn img12_from_decoded(data: [u8]) -> Img12Raster {
+    let img = try {
+        image.decode(data, image.Caps.default())?
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            return img12_empty()
+        }
+    }
+    Img12Raster { w: img.w.to_u64(), h: img.h.to_u64(), pixels: img.pixels, ok: true }
+}
+
+pub fn img12_ffmpeg_png(path: str) -> Vec<u8> needs { std.sys.Host } {
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.arg(mut cmd, "-nostdin")
+    std.sys.arg(mut cmd, "-hide_banner")
+    std.sys.arg(mut cmd, "-v")
+    std.sys.arg(mut cmd, "error")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, "-frames:v")
+    std.sys.arg(mut cmd, "1")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "image2pipe")
+    std.sys.arg(mut cmd, "-vcodec")
+    std.sys.arg(mut cmd, "png")
+    std.sys.arg(mut cmd, "-")
+    std.sys.timeout(mut cmd, 8_000_000_000)
+    try {
+        let got = std.sys.run_bytes(cmd, IMG12_THUMB_CAP)?
+        if got.spawn is .Some(_) {
+            return []
+        }
+        got.stdout
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+}
+
+pub fn img12_tool_png(tool: str, path: str, extra: Vec<str>) -> Vec<u8> needs { std.sys.Host } {
+    let cmd = std.sys.command(tool)
+    for a in extra {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "-")
+    std.sys.timeout(mut cmd, 8_000_000_000)
+    try {
+        let got = std.sys.run_bytes(cmd, IMG12_THUMB_CAP)?
+        if got.spawn is .Some(_) {
+            return []
+        }
+        got.stdout
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+}
+
+pub fn img12_bridge_raster(path: str, kind: Kind) -> Img12Raster needs { std.sys.Fs, std.sys.Host } {
+    let png = img12_ffmpeg_png(path)
+    if png.len() >= 8 {
+        let r = img12_from_decoded(png)
+        if r.ok {
+            return r
+        }
+    }
+    if kind is .Webp {
+        let webp = img12_tool_png("dwebp", path, [])
+        if webp.len() >= 8 {
+            let r = img12_from_decoded(webp)
+            if r.ok {
+                return r
+            }
+        }
+    }
+    if kind is .Heic || kind is .Avif {
+        let heif = img12_heif_png(path)
+        if heif.len() >= 8 {
+            let r = img12_from_decoded(heif)
+            if r.ok {
+                return r
+            }
+        }
+    }
+    img12_empty()
+}
+
+priv fn img12_heif_png(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Host } {
+    let tmp = "/tmp/drishti-heif-preview.png"
+    let cmd = std.sys.command("heif-convert")
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, tmp)
+    std.sys.timeout(mut cmd, 8_000_000_000)
+    try {
+        let got = std.sys.run_bytes(cmd, 65_536)?
+        if got.spawn is .Some(_) {
+            return []
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            return []
+        }
+    }
+    try {
+        std.sys.Fs.read(tmp)?
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+}
+
+pub fn wave12_gui_raster(path: str, kind: Kind) -> Img12Raster needs { std.sys.Fs, std.sys.Host } fails { Error } {
+    let data = read_all(path)?
+    if kind is .Bmp {
+        return bmp_decode(path, data)?
+    }
+    if kind is .Tiff {
+        return tiff_decode_preview(path, data)?
+    }
+    if kind is .Ico {
+        return ico_decode_largest(path, data)?
+    }
+    if kind is .Svg {
+        return svg_raster(path, data)
+    }
+    if kind is .Webp {
+        let native = img12_from_decoded(data)
+        if native.ok {
+            return native
+        }
+        return img12_bridge_raster(path, kind)
+    }
+    if kind is .Avif || kind is .Heic {
+        return img12_bridge_raster(path, kind)
+    }
+    img12_empty()
+}

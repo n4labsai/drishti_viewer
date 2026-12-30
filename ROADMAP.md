@@ -119,14 +119,23 @@ Wave 10 viewers are written in Blood. The tar reader stops at two zero blocks, r
 
 Wave 11 viewers are written in Blood. 7z decodes encoded headers with the in-tree LZMA/LZMA2 decoder. RAR is listing-only; `--entry` prints an unsupported note. xz and bzip2 decompress in Blood and preview text the same way gzip does. Hostile files hit size, depth, and count caps; truncated streams warn in the default view and exit 1 with `--all`.
 
+### Wave 12
+
+| Format | Status |
+| --- | --- |
+| SVG (`.svg`) | implemented: dimensions/viewBox, element counts, title/desc, embedded raster refs, text listing, highlighted source, cheap shape raster; scripts are not executed and external refs are not fetched |
+| BMP (`.bmp`) | implemented: CORE/INFO/V4/V5, 1/4/8/16/24/32-bit, RLE4/RLE8, bitfields, top-down; decoded in Blood |
+| TIFF (`.tif`, `.tiff`) | implemented: II/MM, BigTIFF, IFD walk with cycle guard, dimensions, compression, photometric, EXIF, multi-page count; uncompressed/PackBits/LZW/Deflate preview |
+| ICO / CUR (`.ico`, `.cur`) | implemented: directory of every image with size, bpp, and PNG vs BMP payload; preview of the largest |
+| WebP (`.webp`) | implemented: RIFF chunks, VP8/VP8L/VP8X, dimensions, alpha/animation/ICC/EXIF flags; native Blood decode when the image package succeeds |
+| AVIF / HEIC (`.avif`, `.heic`, `.heif`) | implemented: ISO BMFF brands, meta/iinf/iprp/ispe/pixi/colr, primary/grid/thumbnail/EXIF items; preview via ffmpeg or heif-convert with a note when missing |
+
+Wave 12 viewers are written in Blood. Detection uses magic plus extension fallback. Preview budgets and depth guards stay in place. Truncated or corrupt files print a readable note in the default view and exit 1 with `--all`. TIFF DateTime values are shown as UTC.
+
 ## Upcoming waves
 
 ### Media / misc
 
-- SVG
-- BMP
-- TIFF
-- ICO
 - fonts
 - ELF
 - ics

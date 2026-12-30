@@ -331,7 +331,7 @@ priv fn gui_draw_viewer(s: GuiState, layout: GuiLayout) needs { GuiHost } {
     let view_y = layout.toolbar_h
     let view_h = if layout.body_h > view_y { layout.body_h - view_y } else { 1 }
     GuiHost.clip(layout.viewer_x.to_i32(), view_y.to_i32(), layout.viewer_w.to_i32(), view_h.to_i32())
-    if s.doc.kind.is_image() && s.doc.image_w > 0 && s.doc.image_h > 0 {
+    if (s.doc.kind.is_image() || s.doc.kind.is_wave_image()) && s.doc.image_w > 0 && s.doc.image_h > 0 {
         gui_draw_image(s, layout, view_y, view_h)
     } else {
         if (s.doc.kind.is_wave_audio() || s.doc.kind.is_wave_video()) && s.doc.image_w > 0 && s.doc.image_h > 0 {
@@ -619,7 +619,7 @@ priv fn gui_badge_color(kind: Kind, is_dir: bool, badge: str) -> u32 {
         .Xlsx | .Ods | .Csv | .Tsv => 0x217346,
         .Docx | .Odt | .Rtf | .Markdown | .Epub => 0x2b579a,
         .Pptx | .Odp => 0xc43e1c,
-        .Png | .Jpeg | .Gif | .Webp => 0x6b3fa0,
+        .Png | .Jpeg | .Gif | .Webp | .Svg | .Bmp | .Tiff | .Ico | .Avif | .Heic => 0x6b3fa0,
         .Zip => 0x6d6d6d,
         .Json => 0xb58900,
         .Yaml => 0xcb4b16,

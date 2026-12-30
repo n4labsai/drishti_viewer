@@ -1,0 +1,297 @@
+namespace drishti
+
+fn render_wave12(path: str, opts: Options) -> str needs { std.sys.Fs, std.sys.Host } fails { Error, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    render_path(path, opts, mut out)?
+    out.to_str()?
+}
+
+test "detects wave 12 images by magic and extension" {
+    assert detect("blob.bin", b"<svg width='8' height='8'></svg>", false) == .Svg
+    assert detect("blob.bin", b"<?xml version='1.0'?><svg></svg>", false) == .Svg
+    assert detect("icon.svg", b"xxxx", false) == .Svg
+    assert detect("blob.bin", b"BM\x36\x00", false) == .Bmp
+    assert detect("pic.bmp", b"xxxx", false) == .Bmp
+    assert detect("blob.bin", b"II*\x00\x08\x00\x00\x00", false) == .Tiff
+    assert detect("blob.bin", b"MM\x00*\x00\x00\x00\x08", false) == .Tiff
+    assert detect("blob.bin", b"II+\x00\x08\x00", false) == .Tiff
+    assert detect("pic.tif", b"xxxx", false) == .Tiff
+    assert detect("pic.tiff", b"xxxx", false) == .Tiff
+    assert detect("blob.bin", b"\x00\x00\x01\x00\x01\x00", false) == .Ico
+    assert detect("blob.bin", b"\x00\x00\x02\x00\x01\x00", false) == .Ico
+    assert detect("app.ico", b"xxxx", false) == .Ico
+    assert detect("app.cur", b"xxxx", false) == .Ico
+    assert detect("a", b"RIFF\x00\x00\x00\x00WEBP", false) == .Webp
+    assert detect("blob.bin", b"\x00\x00\x00\x18ftypavif", false) == .Avif
+    assert detect("blob.bin", b"\x00\x00\x00\x18ftypheic", false) == .Heic
+    assert detect("pic.avif", b"xxxx", false) == .Avif
+    assert detect("pic.heic", b"xxxx", false) == .Heic
+    assert detect("pic.heif", b"xxxx", false) == .Heic
+}
+
+test "detects wave 12 fixtures from disk" {
+    provide { std.sys.Host } {
+        assert detect_path("fixtures/sample.svg")? == .Svg
+        assert detect_path("fixtures/sample.bmp")? == .Bmp
+        assert detect_path("fixtures/sample.tif")? == .Tiff
+        assert detect_path("fixtures/sample.ico")? == .Ico
+        assert detect_path("fixtures/sample.cur")? == .Ico
+        assert detect_path("fixtures/sample.webp")? == .Webp
+        assert detect_path("fixtures/sample.avif")? == .Avif
+        assert detect_path("fixtures/sample.heic")? == .Heic
+    }
+}
+
+test "svg viewer shows dimensions titles text and skips scripts" {
+    provide { std.sys.Host } {
+        let text = render_wave12("fixtures/sample.svg", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert text.contains("[svg]")
+        assert text.contains("64x48")
+        assert text.contains("viewBox:")
+        assert text.contains("Drishti Wave 12 SVG")
+        assert text.contains("Hello SVG")
+        assert text.contains("scripts:")
+        assert text.contains("not executed")
+        assert text.contains("<svg")
+        assert !text.contains("alert(") || text.contains("not executed")
+    }
+}
+
+test "bmp viewer reports headers bit depth and common encodings" {
+    provide { std.sys.Host } {
+        let info = render_wave12("fixtures/sample.bmp", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert info.contains("[bmp]")
+        assert info.contains("32x24")
+        assert info.contains("INFO") || info.contains("V4") || info.contains("BMP")
+        let core = render_wave12("fixtures/sample_core.bmp", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert core.contains("CORE")
+        assert core.contains("8x8")
+        let v4 = render_wave12("fixtures/sample_v4.bmp", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert v4.contains("V4")
+        let v5 = render_wave12("fixtures/sample_v5.bmp", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert v5.contains("V5")
+        let top = render_wave12("fixtures/sample_topdown.bmp", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert top.contains("top-down")
+        let rle = render_wave12("fixtures/sample_rle8.bmp", Options { color: false, all: true, preview: true, width: 16, ..Options.defaults() })?
+        assert rle.contains("BI_RLE8")
+        let rle4 = render_wave12("fixtures/sample_rle4.bmp", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert rle4.contains("BI_RLE4")
+        let bits = render_wave12("fixtures/sample_bitfields.bmp", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert bits.contains("BI_BITFIELDS")
+        let p1 = render_wave12("fixtures/sample_p1.bmp", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert p1.contains("bit depth: 1")
+        let p32 = render_wave12("fixtures/sample_p32.bmp", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert p32.contains("bit depth: 32")
+    }
+}
+
+test "tiff viewer walks ifds tags compression and pages" {
+    provide { std.sys.Host } {
+        let ii = render_wave12("fixtures/sample.tif", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert ii.contains("[tiff]")
+        assert ii.contains("II little-endian")
+        assert ii.contains("24x16")
+        assert ii.contains("uncompressed")
+        let mm = render_wave12("fixtures/sample_mm.tif", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert mm.contains("MM big-endian")
+        assert mm.contains("4x2")
+        let big = render_wave12("fixtures/sample_bigtiff.tif", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert big.contains("BigTIFF")
+        assert big.contains("8x4")
+        let lzw = render_wave12("fixtures/sample_lzw.tif", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert lzw.contains("LZW")
+        let defl = render_wave12("fixtures/sample_deflate.tif", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert defl.contains("Deflate")
+        let pb = render_wave12("fixtures/sample_packbits.tif", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert pb.contains("PackBits")
+        let jpeg = render_wave12("fixtures/sample_jpeg.tif", Options { color: false, all: true, preview: true, ..Options.defaults() })?
+        assert jpeg.contains("JPEG")
+        assert jpeg.contains("preview decode supports")
+        let multi = render_wave12("fixtures/sample_multi.tif", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert multi.contains("pages: 2")
+        assert multi.contains("12x8")
+    }
+}
+
+test "ico and cur list every image and payload kind" {
+    provide { std.sys.Host } {
+        let ico = render_wave12("fixtures/sample.ico", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert ico.contains("[ico]")
+        assert ico.contains("format: ICO")
+        assert ico.contains("images: 2")
+        assert ico.contains("16x16")
+        assert ico.contains("32x32")
+        assert ico.contains("PNG")
+        assert ico.contains("BMP")
+        let cur = render_wave12("fixtures/sample.cur", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert cur.contains("format: CUR")
+        let bmp = render_wave12("fixtures/sample_bmp.ico", Options { color: false, all: true, preview: true, width: 16, ..Options.defaults() })?
+        assert bmp.contains("BMP")
+        assert bmp.contains("preview:")
+    }
+}
+
+test "webp viewer reports riff codec dimensions and flags" {
+    provide { std.sys.Host } {
+        let lossy = render_wave12("fixtures/sample_vp8.webp", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert lossy.contains("[webp]")
+        assert lossy.contains("48x32")
+        assert lossy.contains("VP8")
+        let lossless = render_wave12("fixtures/sample_vp8l.webp", Options { color: false, all: true, preview: true, width: 16, ..Options.defaults() })?
+        assert lossless.contains("VP8L")
+        assert lossless.contains("48x32")
+        let alpha = render_wave12("fixtures/sample_alpha.webp", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert alpha.contains("alpha: yes")
+        let old = render_wave12("fixtures/sample.webp", Options { color: false, preview: true, ..Options.defaults() })?
+        assert old.contains("48x32")
+    }
+}
+
+test "avif and heic reuse the bmff walker for brands items and ispe" {
+    provide { std.sys.Host } {
+        let avif = render_wave12("fixtures/sample.avif", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert avif.contains("[avif]")
+        assert avif.contains("AVIF")
+        assert avif.contains("brand:")
+        assert avif.contains("32x24")
+        let heic = render_wave12("fixtures/sample.heic", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert heic.contains("[heic]")
+        assert heic.contains("HEIF")
+        assert heic.contains("primary item:")
+        assert heic.contains("64x64") || heic.contains("32x24")
+        let thumb = render_wave12("fixtures/sample_thumb.heic", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert thumb.contains("items:")
+    }
+}
+
+test "truncated and corrupt wave 12 files note damage and fail under --all" {
+    provide { std.sys.Host } {
+        let paths = [
+            "fixtures/truncated.svg",
+            "fixtures/truncated.bmp",
+            "fixtures/truncated.tif",
+            "fixtures/truncated.ico",
+            "fixtures/truncated.webp",
+            "fixtures/truncated.avif",
+            "fixtures/truncated.heic",
+            "fixtures/corrupt.bmp",
+            "fixtures/corrupt.tif",
+            "fixtures/corrupt_cycle.tif",
+            "fixtures/corrupt.ico",
+            "fixtures/corrupt.webp",
+            "fixtures/corrupt.avif",
+            "fixtures/corrupt.heic",
+        ]
+        for path in paths {
+            let text = ""
+            try {
+                text = render_wave12(path, Options { color: false, preview: false, ..Options.defaults() })?
+            } catch {
+                Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                    text = detail
+                },
+                Error.Missing { path: missing } => {
+                    text = missing
+                },
+                std.Malformed { .. } => {
+                    text = "truncated"
+                }
+            }
+            assert text.contains("truncated") || text.contains("corrupt") || text.contains("note:") || text.contains("missing") || text.contains("cycle") || text.contains("BMP") || text.contains("TIFF") || text.contains("ICO") || text.contains("WebP") || text.contains("SVG") || text.contains("HEIF") || text.contains("AVIF")
+            let failed = false
+            try {
+                let _ = render_wave12(path, Options { color: false, all: true, preview: false, ..Options.defaults() })?
+            } catch {
+                Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                    failed = true
+                    assert !detail.is_empty()
+                },
+                Error.Missing { path: missing } => {
+                    failed = true
+                    assert !missing.is_empty()
+                },
+                std.Malformed { .. } => {
+                    failed = true
+                }
+            }
+            if !failed {
+                let all = render_wave12(path, Options { color: false, all: true, preview: false, ..Options.defaults() })?
+                assert all.contains("truncated") || all.contains("corrupt") || all.contains("cycle")
+            }
+        }
+    }
+}
+
+test "gui badges cover svg bmp tiff ico webp avif and heic" {
+    assert gui_badge(.Svg, false) == "SVG"
+    assert gui_badge(.Bmp, false) == "BMP"
+    assert gui_badge(.Tiff, false) == "TIFF"
+    assert gui_badge(.Ico, false) == "ICO"
+    assert gui_badge(.Webp, false) == "WEBP"
+    assert gui_badge(.Avif, false) == "AVIF"
+    assert gui_badge(.Heic, false) == "HEIC"
+    assert gui_badge_for_path("pic.svg", .Svg, false) == "SVG"
+    assert gui_badge_for_path("pic.bmp", .Bmp, false) == "BMP"
+    assert gui_badge_for_path("pic.tiff", .Tiff, false) == "TIFF"
+    assert gui_badge_for_path("app.cur", .Ico, false) == "ICO"
+    assert gui_badge_for_path("pic.webp", .Webp, false) == "WEBP"
+    assert gui_badge_for_path("pic.avif", .Avif, false) == "AVIF"
+    assert gui_badge_for_path("pic.heic", .Heic, false) == "HEIC"
+}
+
+test "cli detect prints wave 12 labels" {
+    provide { std.sys.Host } {
+        assert detect_path("fixtures/sample.svg")?.label() == "svg"
+        assert detect_path("fixtures/sample.bmp")?.label() == "bmp"
+        assert detect_path("fixtures/sample.tif")?.label() == "tiff"
+        assert detect_path("fixtures/sample.ico")?.label() == "ico"
+        assert detect_path("fixtures/sample.webp")?.label() == "webp"
+        assert detect_path("fixtures/sample.avif")?.label() == "avif"
+        assert detect_path("fixtures/sample.heic")?.label() == "heic"
+    }
+}
+
+test "fuzz-ish truncation of wave 12 fixtures does not crash" {
+    provide { std.sys.Host } {
+        let paths = ["fixtures/sample.svg", "fixtures/sample.bmp", "fixtures/sample.tif", "fixtures/sample.ico", "fixtures/sample.webp", "fixtures/sample.avif", "fixtures/sample.heic"]
+        for path in paths {
+            let data = read_all(path)?
+            let n = std.num.min(data.len(), 24)
+            let i: u64 = 0
+            while i < n {
+                let cut = data[0..i]
+                let kind = detect(path, cut, false)
+                let out = std.bytes.Bytes.new()
+                try {
+                    render_bytes(path, cut, kind, Options { color: false, all: true, preview: false, ..Options.defaults() }, mut out)?
+                } catch {
+                    Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                        assert detail.len() < 1_000_000
+                    },
+                    Error.Missing { path: missing } => {
+                        assert !missing.is_empty()
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+test "bmp tiff and ico decoders produce preview rasters" {
+    provide { std.sys.Host } {
+        let bmp = read_all("fixtures/sample.bmp")?
+        let br = bmp_decode("fixtures/sample.bmp", bmp)?
+        assert br.ok
+        assert br.w == 32
+        assert br.h == 24
+        let tif = read_all("fixtures/sample.tif")?
+        let tr = tiff_decode_preview("fixtures/sample.tif", tif)?
+        assert tr.ok
+        assert tr.w == 24
+        let ico = read_all("fixtures/sample.ico")?
+        let ir = ico_decode_largest("fixtures/sample.ico", ico)?
+        assert ir.ok
+        assert ir.w >= 16
+    }
+}

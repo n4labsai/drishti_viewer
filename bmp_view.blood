@@ -1,0 +1,441 @@
+namespace drishti
+
+pub struct BmpInfo {
+    pub header: str
+    pub dib: u64
+    pub w: u64
+    pub h: u64
+    pub bits: u64
+    pub compression: u64
+    pub top_down: bool
+    pub palette: u64
+    pub offset: u64
+    pub truncated: bool
+    pub note: str
+}
+
+pub fn render_bmp_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let info = BmpInfo { header: "", dib: 0, w: 0, h: 0, bits: 0, compression: 0, top_down: false, palette: 0, offset: 0, truncated: false, note: "" }
+    let parse_err = ""
+    try {
+        info = bmp_parse(path, data)?
+    } catch {
+        Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+            parse_err = detail
+        },
+        Error.Missing { path: missing } => {
+            parse_err = missing
+        }
+    }
+    if !parse_err.is_empty() {
+        if !opts.plain {
+            header_line(mut out, path, .Bmp, human_size(data.len()), opts.color)
+        }
+        img12_soft_fail(path, parse_err, opts, mut out)?
+        return
+    }
+    if !opts.plain {
+        let extra = ""
+        extra.push_u64(info.w)
+        extra.push("x")
+        extra.push_u64(info.h)
+        extra.push("  ")
+        extra.push(human_size(data.len()))
+        header_line(mut out, path, .Bmp, extra, opts.color)
+    }
+    out.push_str("format: BMP\n")
+    out.push_str("header: ")
+    out.push_str(info.header)
+    out.push_byte('\n')
+    out.push_str("dimensions: ")
+    out.push_str(push_u64_str(info.w))
+    out.push_str("x")
+    out.push_str(push_u64_str(info.h))
+    out.push_byte('\n')
+    out.push_str("bit depth: ")
+    out.push_str(push_u64_str(info.bits))
+    out.push_byte('\n')
+    out.push_str("compression: ")
+    out.push_str(bmp_comp_name(info.compression))
+    out.push_byte('\n')
+    if info.top_down {
+        out.push_str("orientation: top-down\n")
+    } else {
+        out.push_str("orientation: bottom-up\n")
+    }
+    if info.palette > 0 {
+        out.push_str("palette: ")
+        out.push_str(push_u64_str(info.palette))
+        out.push_str(" colors\n")
+    }
+    if info.truncated || !info.note.is_empty() {
+        let detail = if info.note.is_empty() { "truncated BMP pixel data" } else { info.note.clone() }
+        img12_soft_fail(path, detail, opts, mut out)?
+        if opts.all {
+            return
+        }
+    }
+    if !opts.preview {
+        return
+    }
+    let raster = Img12Raster { w: 0, h: 0, pixels: [], ok: false }
+    let dec_err = ""
+    try {
+        raster = bmp_decode(path, data)?
+    } catch {
+        Error.Malformed { detail, .. } | Error.Limit { detail, .. } => {
+            dec_err = detail
+        },
+        Error.Io { detail, .. } => {
+            dec_err = detail
+        },
+        Error.Missing { path: missing } => {
+            dec_err = missing
+        }
+    }
+    if !dec_err.is_empty() {
+        img12_soft_fail(path, dec_err, opts, mut out)?
+        return
+    }
+    img12_preview(raster, opts, mut out)
+}
+
+pub fn bmp_parse(path: str, data: [u8]) -> BmpInfo fails { Error } {
+    if data.len() < 18 || data[0] != 'B' || data[1] != 'M' {
+        fail .Malformed { path: path.clone(), detail: "not a BMP file: missing BM signature" }
+    }
+    let offset = img12_u32(data, 10, true)
+    let dib = img12_u32(data, 14, true)
+    if dib < 12 {
+        fail .Malformed { path: path.clone(), detail: "BMP DIB header is too small" }
+    }
+    if 14 + dib > data.len() {
+        fail .Malformed { path: path.clone(), detail: "truncated BMP DIB header" }
+    }
+    let info = BmpInfo { header: bmp_header_name(dib), dib, w: 0, h: 0, bits: 0, compression: 0, top_down: false, palette: 0, offset, truncated: false, note: "" }
+    if dib == 12 {
+        info.w = img12_u16(data, 18, true)
+        info.h = img12_u16(data, 20, true)
+        info.bits = img12_u16(data, 24, true)
+        info.compression = 0
+    } else {
+        if dib < 40 {
+            fail .Malformed { path: path.clone(), detail: "unsupported BMP DIB header size" }
+        }
+        info.w = img12_u32(data, 18, true)
+        let signed_h = img12_i32(data, 22, true)
+        if signed_h < 0 {
+            info.top_down = true
+            info.h = (0 - signed_h).to_u64()
+        } else {
+            info.h = signed_h.to_u64()
+        }
+        info.bits = img12_u16(data, 28, true)
+        info.compression = img12_u32(data, 30, true)
+        let used = img12_u32(data, 46, true)
+        if used > 0 {
+            info.palette = used
+        }
+    }
+    if info.w == 0 || info.h == 0 {
+        fail .Malformed { path: path.clone(), detail: "BMP dimensions are zero" }
+    }
+    if info.w > IMG12_MAX_DIM || info.h > IMG12_MAX_DIM {
+        fail .Limit { path: path.clone(), detail: "BMP dimensions exceed 32768" }
+    }
+    if info.bits != 1 && info.bits != 4 && info.bits != 8 && info.bits != 16 && info.bits != 24 && info.bits != 32 {
+        fail .Malformed { path: path.clone(), detail: "unsupported BMP bit depth" }
+    }
+    if info.compression > 6 {
+        fail .Malformed { path: path.clone(), detail: "unsupported BMP compression" }
+    }
+    if info.palette == 0 && info.bits <= 8 {
+        info.palette = 1 << info.bits
+    }
+    if info.palette > 256 {
+        fail .Limit { path: path.clone(), detail: "BMP palette exceeds 256 colors" }
+    }
+    if offset > data.len() {
+        info.truncated = true
+        info.note = "truncated BMP: pixel offset is past end of file"
+    } else {
+        if offset < 14 + dib {
+            info.note = "BMP pixel offset overlaps the header"
+        }
+    }
+    info
+}
+
+pub fn bmp_decode(path: str, data: [u8]) -> Img12Raster fails { Error } {
+    let info = bmp_parse(path, data)?
+    if info.truncated {
+        fail .Malformed { path: path.clone(), detail: info.note }
+    }
+    let raster = img12_alloc(path, info.w, info.h)?
+    let pal = bmp_palette(data, info)
+    if info.compression == 1 {
+        bmp_decode_rle(path, data, info, pal, mut raster, false)?
+        return raster
+    }
+    if info.compression == 2 {
+        bmp_decode_rle(path, data, info, pal, mut raster, true)?
+        return raster
+    }
+    if info.compression != 0 && info.compression != 3 && info.compression != 6 {
+        fail .Malformed { path: path.clone(), detail: "unsupported BMP compression" }
+    }
+    let masks = bmp_masks(data, info)
+    let stride = bmp_stride(info.w, info.bits)
+    let y: u64 = 0
+    while y < info.h {
+        let src_y = if info.top_down { y } else { info.h - 1 - y }
+        let row = info.offset + src_y * stride
+        if row + stride > data.len() {
+            fail .Malformed { path: path.clone(), detail: "truncated BMP pixel data" }
+        }
+        let x: u64 = 0
+        while x < info.w {
+            let px = bmp_pixel(data, row, x, info, pal, masks)
+            img12_put(mut raster, x, y, px.0, px.1, px.2, px.3)
+            x += 1
+        }
+        y += 1
+    }
+    raster
+}
+
+priv fn bmp_header_name(dib: u64) -> str {
+    if dib == 12 {
+        return "CORE"
+    }
+    if dib == 40 {
+        return "INFO"
+    }
+    if dib == 108 {
+        return "V4"
+    }
+    if dib == 124 {
+        return "V5"
+    }
+    if dib == 64 {
+        return "OS2V2"
+    }
+    "DIB"
+}
+
+priv fn bmp_comp_name(c: u64) -> str {
+    if c == 0 {
+        return "BI_RGB"
+    }
+    if c == 1 {
+        return "BI_RLE8"
+    }
+    if c == 2 {
+        return "BI_RLE4"
+    }
+    if c == 3 {
+        return "BI_BITFIELDS"
+    }
+    if c == 6 {
+        return "BI_ALPHABITFIELDS"
+    }
+    "unknown"
+}
+
+priv fn bmp_stride(w: u64, bits: u64) -> u64 {
+    ((w * bits + 31) / 32) * 4
+}
+
+priv fn bmp_palette(data: [u8], info: BmpInfo) -> Vec<(u8, u8, u8)> {
+    let pal = Vec.new()
+    if info.bits > 8 {
+        return pal
+    }
+    let entry: u64 = if info.dib == 12 { 3 } else { 4 }
+    let start = 14 + info.dib
+    let i: u64 = 0
+    while i < info.palette {
+        let at = start + i * entry
+        if at + 2 >= data.len() {
+            pal.push((0, 0, 0))
+        } else {
+            pal.push((data[at + 2], data[at + 1], data[at]))
+        }
+        i += 1
+    }
+    pal
+}
+
+priv fn bmp_masks(data: [u8], info: BmpInfo) -> (u64, u64, u64, u64) {
+    if info.compression != 3 && info.compression != 6 {
+        if info.bits == 16 {
+            return (0x7c00, 0x03e0, 0x001f, 0)
+        }
+        if info.bits == 32 {
+            return (0x00ff0000, 0x0000ff00, 0x000000ff, 0xff000000)
+        }
+        return (0, 0, 0, 0)
+    }
+    let at: u64 = 14 + 40
+    if at + 12 > data.len() {
+        return (0x7c00, 0x03e0, 0x001f, 0)
+    }
+    let r = img12_u32(data, at, true)
+    let g = img12_u32(data, at + 4, true)
+    let b = img12_u32(data, at + 8, true)
+    let a = if info.compression == 6 && at + 16 <= data.len() { img12_u32(data, at + 12, true) } else { 0 }
+    (r, g, b, a)
+}
+
+priv fn bmp_pixel(data: [u8], row: u64, x: u64, info: BmpInfo, pal: Vec<(u8, u8, u8)>, masks: (u64, u64, u64, u64)) -> (u8, u8, u8, u8) {
+    if info.bits == 1 {
+        let byte = data[row + x / 8]
+        let bit = (7 - (x % 8)).to_u8()
+        let idx = ((byte >> bit) & 1).to_u64()
+        return bmp_pal(pal, idx)
+    }
+    if info.bits == 4 {
+        let byte = data[row + x / 2]
+        let idx = if x % 2 == 0 { (byte >> 4).to_u64() } else { (byte & 15).to_u64() }
+        return bmp_pal(pal, idx)
+    }
+    if info.bits == 8 {
+        return bmp_pal(pal, data[row + x].to_u64())
+    }
+    if info.bits == 16 {
+        let v = img12_u16(data, row + x * 2, true)
+        return (bmp_mask(v, masks.0), bmp_mask(v, masks.1), bmp_mask(v, masks.2), 255)
+    }
+    if info.bits == 24 {
+        let at = row + x * 3
+        return (data[at + 2], data[at + 1], data[at], 255)
+    }
+    let at = row + x * 4
+    if info.compression == 3 || info.compression == 6 {
+        let v = img12_u32(data, at, true)
+        let a = if masks.3 == 0 { 255 } else { bmp_mask(v, masks.3) }
+        return (bmp_mask(v, masks.0), bmp_mask(v, masks.1), bmp_mask(v, masks.2), a)
+    }
+    (data[at + 2], data[at + 1], data[at], data[at + 3])
+}
+
+priv fn bmp_pal(pal: Vec<(u8, u8, u8)>, idx: u64) -> (u8, u8, u8, u8) {
+    if idx >= pal.len() {
+        return (0, 0, 0, 255)
+    }
+    let c = pal[idx]
+    (c.0, c.1, c.2, 255)
+}
+
+priv fn bmp_mask(v: u64, mask: u64) -> u8 {
+    if mask == 0 {
+        return 0
+    }
+    let shift = bmp_shift(mask)
+    let bits = bmp_bits(mask >> shift)
+    let raw = (v & mask) >> shift
+    if bits == 0 {
+        return 0
+    }
+    if bits >= 8 {
+        return (raw >> (bits - 8)).to_u8()
+    }
+    ((raw * 255) / ((1 << bits) - 1)).to_u8()
+}
+
+priv fn bmp_shift(mask: u64) -> u64 {
+    let m = mask
+    let s: u64 = 0
+    while s < 32 && (m & 1) == 0 {
+        m = m >> 1
+        s += 1
+    }
+    s
+}
+
+priv fn bmp_bits(mask: u64) -> u64 {
+    let m = mask
+    let n: u64 = 0
+    while m != 0 {
+        n += m & 1
+        m = m >> 1
+    }
+    n
+}
+
+priv fn bmp_decode_rle(path: str, data: [u8], info: BmpInfo, pal: Vec<(u8, u8, u8)>, mut raster: Img12Raster, rle4: bool) fails { Error } {
+    let at = info.offset
+    let x: u64 = 0
+    let y_src: u64 = 0
+    let steps: u64 = 0
+    while at < data.len() {
+        if steps > 1_000_000 {
+            fail .Limit { path: path.clone(), detail: "BMP RLE stream exceeds step budget" }
+        }
+        steps += 1
+        if at + 1 >= data.len() {
+            fail .Malformed { path: path.clone(), detail: "truncated BMP RLE stream" }
+        }
+        let n = data[at]
+        let v = data[at + 1]
+        at += 2
+        if n > 0 {
+            let i: u64 = 0
+            while i < n.to_u64() {
+                let idx = if rle4 {
+                    if i % 2 == 0 { (v >> 4).to_u64() } else { (v & 15).to_u64() }
+                } else {
+                    v.to_u64()
+                }
+                bmp_rle_put(info, pal, idx, x, y_src, mut raster)
+                x += 1
+                i += 1
+            }
+            continue
+        }
+        if v == 0 {
+            x = 0
+            y_src += 1
+            continue
+        }
+        if v == 1 {
+            return
+        }
+        if v == 2 {
+            if at + 1 >= data.len() {
+                fail .Malformed { path: path.clone(), detail: "truncated BMP RLE delta" }
+            }
+            x += data[at].to_u64()
+            y_src += data[at + 1].to_u64()
+            at += 2
+            continue
+        }
+        let count = v.to_u64()
+        let i: u64 = 0
+        while i < count {
+            let idx = if rle4 {
+                let b = if at + i / 2 < data.len() { data[at + i / 2] } else { 0 }
+                if i % 2 == 0 { (b >> 4).to_u64() } else { (b & 15).to_u64() }
+            } else {
+                if at + i < data.len() { data[at + i].to_u64() } else { 0 }
+            }
+            bmp_rle_put(info, pal, idx, x, y_src, mut raster)
+            x += 1
+            i += 1
+        }
+        let nbytes = if rle4 { (count + 1) / 2 } else { count }
+        at += nbytes
+        if at % 2 == 1 {
+            at += 1
+        }
+    }
+}
+
+priv fn bmp_rle_put(info: BmpInfo, pal: Vec<(u8, u8, u8)>, idx: u64, x: u64, y_src: u64, mut raster: Img12Raster) {
+    if x >= info.w || y_src >= info.h {
+        return
+    }
+    let y = if info.top_down { y_src } else { info.h - 1 - y_src }
+    let c = bmp_pal(pal, idx)
+    img12_put(mut raster, x, y, c.0, c.1, c.2, c.3)
+}

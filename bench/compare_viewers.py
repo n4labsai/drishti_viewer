@@ -1099,11 +1099,79 @@ def print_wave11(args: argparse.Namespace) -> None:
     run_measure_table(jobs, args.runs)
 
 
+def write_large_wave12(out: Path) -> dict[str, Path]:
+    from PIL import Image
+
+    files = {
+        "svg": out / "large.svg",
+        "bmp": out / "large.bmp",
+        "tif": out / "large.tif",
+        "ico": out / "large.ico",
+        "webp": out / "large.webp",
+        "avif": out / "large.avif",
+        "heic": out / "large.heic",
+    }
+    svg = ['<?xml version="1.0"?>', '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600" viewBox="0 0 800 600">', "<title>Drishti bench</title>"]
+    for i in range(400):
+        svg.append(f'<rect x="{i % 40 * 20}" y="{i // 40 * 15}" width="18" height="13" fill="#336699"/>')
+        svg.append(f"<text x='4' y='12'>item-{i}</text>")
+    svg.append("</svg>")
+    files["svg"].write_text("\n".join(svg) + "\n", encoding="utf-8")
+    img = Image.new("RGB", (800, 600), (30, 90, 160))
+    px = img.load()
+    for y in range(600):
+        for x in range(800):
+            px[x, y] = ((x * 3) % 256, (y * 5) % 256, (x + y) % 256)
+    img.save(files["bmp"], format="BMP")
+    img.save(files["tif"], format="TIFF", compression="tiff_lzw")
+    img.resize((256, 256)).save(files["ico"], format="ICO", sizes=[(16, 16), (32, 32), (256, 256)])
+    img.save(files["webp"], format="WEBP", quality=80)
+    jpg = out / "large_wave12.jpg"
+    img.save(jpg, format="JPEG", quality=85)
+    subprocess.run(["heif-enc", "-q", "50", "-o", str(files["avif"]), str(jpg)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["heif-enc", "-q", "50", "-o", str(files["heic"]), str(jpg)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    written: dict[str, Path] = {}
+    for key, path in files.items():
+        if path.exists() and path.stat().st_size > 0:
+            written[key] = path
+    return written
+
+
+def print_wave12(args: argparse.Namespace) -> None:
+    files = write_large_wave12(args.out)
+    jobs: list[tuple[str, list[str]]] = []
+    for key, path in files.items():
+        jobs.append((f"drishti large.{key} --no-preview", [str(DRISHTI), "--plain", "--no-preview", str(path)]))
+        jobs.append((f"drishti large.{key}", [str(DRISHTI), "--plain", str(path)]))
+        if tool_exists("identify"):
+            jobs.append((f"identify large.{key}", ["identify", str(path)]))
+        if tool_exists("exiftool"):
+            jobs.append((f"exiftool large.{key}", ["exiftool", str(path)]))
+        if tool_exists("ffprobe"):
+            jobs.append((f"ffprobe large.{key}", ["ffprobe", "-hide_banner", str(path)]))
+        jobs.append(
+            (
+                f"python PIL large.{key}",
+                [
+                    sys.executable,
+                    "-c",
+                    "from PIL import Image; import sys; im=Image.open(sys.argv[1]); im.load(); print(im.size)",
+                    str(path),
+                ],
+            )
+        )
+    for key, path in files.items():
+        print(f"{key} {path.stat().st_size} bytes")
+    print("| Command | Wall ms | CPU ms | Peak RSS MiB |")
+    print("| --- | --- | --- | --- |")
+    run_measure_table(jobs, args.runs)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--out", type=Path, default=Path("/tmp/drishti-wave5-bench"))
-    parser.add_argument("--wave", choices=["4", "5", "6", "7", "8", "9", "10", "11", "all"], default="all")
+    parser.add_argument("--wave", choices=["4", "5", "6", "7", "8", "9", "10", "11", "12", "all"], default="all")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
@@ -1127,6 +1195,8 @@ def main() -> int:
         print_wave10(args)
     if args.wave in ("11", "all"):
         print_wave11(args)
+    if args.wave in ("12", "all"):
+        print_wave12(args)
     return 0
 
 

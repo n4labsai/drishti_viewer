@@ -1,0 +1,216 @@
+namespace drishti
+
+const ICO_MAX_IMAGES: u64 = 256
+
+@derive(Copy)
+pub struct IcoEntry {
+    pub w: u64
+    pub h: u64
+    pub bpp: u64
+    pub bytes: u64
+    pub offset: u64
+    pub png: bool
+}
+
+pub fn render_ico_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let entries = Vec.new()
+    let cursor = false
+    let parse_err = ""
+    try {
+        let parsed = ico_parse(path, data)?
+        entries = parsed.0
+        cursor = parsed.1
+    } catch {
+        Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+            parse_err = detail
+        },
+        Error.Missing { path: missing } => {
+            parse_err = missing
+        }
+    }
+    if !parse_err.is_empty() {
+        if !opts.plain {
+            header_line(mut out, path, .Ico, human_size(data.len()), opts.color)
+        }
+        img12_soft_fail(path, parse_err, opts, mut out)?
+        return
+    }
+    if !opts.plain {
+        header_line(mut out, path, .Ico, human_size(data.len()), opts.color)
+    }
+    out.push_str(if cursor { "format: CUR\n" } else { "format: ICO\n" })
+    out.push_str("images: ")
+    out.push_str(push_u64_str(entries.len()))
+    out.push_byte('\n')
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        out.push_str("image ")
+        out.push_str(push_u64_str(i + 1))
+        out.push_str(": ")
+        out.push_str(push_u64_str(e.w))
+        out.push_str("x")
+        out.push_str(push_u64_str(e.h))
+        out.push_str("  ")
+        out.push_str(push_u64_str(e.bpp))
+        out.push_str(" bpp  ")
+        out.push_str(if e.png { "PNG" } else { "BMP" })
+        out.push_str("  ")
+        out.push_str(human_size(e.bytes))
+        out.push_byte('\n')
+        i += 1
+    }
+    if !opts.preview {
+        return
+    }
+    let raster = Img12Raster { w: 0, h: 0, pixels: [], ok: false }
+    let dec_err = ""
+    try {
+        raster = ico_decode_largest(path, data)?
+    } catch {
+        Error.Malformed { detail, .. } | Error.Limit { detail, .. } => {
+            dec_err = detail
+        },
+        Error.Io { detail, .. } => {
+            dec_err = detail
+        },
+        Error.Missing { path: missing } => {
+            dec_err = missing
+        }
+    }
+    if !dec_err.is_empty() {
+        img12_soft_fail(path, dec_err, opts, mut out)?
+        return
+    }
+    out.push_str("preview: ")
+    out.push_str(push_u64_str(raster.w))
+    out.push_str("x")
+    out.push_str(push_u64_str(raster.h))
+    out.push_byte('\n')
+    img12_preview(raster, opts, mut out)
+}
+
+pub fn ico_parse(path: str, data: [u8]) -> (Vec<IcoEntry>, bool) fails { Error } {
+    if data.len() < 6 {
+        fail .Malformed { path: path.clone(), detail: "truncated ICO/CUR header" }
+    }
+    if data[0] != 0 || data[1] != 0 {
+        fail .Malformed { path: path.clone(), detail: "not an ICO/CUR file" }
+    }
+    let kind = img12_u16(data, 2, true)
+    if kind != 1 && kind != 2 {
+        fail .Malformed { path: path.clone(), detail: "ICO/CUR type is not 1 or 2" }
+    }
+    let count = img12_u16(data, 4, true)
+    if count == 0 {
+        fail .Malformed { path: path.clone(), detail: "ICO/CUR directory is empty" }
+    }
+    if count > ICO_MAX_IMAGES {
+        fail .Limit { path: path.clone(), detail: "ICO/CUR image count exceeds 256" }
+    }
+    if 6 + count * 16 > data.len() {
+        fail .Malformed { path: path.clone(), detail: "truncated ICO/CUR directory" }
+    }
+    let entries = Vec.new()
+    let i: u64 = 0
+    while i < count {
+        let at = 6 + i * 16
+        let w = if data[at] == 0 { 256 } else { data[at].to_u64() }
+        let h = if data[at + 1] == 0 { 256 } else { data[at + 1].to_u64() }
+        let bpp = img12_u16(data, at + 6, true)
+        let bytes = img12_u32(data, at + 8, true)
+        let offset = img12_u32(data, at + 12, true)
+        if offset > data.len() || bytes > data.len() || offset + bytes > data.len() {
+            fail .Malformed { path: path.clone(), detail: "truncated ICO/CUR image payload" }
+        }
+        let png = offset + 8 <= data.len() && starts_with_bytes(data[offset..data.len()], b"\x89PNG\r\n\x1a\n")
+        entries.push(IcoEntry { w, h, bpp, bytes, offset, png })
+        i += 1
+    }
+    (entries, kind == 2)
+}
+
+pub fn ico_decode_largest(path: str, data: [u8]) -> Img12Raster fails { Error } {
+    let parsed = ico_parse(path, data)?
+    let entries = parsed.0
+    let best: u64 = 0
+    let score: u64 = 0
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        let s = e.w * e.h * (if e.bpp == 0 { 1 } else { e.bpp })
+        if s >= score {
+            score = s
+            best = i
+        }
+        i += 1
+    }
+    let e = entries[best]
+    let payload = data[e.offset..e.offset + e.bytes]
+    if e.png {
+        let img = try {
+            image.decode(payload, image.Caps.default())?
+        } catch {
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+                fail .Malformed { path: path.clone(), detail: "ICO PNG payload could not be decoded" }
+            }
+        }
+        return Img12Raster { w: img.w.to_u64(), h: img.h.to_u64(), pixels: img.pixels, ok: true }
+    }
+    ico_decode_dib(path, payload)?
+}
+
+priv fn ico_decode_dib(path: str, dib: [u8]) -> Img12Raster fails { Error } {
+    if dib.len() < 40 {
+        fail .Malformed { path: path.clone(), detail: "truncated ICO BMP DIB" }
+    }
+    let header = img12_u32(dib, 0, true)
+    if header < 40 {
+        fail .Malformed { path: path.clone(), detail: "ICO BMP DIB header is too small" }
+    }
+    let raw_h = img12_u32(dib, 8, true)
+    let h = if raw_h >= 2 { raw_h / 2 } else { raw_h }
+    let bits = img12_u16(dib, 14, true)
+    let file = bmp_wrap_dib(dib, header, bits, h)
+    bmp_decode(path, file)?
+}
+
+priv fn bmp_wrap_dib(dib: [u8], header: u64, bits: u64, height: u64) -> Vec<u8> {
+    let pal: u64 = 0
+    if bits <= 8 {
+        let used = if dib.len() >= 36 { img12_u32(dib, 32, true) } else { 0 }
+        let n = if used == 0 { 1 << bits } else { used }
+        pal = n * 4
+    }
+    let off = 14 + header + pal
+    let size = 14 + dib.len()
+    let out = Vec.new()
+    out.push('B')
+    out.push('M')
+    bmp_push_u32(mut out, size)
+    bmp_push_u16(mut out, 0)
+    bmp_push_u16(mut out, 0)
+    bmp_push_u32(mut out, off)
+    for b in dib {
+        out.push(b)
+    }
+    if out.len() >= 26 {
+        out[22] = (height & 255).to_u8()
+        out[23] = ((height >> 8) & 255).to_u8()
+        out[24] = ((height >> 16) & 255).to_u8()
+        out[25] = ((height >> 24) & 255).to_u8()
+    }
+    out
+}
+
+priv fn bmp_push_u16(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+}
+
+priv fn bmp_push_u32(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+}

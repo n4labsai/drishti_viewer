@@ -1,0 +1,565 @@
+namespace drishti
+
+const SVG_MAX_ELEMS: u64 = 4096
+const SVG_MAX_DEPTH: u64 = 64
+const SVG_RASTER_MAX: u64 = 256
+
+pub struct SvgInfo {
+    pub w: str
+    pub h: str
+    pub view_box: str
+    pub title: str
+    pub desc: str
+    pub elems: u64
+    pub texts: Vec<str>
+    pub images: Vec<str>
+    pub scripts: u64
+    pub truncated: bool
+    pub note: str
+}
+
+pub fn render_svg_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    let src = ""
+    try {
+        src = std.text.from_utf8_slice(data)?
+    } catch {
+        std.Malformed { .. } => {
+            if !opts.plain {
+                header_line(mut out, path, .Svg, human_size(data.len()), opts.color)
+            }
+            img12_soft_fail(path, "SVG is not valid UTF-8", opts, mut out)?
+            return
+        }
+    }
+    let info = svg_scan(path, src)
+    if info.elems == 0 && !src.contains("<svg") && !src.contains("<SVG") {
+        if !opts.plain {
+            header_line(mut out, path, .Svg, human_size(data.len()), opts.color)
+        }
+        img12_soft_fail(path, "not an SVG document", opts, mut out)?
+        return
+    }
+    if !opts.plain {
+        header_line(mut out, path, .Svg, human_size(data.len()), opts.color)
+    }
+    out.push_str("format: SVG\n")
+    if !info.w.is_empty() || !info.h.is_empty() {
+        out.push_str("dimensions: ")
+        out.push_str(if info.w.is_empty() { "?" } else { info.w.clone() })
+        out.push_str("x")
+        out.push_str(if info.h.is_empty() { "?" } else { info.h.clone() })
+        out.push_byte('\n')
+    }
+    if !info.view_box.is_empty() {
+        out.push_str("viewBox: ")
+        out.push_str(info.view_box)
+        out.push_byte('\n')
+    }
+    out.push_str("elements: ")
+    out.push_str(push_u64_str(info.elems))
+    out.push_byte('\n')
+    if !info.title.is_empty() {
+        out.push_str("title: ")
+        out.push_str(info.title)
+        out.push_byte('\n')
+    }
+    if !info.desc.is_empty() {
+        out.push_str("desc: ")
+        out.push_str(info.desc)
+        out.push_byte('\n')
+    }
+    if info.scripts > 0 {
+        out.push_str("scripts: ")
+        out.push_str(push_u64_str(info.scripts))
+        out.push_str(" (not executed)\n")
+    }
+    if !info.images.is_empty() {
+        out.push_str("images:\n")
+        for href in info.images {
+            out.push_str("  ")
+            out.push_str(href)
+            out.push_byte('\n')
+        }
+    }
+    if !info.texts.is_empty() {
+        out.push_str("text:\n")
+        let cap = line_budget(opts)
+        let n: u64 = 0
+        for t in info.texts {
+            if cap > 0 && n >= cap {
+                out.push_str("... truncated text listing (pass --all)\n")
+                break
+            }
+            out.push_str("  ")
+            out.push_str(t)
+            out.push_byte('\n')
+            n += 1
+        }
+    }
+    if info.truncated || !info.note.is_empty() {
+        let detail = if info.note.is_empty() { "truncated SVG" } else { info.note.clone() }
+        img12_soft_fail(path, detail, opts, mut out)?
+        if opts.all {
+            return
+        }
+    }
+    if opts.preview {
+        let raster = svg_raster(path, data)
+        if raster.ok {
+            img12_preview(raster, opts, mut out)
+        }
+    }
+    out.push_str("source:\n")
+    svg_write_source(src, opts, mut out)
+}
+
+pub fn svg_raster(path: str, data: [u8]) -> Img12Raster {
+    let src = std.text.from_utf8_lossy(data)
+    let info = svg_scan(path, src)
+    let w = svg_dim(info.w, info.view_box, true)
+    let h = svg_dim(info.h, info.view_box, false)
+    let rw = if w == 0 { 64 } else { std.num.min(w, SVG_RASTER_MAX) }
+    let rh = if h == 0 { 48 } else { std.num.min(h, SVG_RASTER_MAX) }
+    let raster = try {
+        img12_alloc(path, rw, rh)?
+    } catch {
+        Error.Malformed { .. } | Error.Limit { .. } | Error.Io { .. } | Error.Missing { .. } => {
+            return img12_empty()
+        }
+    }
+    svg_fill(mut raster, 255, 255, 255, 255)
+    svg_paint_shapes(src, info, mut raster)
+    raster
+}
+
+priv fn svg_scan(path: str, src: str) -> SvgInfo {
+    let info = SvgInfo { w: "", h: "", view_box: "", title: "", desc: "", elems: 0, texts: [], images: [], scripts: 0, truncated: false, note: "" }
+    let i: u64 = 0
+    let depth: u64 = 0
+    let in_title = false
+    let in_desc = false
+    let in_text = false
+    let in_script = false
+    let text_buf = ""
+    while i < src.len() {
+        if info.elems > SVG_MAX_ELEMS {
+            info.note = "SVG element count exceeds 4096"
+            return info
+        }
+        if src.byte(i) != '<' {
+            if (in_title || in_desc || in_text) && !in_script {
+                text_buf.push_scalar(src.byte(i).to_u32())
+            }
+            i += 1
+            continue
+        }
+        if i + 1 >= src.len() {
+            info.truncated = true
+            info.note = "truncated SVG"
+            return info
+        }
+        if src.byte(i + 1) == '/' {
+            let name = svg_tag_name(src, i + 2)
+            if name == "title" {
+                info.title = text_buf.trim()
+                in_title = false
+                text_buf = ""
+            }
+            if name == "desc" {
+                info.desc = text_buf.trim()
+                in_desc = false
+                text_buf = ""
+            }
+            if name == "text" || name == "tspan" {
+                let t = text_buf.trim()
+                if !t.is_empty() && info.texts.len() < 256 {
+                    info.texts.push(t)
+                }
+                in_text = false
+                text_buf = ""
+            }
+            if name == "script" {
+                in_script = false
+            }
+            if depth > 0 {
+                depth -= 1
+            }
+            i = svg_skip_tag(src, i)
+            continue
+        }
+        if i + 3 < src.len() && src.byte(i + 1) == '!' && src.byte(i + 2) == '-' && src.byte(i + 3) == '-' {
+            i = svg_skip_comment(src, i)
+            continue
+        }
+        if i + 1 < src.len() && (src.byte(i + 1) == '?' || src.byte(i + 1) == '!') {
+            i = svg_skip_tag(src, i)
+            continue
+        }
+        let name = svg_tag_name(src, i + 1)
+        if name.is_empty() {
+            i += 1
+            continue
+        }
+        info.elems += 1
+        depth += 1
+        if depth > SVG_MAX_DEPTH {
+            info.note = "SVG nesting exceeds depth 64"
+            return info
+        }
+        let tag = svg_tag_slice(src, i)
+        if name == "svg" {
+            info.w = svg_attr(tag, "width")
+            info.h = svg_attr(tag, "height")
+            info.view_box = svg_attr(tag, "viewBox")
+        }
+        if name == "title" {
+            in_title = true
+            text_buf = ""
+        }
+        if name == "desc" {
+            in_desc = true
+            text_buf = ""
+        }
+        if name == "text" || name == "tspan" {
+            in_text = true
+            text_buf = ""
+        }
+        if name == "script" {
+            info.scripts += 1
+            in_script = true
+        }
+        if name == "image" {
+            let href = svg_attr(tag, "href")
+            let href2 = if href.is_empty() { svg_attr(tag, "xlink:href") } else { href }
+            if !href2.is_empty() && info.images.len() < 64 {
+                info.images.push(svg_safe_href(href2))
+            }
+        }
+        let self_close = tag.ends_with("/>")
+        if self_close && depth > 0 {
+            depth -= 1
+        }
+        i = svg_skip_tag(src, i)
+    }
+    if depth > 0 || in_title || in_desc || in_script {
+        info.truncated = true
+        info.note = "truncated SVG"
+    }
+    let _ = path
+    info
+}
+
+priv fn svg_safe_href(href: str) -> str {
+    let low = std.text.ascii_lower_str(href)
+    if low.starts_with("http:") || low.starts_with("https:") || low.starts_with("file:") || low.starts_with("//") {
+        return "external ref skipped"
+    }
+    if href.len() > 80 {
+        let s = ""
+        s.push(href[0..77])
+        s.push("...")
+        return s
+    }
+    href.clone()
+}
+
+priv fn svg_tag_name(src: str, at: u64) -> str {
+    let s = ""
+    let i = at
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '/' || b == '>' {
+            break
+        }
+        s.push_scalar(b.to_u32())
+        i += 1
+        if s.len() > 64 {
+            break
+        }
+    }
+    std.text.ascii_lower_str(s)
+}
+
+priv fn svg_skip_tag(src: str, at: u64) -> u64 {
+    let i = at
+    while i < src.len() {
+        if src.byte(i) == '>' {
+            return i + 1
+        }
+        i += 1
+    }
+    src.len()
+}
+
+priv fn svg_skip_comment(src: str, at: u64) -> u64 {
+    let i = at + 4
+    while i + 2 < src.len() {
+        if src.byte(i) == '-' && src.byte(i + 1) == '-' && src.byte(i + 2) == '>' {
+            return i + 3
+        }
+        i += 1
+    }
+    src.len()
+}
+
+priv fn svg_tag_slice(src: str, at: u64) -> str {
+    let end = svg_skip_tag(src, at)
+    src[at..end]
+}
+
+priv fn svg_attr(tag: str, name: str) -> str {
+    let key = ""
+    key.push(name)
+    key.push("=")
+    let found = tag.find(key) ?? tag.len()
+    if found >= tag.len() {
+        let key2 = ""
+        key2.push(name)
+        key2.push(" =")
+        let found2 = tag.find(key2) ?? tag.len()
+        if found2 >= tag.len() {
+            return ""
+        }
+        return svg_attr_value(tag, found2 + key2.len())
+    }
+    svg_attr_value(tag, found + key.len())
+}
+
+priv fn svg_attr_value(tag: str, at: u64) -> str {
+    let i = at
+    while i < tag.len() && (tag.byte(i) == ' ' || tag.byte(i) == '\t') {
+        i += 1
+    }
+    if i >= tag.len() {
+        return ""
+    }
+    let q = tag.byte(i)
+    if q == '"' || q == '\'' {
+        i += 1
+        let s = ""
+        while i < tag.len() && tag.byte(i) != q {
+            s.push_scalar(tag.byte(i).to_u32())
+            i += 1
+        }
+        return s
+    }
+    let s = ""
+    while i < tag.len() {
+        let b = tag.byte(i)
+        if b == ' ' || b == '>' || b == '/' {
+            break
+        }
+        s.push_scalar(b.to_u32())
+        i += 1
+    }
+    s
+}
+
+priv fn svg_dim(raw: str, view_box: str, width: bool) -> u64 {
+    let n = svg_parse_num(raw)
+    if n > 0 {
+        return n
+    }
+    let parts = view_box.replace(",", " ").split(" ")
+    let nums = Vec.new()
+    for p in parts {
+        if !p.trim().is_empty() {
+            nums.push(svg_parse_num(p))
+        }
+    }
+    if nums.len() >= 4 {
+        return if width { nums[2] } else { nums[3] }
+    }
+    0
+}
+
+priv fn svg_parse_num(raw: str) -> u64 {
+    let s = raw.trim()
+    let n: u64 = 0
+    let i: u64 = 0
+    let any = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            break
+        }
+        n = n * 10 + (b - '0').to_u64()
+        any = true
+        i += 1
+        if n > IMG12_MAX_DIM {
+            return IMG12_MAX_DIM
+        }
+    }
+    if any { n } else { 0 }
+}
+
+priv fn svg_fill(mut r: Img12Raster, red: u8, green: u8, blue: u8, alpha: u8) {
+    let y: u64 = 0
+    while y < r.h {
+        let x: u64 = 0
+        while x < r.w {
+            img12_put(mut r, x, y, red, green, blue, alpha)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn svg_paint_shapes(src: str, info: SvgInfo, mut raster: Img12Raster) {
+    let sx = svg_scale(info, raster.w, true)
+    let sy = svg_scale(info, raster.h, false)
+    let i: u64 = 0
+    while i < src.len() {
+        if src.byte(i) != '<' {
+            i += 1
+            continue
+        }
+        let name = svg_tag_name(src, i + 1)
+        let tag = svg_tag_slice(src, i)
+        let fill = svg_color(svg_attr(tag, "fill"), (225, 29, 72))
+        if name == "rect" {
+            let x = svg_map(svg_parse_num(svg_attr(tag, "x")), sx)
+            let y = svg_map(svg_parse_num(svg_attr(tag, "y")), sy)
+            let w = svg_map(svg_parse_num(svg_attr(tag, "width")), sx)
+            let h = svg_map(svg_parse_num(svg_attr(tag, "height")), sy)
+            svg_rect(mut raster, x, y, w, h, fill)
+        }
+        if name == "circle" {
+            let cx = svg_map(svg_parse_num(svg_attr(tag, "cx")), sx)
+            let cy = svg_map(svg_parse_num(svg_attr(tag, "cy")), sy)
+            let rr = svg_map(svg_parse_num(svg_attr(tag, "r")), sx)
+            svg_circle(mut raster, cx, cy, rr, fill)
+        }
+        if name == "ellipse" {
+            let cx = svg_map(svg_parse_num(svg_attr(tag, "cx")), sx)
+            let cy = svg_map(svg_parse_num(svg_attr(tag, "cy")), sy)
+            let rx = svg_map(svg_parse_num(svg_attr(tag, "rx")), sx)
+            let ry = svg_map(svg_parse_num(svg_attr(tag, "ry")), sy)
+            svg_ellipse(mut raster, cx, cy, rx, ry, fill)
+        }
+        if name == "line" {
+            let stroke = svg_color(svg_attr(tag, "stroke"), fill)
+            svg_line(mut raster, svg_map(svg_parse_num(svg_attr(tag, "x1")), sx), svg_map(svg_parse_num(svg_attr(tag, "y1")), sy), svg_map(svg_parse_num(svg_attr(tag, "x2")), sx), svg_map(svg_parse_num(svg_attr(tag, "y2")), sy), stroke)
+        }
+        i = svg_skip_tag(src, i)
+    }
+}
+
+priv fn svg_scale(info: SvgInfo, out: u64, width: bool) -> u64 {
+    let src = svg_dim(if width { info.w.clone() } else { info.h.clone() }, info.view_box, width)
+    if src == 0 || out == 0 {
+        return 1000
+    }
+    out * 1000 / src
+}
+
+priv fn svg_map(v: u64, scale: u64) -> u64 {
+    v * scale / 1000
+}
+
+priv fn svg_color(raw: str, fallback: (u8, u8, u8)) -> (u8, u8, u8) {
+    let s = raw.trim()
+    if s.len() == 7 && s.byte(0) == '#' {
+        return (svg_hex(s, 1), svg_hex(s, 3), svg_hex(s, 5))
+    }
+    fallback
+}
+
+priv fn svg_hex(s: str, at: u64) -> u8 {
+    (svg_hex1(s.byte(at)) * 16 + svg_hex1(s.byte(at + 1))).to_u8()
+}
+
+priv fn svg_hex1(b: u8) -> u64 {
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_u64()
+    }
+    if b >= 'a' && b <= 'f' {
+        return (b - 'a' + 10).to_u64()
+    }
+    if b >= 'A' && b <= 'F' {
+        return (b - 'A' + 10).to_u64()
+    }
+    0
+}
+
+priv fn svg_rect(mut r: Img12Raster, x: u64, y: u64, w: u64, h: u64, c: (u8, u8, u8)) {
+    let yy: u64 = 0
+    while yy < h {
+        let xx: u64 = 0
+        while xx < w {
+            img12_put(mut r, x + xx, y + yy, c.0, c.1, c.2, 255)
+            xx += 1
+        }
+        yy += 1
+    }
+}
+
+priv fn svg_circle(mut r: Img12Raster, cx: u64, cy: u64, rad: u64, c: (u8, u8, u8)) {
+    svg_ellipse(mut r, cx, cy, rad, rad, c)
+}
+
+priv fn svg_ellipse(mut r: Img12Raster, cx: u64, cy: u64, rx: u64, ry: u64, c: (u8, u8, u8)) {
+    if rx == 0 || ry == 0 {
+        return
+    }
+    let y0 = if cy > ry { cy - ry } else { 0 }
+    let y1 = std.num.min(r.h, cy + ry + 1)
+    let y = y0
+    while y < y1 {
+        let x0 = if cx > rx { cx - rx } else { 0 }
+        let x1 = std.num.min(r.w, cx + rx + 1)
+        let x = x0
+        while x < x1 {
+            let dx = if x > cx { x - cx } else { cx - x }
+            let dy = if y > cy { y - cy } else { cy - y }
+            if dx * dx * ry * ry + dy * dy * rx * rx <= rx * rx * ry * ry {
+                img12_put(mut r, x, y, c.0, c.1, c.2, 255)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn svg_line(mut r: Img12Raster, x0: u64, y0: u64, x1: u64, y1: u64, c: (u8, u8, u8)) {
+    let steps = std.num.max(svg_abs(x1, x0), svg_abs(y1, y0))
+    if steps == 0 {
+        img12_put(mut r, x0, y0, c.0, c.1, c.2, 255)
+        return
+    }
+    let i: u64 = 0
+    while i <= steps {
+        let x = x0 + (svg_lerp(x0, x1, i, steps))
+        let y = y0 + (svg_lerp(y0, y1, i, steps))
+        img12_put(mut r, x, y, c.0, c.1, c.2, 255)
+        i += 1
+    }
+}
+
+priv fn svg_abs(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { b - a }
+}
+
+priv fn svg_lerp(a: u64, b: u64, i: u64, steps: u64) -> u64 {
+    if b >= a {
+        return (b - a) * i / steps
+    }
+    0
+}
+
+priv fn svg_write_source(src: str, opts: Options, mut out: std.bytes.Bytes) {
+    let lines = src.lines()
+    let cap = line_budget(opts)
+    let i: u64 = 0
+    for line in lines {
+        if cap > 0 && i >= cap {
+            out.push_str("... truncated at ")
+            out.push_str(push_u64_str(i))
+            out.push_str(" lines (pass --all)\n")
+            return
+        }
+        paint_config_line(.Xml, line, opts.color, mut out)
+        out.push_byte('\n')
+        i += 1
+    }
+}

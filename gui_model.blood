@@ -105,6 +105,16 @@ pub fn gui_badge_for_path(path: str, kind: Kind, is_dir: bool) -> str {
         "bz2" => "BZ2",
         "tbz2" => "BZ2",
         "tbz" => "BZ2",
+        "svg" => "SVG",
+        "bmp" => "BMP",
+        "tif" => "TIFF",
+        "tiff" => "TIFF",
+        "ico" => "ICO",
+        "cur" => "ICO",
+        "webp" => "WEBP",
+        "avif" => "AVIF",
+        "heic" => "HEIC",
+        "heif" => "HEIC",
         "xsd" => "XML",
         "xsl" => "XML",
         "xslt" => "XML",
@@ -167,6 +177,12 @@ pub fn gui_badge(kind: Kind, is_dir: bool) -> str {
         .Rar => "RAR",
         .Xz => "XZ",
         .Bz2 => "BZ2",
+        .Svg => "SVG",
+        .Bmp => "BMP",
+        .Tiff => "TIFF",
+        .Ico => "ICO",
+        .Avif => "AVIF",
+        .Heic => "HEIC",
     }
 }
 
@@ -439,6 +455,34 @@ priv fn gui_read_doc(path: str, part: u64) -> GuiDoc needs { std.sys.Fs, std.sys
         doc.lines = gui_parse_ansi(caption)
         doc.render_ns = std.perf.now_ns() - t0
         return doc
+    }
+    if kind.is_wave_image() {
+        try {
+            let raster = wave12_gui_raster(path, kind)?
+            if raster.ok {
+                doc.image_w = raster.w.to_u32()
+                doc.image_h = raster.h.to_u32()
+                doc.pixels = raster.pixels
+            }
+        } catch {
+            Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                doc.error = detail
+            },
+            Error.Missing { path: missing } => {
+                doc.error = missing
+            }
+        }
+        if doc.image_w > 0 {
+            let caption = ""
+            caption.push(kind.label())
+            caption.push("  ")
+            caption.push_u64(doc.image_w.to_u64())
+            caption.push("x")
+            caption.push_u64(doc.image_h.to_u64())
+            doc.lines = gui_parse_ansi(caption)
+            doc.render_ns = std.perf.now_ns() - t0
+            return doc
+        }
     }
     try {
         doc.parts = gui_part_labels(path, kind)?

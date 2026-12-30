@@ -99,6 +99,10 @@ pub fn render_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { s
         render_bz2_path(path, opts, mut out)?
         return
     }
+    if kind is .Avif || kind is .Heic {
+        render_heif_path(path, kind, opts, mut out)?
+        return
+    }
     let data = read_all(path)?
     render_bytes(path, data, kind, opts, mut out)?
 }
@@ -143,7 +147,13 @@ pub fn render_bytes(path: str, data: [u8], kind: Kind, opts: Options, mut out: s
         .Ods => render_ods_bytes(path, data, opts, mut out)?,
         .Odp => render_odp_bytes(path, data, opts, mut out)?,
         .Epub => render_epub_bytes(path, data, opts, mut out)?,
-        .Png | .Jpeg | .Gif | .Webp => render_image_bytes(path, data, kind, opts, mut out)?,
+        .Png | .Jpeg | .Gif => render_image_bytes(path, data, kind, opts, mut out)?,
+        .Webp => render_webp_bytes(path, data, opts, mut out)?,
+        .Svg => render_svg_bytes(path, data, opts, mut out)?,
+        .Bmp => render_bmp_bytes(path, data, opts, mut out)?,
+        .Tiff => render_tiff_bytes(path, data, opts, mut out)?,
+        .Ico => render_ico_bytes(path, data, opts, mut out)?,
+        .Avif | .Heic => render_heif_bytes(path, data, kind, opts, mut out)?,
         .Zip => render_zip_bytes(path, data, opts, mut out)?,
         .Directory => fail .Malformed { path: path.clone(), detail: "directory payload" },
         .Binary => render_binary(path, data, opts, mut out),
