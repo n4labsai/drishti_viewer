@@ -309,3 +309,72 @@ test "font raster produces a sample image for the crafted ttf" {
         assert raster.pixels.len() == 480 * 96 * 4
     }
 }
+
+test "rfc 2047 and rfc 2231 decode mail headers and filenames" {
+    provide { std.sys.Host } {
+        let text = render_wave13("fixtures/sample_encoded.eml", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert text.contains("Subject: Héllo test")
+        assert text.contains("Héllo Reader")
+        assert text.contains("Café")
+        assert text.contains("Héllo.txt")
+        assert !text.contains("=?utf-8?q?")
+        let mbox = render_wave13("fixtures/sample_encoded.mbox", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert mbox.contains("Héllo test")
+        assert mbox.contains("Héllo")
+        assert !mbox.contains("=?utf-8?q?")
+        let latin = "From: =?iso-8859-1?q?Caf=E9?= <cafe@example.com>\nSubject: =?windows-1252?q?=80uro?=\nDate: Wed, 30 Dec 2026 10:00:00 +0000\n\nbody\n"
+        let latin_text = ""
+        let out = std.bytes.Bytes.new()
+        render_eml_bytes("latin.eml", std.bytes.of_str(latin), Options { color: false, all: true, plain: true, ..Options.defaults() }, mut out)?
+        latin_text = out.to_str()?
+        assert latin_text.contains("Café")
+        assert latin_text.contains("€uro")
+        let b64 = rfc2047_decode("=?utf-8?b?SMOpbGxv?= test")
+        assert b64 == "Héllo test"
+    }
+}
+
+test "rfc 5322 dates render as utc without a trailing raw offset" {
+    provide { std.sys.Host } {
+        let text = render_wave13("fixtures/sample_encoded.eml", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert text.contains("Date: 2026-12-30 02:00 UTC")
+        assert !text.contains("+0800 UTC")
+        let mbox = render_wave13("fixtures/sample_encoded.mbox", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert mbox.contains("2026-12-30 02:00 UTC")
+        assert !mbox.contains("+0800 UTC")
+        let bad = "From: Ada <ada@example.com>\nSubject: raw date\nDate: not a real date\n\nbody\n"
+        let out = std.bytes.Bytes.new()
+        render_eml_bytes("bad-date.eml", std.bytes.of_str(bad), Options { color: false, all: true, plain: true, ..Options.defaults() }, mut out)?
+        let bad_text = out.to_str()?
+        assert bad_text.contains("Date: not a real date")
+        assert !bad_text.contains("not a real date UTC")
+    }
+}
+
+test "long font license description and copyright clip unless --all" {
+    provide { std.sys.Host } {
+        let short = render_wave13("fixtures/sample_longlic.ttf", Options { color: false, preview: false, ..Options.defaults() })?
+        assert short.contains("license:")
+        assert short.contains("...")
+        assert !short.contains("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+        let full = render_wave13("fixtures/sample_longlic.ttf", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert full.contains("LICENSE")
+        assert full.contains("Copyright")
+        assert full.contains("Description")
+        let license_line = full.contains("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+        assert license_line
+    }
+}
+
+test "avi maps mp3 audio tags and mpeg4 fourcc names" {
+    provide { std.sys.Host } {
+        let text = render_wave13("fixtures/sample_mp3.avi", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert text.contains("auds")
+        assert text.contains("MP3")
+        assert text.contains("MPEG-4 Part 2")
+        assert text.contains("44100")
+        let pcm = render_wave13("fixtures/sample.avi", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert pcm.contains("PCM")
+        assert pcm.contains("MPEG-4 Part 2")
+    }
+}

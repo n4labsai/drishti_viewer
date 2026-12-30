@@ -8,6 +8,7 @@ const AVI_THUMB_BYTES: u64 = 48 * 27 * 3
 struct AviStream {
     kind: str
     fourcc: str
+    format_tag: u64
     width: u64
     height: u64
     scale: u64
@@ -85,7 +86,7 @@ pub fn render_avi_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes
     for s in info.streams {
         out.push_str(s.kind)
         out.push_str("  ")
-        out.push_str(s.fourcc)
+        out.push_str(avi_codec_label(s))
         out.push_str("  ")
         if s.kind == "vids" {
             out.push_str(push_u64_str(s.width))
@@ -186,7 +187,7 @@ priv fn avi_walk(data: [u8], start: u64, end: u64, depth: u64, mut info: AviInfo
                 let scale = w13_u32le(data, body + 20)
                 let rate = w13_u32le(data, body + 24)
                 let length = w13_u32le(data, body + 32)
-                info.streams.push(AviStream { kind, fourcc, width: 0, height: 0, scale, rate, length, sample_rate: 0, channels: 0 })
+                info.streams.push(AviStream { kind, fourcc, format_tag: 0, width: 0, height: 0, scale, rate, length, sample_rate: 0, channels: 0 })
             }
             if tag == "strf" && !info.streams.is_empty() {
                 let idx = info.streams.len() - 1
@@ -199,8 +200,10 @@ priv fn avi_walk(data: [u8], start: u64, end: u64, depth: u64, mut info: AviInfo
                     }
                 }
                 if s.kind == "auds" && size >= 8 {
+                    s.format_tag = w13_u16le(data, body)
                     s.channels = w13_u16le(data, body + 2)
                     s.sample_rate = w13_u32le(data, body + 4)
+                    s.fourcc = avi_wave_name(s.format_tag)
                 }
                 info.streams[idx] = s
             }
@@ -217,6 +220,74 @@ priv fn avi_walk(data: [u8], start: u64, end: u64, depth: u64, mut info: AviInfo
         }
         at += step
     }
+}
+
+priv fn avi_codec_label(s: AviStream) -> str {
+    if s.kind == "auds" {
+        if !s.fourcc.is_empty() {
+            return s.fourcc.clone()
+        }
+        return avi_wave_name(s.format_tag)
+    }
+    avi_video_name(s.fourcc)
+}
+
+priv fn avi_video_name(fourcc: str) -> str {
+    let tag = std.text.ascii_upper_str(fourcc)
+    match tag {
+        "FMP4" => "MPEG-4 Part 2",
+        "XVID" => "MPEG-4 Part 2",
+        "DIVX" => "MPEG-4 Part 2",
+        "DX50" => "MPEG-4 Part 2",
+        "MP4V" => "MPEG-4 Part 2",
+        "MP4S" => "MPEG-4 Part 2",
+        "M4S2" => "MPEG-4 Part 2",
+        "H264" => "H.264",
+        "X264" => "H.264",
+        "AVC1" => "H.264",
+        "H265" => "H.265",
+        "HEVC" => "H.265",
+        "MJPG" => "Motion JPEG",
+        _ => if fourcc.is_empty() { "unknown" } else { fourcc.clone() },
+    }
+}
+
+priv fn avi_wave_name(tag: u64) -> str {
+    match tag {
+        0x0001 => "PCM",
+        0x0002 => "ADPCM",
+        0x0003 => "IEEE float",
+        0x0006 => "A-law",
+        0x0007 => "mu-law",
+        0x0011 => "IMA ADPCM",
+        0x0050 => "MP2",
+        0x0055 => "MP3",
+        0x00ff => "AAC",
+        0x0161 => "WMA",
+        0x0162 => "WMA Pro",
+        0x0163 => "WMA Lossless",
+        0x1600 => "AAC ADTS",
+        0x1601 => "AAC LATM",
+        0x1610 => "AAC",
+        0x2000 => "AC-3",
+        0x2001 => "DTS",
+        0xf1ac => "FLAC",
+        _ => avi_wave_hex(tag),
+    }
+}
+
+priv fn avi_wave_hex(tag: u64) -> str {
+    let digits = "0123456789abcdef"
+    let s = "0x"
+    let shift: u64 = 12
+    loop {
+        s.push_scalar(digits.byte((tag >> shift) & 15).to_u32())
+        if shift == 0 {
+            break
+        }
+        shift -= 4
+    }
+    s
 }
 
 priv fn avi_duration_str(info: AviInfo) -> str {

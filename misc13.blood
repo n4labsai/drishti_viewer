@@ -174,6 +174,36 @@ pub fn w13_unix_utc(secs: u64) -> str {
     s
 }
 
+pub fn w13_unix_utc_hm(secs: u64) -> str {
+    let days = secs / 86400
+    let rem = secs % 86400
+    let hour = rem / 3600
+    let min = (rem % 3600) / 60
+    let ymd = w13_civil_from_days(days)
+    let s = ""
+    s.push_u64(ymd.0)
+    s.push("-")
+    w13_pad2(mut s, ymd.1)
+    s.push("-")
+    w13_pad2(mut s, ymd.2)
+    s.push(" ")
+    w13_pad2(mut s, hour)
+    s.push(":")
+    w13_pad2(mut s, min)
+    s.push(" UTC")
+    s
+}
+
+pub fn w13_days_from_civil(year: u64, month: u64, day: u64) -> u64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+
 priv fn w13_pad2(mut s: str, n: u64) {
     if n < 10 {
         s.push("0")

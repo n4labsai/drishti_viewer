@@ -16,6 +16,8 @@ struct FontInfo {
     version: str
     designer: str
     license: str
+    copyright: str
+    description: str
     glyphs: u64
     units: u64
     weight: u64
@@ -66,12 +68,14 @@ pub fn render_font_bytes(path: str, data: [u8], opts: Options, mut out: std.byte
         out.push_str(push_u64_str(info.fonts))
         out.push_byte('\n')
     }
-    font_write_kv("family", info.family, mut out)
-    font_write_kv("style", info.style, mut out)
-    font_write_kv("full name", info.full, mut out)
-    font_write_kv("version", info.version, mut out)
-    font_write_kv("designer", info.designer, mut out)
-    font_write_kv("license", info.license, mut out)
+    font_write_kv("family", info.family, opts, mut out)
+    font_write_kv("style", info.style, opts, mut out)
+    font_write_kv("full name", info.full, opts, mut out)
+    font_write_kv("version", info.version, opts, mut out)
+    font_write_kv("designer", info.designer, opts, mut out)
+    font_write_kv("copyright", info.copyright, opts, mut out)
+    font_write_kv("description", info.description, opts, mut out)
+    font_write_kv("license", info.license, opts, mut out)
     if info.glyphs > 0 {
         out.push_str("glyphs: ")
         out.push_str(push_u64_str(info.glyphs))
@@ -169,6 +173,8 @@ priv fn font_empty() -> FontInfo {
         version: "",
         designer: "",
         license: "",
+        copyright: "",
+        description: "",
         glyphs: 0,
         units: 0,
         weight: 0,
@@ -437,8 +443,14 @@ priv fn font_read_name(data: [u8], offset: u64, length: u64, mut info: FontInfo)
         if name_id == 5 && info.version.is_empty() {
             info.version = text.clone()
         }
+        if name_id == 0 && info.copyright.is_empty() {
+            info.copyright = text.clone()
+        }
         if name_id == 9 && info.designer.is_empty() {
             info.designer = text.clone()
+        }
+        if name_id == 10 && info.description.is_empty() {
+            info.description = text.clone()
         }
         if name_id == 13 && info.license.is_empty() {
             info.license = text.clone()
@@ -553,14 +565,31 @@ priv fn font_fixed(data: [u8], at: u64) -> str {
     s
 }
 
-priv fn font_write_kv(key: str, value: str, mut out: std.bytes.Bytes) {
+priv fn font_write_kv(key: str, value: str, opts: Options, mut out: std.bytes.Bytes) {
     if value.is_empty() {
         return
     }
     out.push_str(key)
     out.push_str(": ")
-    out.push_str(value)
+    out.push_str(font_clip_field(key, value, opts))
     out.push_byte('\n')
+}
+
+priv fn font_clip_field(key: str, value: str, opts: Options) -> str {
+    if opts.all {
+        return value.clone()
+    }
+    if key != "license" && key != "description" && key != "copyright" {
+        return value.clone()
+    }
+    if value.len() <= 160 {
+        return value.clone()
+    }
+    let cut = value.floor_char_boundary(160)
+    let out = ""
+    out.push(value[0..cut])
+    out.push("...")
+    out
 }
 
 priv fn font_i64(n: i64) -> str {
