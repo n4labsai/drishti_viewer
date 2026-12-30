@@ -999,11 +999,111 @@ def print_wave10(args: argparse.Namespace) -> None:
     run_measure_table(jobs, args.runs)
 
 
+def write_large_wave11(out: Path) -> dict[str, Path]:
+    import io
+    import tarfile
+
+    files = {
+        "7z": out / "large.7z",
+        "rar": out / "large.rar",
+        "tar.xz": out / "large.tar.xz",
+        "tar.bz2": out / "large.tar.bz2",
+        "xz": out / "large.log.xz",
+        "bz2": out / "large.log.bz2",
+    }
+    tar_path = out / "large_wave11.tar"
+    with tarfile.open(tar_path, "w") as tf:
+        payload = b"drishti wave 11 bench payload\n" * 32
+        for i in range(4000):
+            info = tarfile.TarInfo(name=f"files/item-{i:04d}.txt")
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+    log = out / "large_wave11.log"
+    with log.open("wb") as fh:
+        line = b"2026-12-30 INFO drishti archive bench log line\n"
+        for _ in range(200_000):
+            fh.write(line)
+    src_dir = out / "wave11_src"
+    src_dir.mkdir(exist_ok=True)
+    (src_dir / "files").mkdir(exist_ok=True)
+    payload = b"drishti wave 11 bench payload\n" * 32
+    for i in range(400):
+        (src_dir / "files" / f"item-{i:04d}.txt").write_bytes(payload)
+    if tool_exists("7z"):
+        subprocess.run(["7z", "a", "-t7z", "-mx=5", str(files["7z"]), "files"], cwd=src_dir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    if tool_exists("rar"):
+        subprocess.run(["rar", "a", "-idq", "-r", str(files["rar"]), "files"], cwd=src_dir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    if tool_exists("xz"):
+        subprocess.run(["xz", "-c", str(tar_path)], stdout=files["tar.xz"].open("wb"), check=False)
+        subprocess.run(["xz", "-c", str(log)], stdout=files["xz"].open("wb"), check=False)
+    if tool_exists("bzip2"):
+        subprocess.run(["bzip2", "-c", str(tar_path)], stdout=files["tar.bz2"].open("wb"), check=False)
+        subprocess.run(["bzip2", "-c", str(log)], stdout=files["bz2"].open("wb"), check=False)
+    written: dict[str, Path] = {}
+    for key, path in files.items():
+        if path.exists() and path.stat().st_size > 0:
+            written[key] = path
+    written["tar"] = tar_path
+    return written
+
+
+def print_wave11(args: argparse.Namespace) -> None:
+    files = write_large_wave11(args.out)
+    jobs: list[tuple[str, list[str]]] = []
+    mapping = [
+        ("7z", "large.7z"),
+        ("rar", "large.rar"),
+        ("tar.xz", "large.tar.xz"),
+        ("tar.bz2", "large.tar.bz2"),
+        ("xz", "large.log.xz"),
+        ("bz2", "large.log.bz2"),
+    ]
+    for key, label in mapping:
+        path = files.get(key)
+        if path is None:
+            continue
+        jobs.append((f"drishti {label}", [str(DRISHTI), "--plain", str(path)]))
+        jobs.append((f"drishti {label} --all", [str(DRISHTI), "--plain", "--all", str(path)]))
+        if key == "7z" and tool_exists("7z"):
+            jobs.append((f"7z l {label}", ["7z", "l", str(path)]))
+        if key == "rar":
+            if tool_exists("unrar"):
+                jobs.append((f"unrar l {label}", ["unrar", "l", str(path)]))
+            elif tool_exists("rar"):
+                jobs.append((f"rar l {label}", ["rar", "l", str(path)]))
+            if tool_exists("bsdtar"):
+                jobs.append((f"bsdtar -tvf {label}", ["bsdtar", "-tvf", str(path)]))
+        if key in ("tar.xz", "tar.bz2"):
+            if tool_exists("tar"):
+                jobs.append((f"tar -tvf {label}", ["tar", "-tvf", str(path)]))
+            if tool_exists("bsdtar"):
+                jobs.append((f"bsdtar -tvf {label}", ["bsdtar", "-tvf", str(path)]))
+            jobs.append(
+                (
+                    f"python -m tarfile -l {label}",
+                    [sys.executable, "-m", "tarfile", "-l", str(path)],
+                )
+            )
+        if key in ("xz", "tar.xz") and tool_exists("xz"):
+            jobs.append((f"xz -l {label}", ["xz", "-l", str(path)]))
+        if key == "xz" and tool_exists("xz"):
+            jobs.append((f"xz -dc {label} | head", ["bash", "-lc", f"xz -dc {path} | head"]))
+        if key == "bz2" and tool_exists("bzcat"):
+            jobs.append((f"bzcat {label} | head", ["bash", "-lc", f"bzcat {path} | head"]))
+        elif key == "bz2" and tool_exists("bzip2"):
+            jobs.append((f"bzip2 -dc {label} | head", ["bash", "-lc", f"bzip2 -dc {path} | head"]))
+    for key, path in files.items():
+        print(f"{key} {path.stat().st_size} bytes")
+    print("| Command | Wall ms | CPU ms | Peak RSS MiB |")
+    print("| --- | --- | --- | --- |")
+    run_measure_table(jobs, args.runs)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--out", type=Path, default=Path("/tmp/drishti-wave5-bench"))
-    parser.add_argument("--wave", choices=["4", "5", "6", "7", "8", "9", "10", "all"], default="all")
+    parser.add_argument("--wave", choices=["4", "5", "6", "7", "8", "9", "10", "11", "all"], default="all")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
@@ -1025,6 +1125,8 @@ def main() -> int:
         print_wave9(args)
     if args.wave in ("10", "all"):
         print_wave10(args)
+    if args.wave in ("11", "all"):
+        print_wave11(args)
     return 0
 
 

@@ -74,6 +74,18 @@ priv fn magic_kind(prefix: [u8]) -> Option<Kind> {
     if starts_with_bytes(prefix, b"PK\x03\x04") || starts_with_bytes(prefix, b"PK\x05\x06") || starts_with_bytes(prefix, b"PK\x07\x08") {
         return .Some(.Zip)
     }
+    if starts_with_bytes(prefix, b"7z\xbc\xaf\x27\x1c") {
+        return .Some(.SevenZ)
+    }
+    if starts_with_bytes(prefix, b"Rar!\x1a\x07\x01\x00") || starts_with_bytes(prefix, b"Rar!\x1a\x07\x00") {
+        return .Some(.Rar)
+    }
+    if starts_with_bytes(prefix, b"\xfd7zXZ\x00") {
+        return .Some(.Xz)
+    }
+    if starts_with_bytes(prefix, b"BZh") {
+        return .Some(.Bz2)
+    }
     if starts_with_bytes(prefix, b"\x1f\x8b") {
         return .Some(.Gzip)
     }
@@ -429,6 +441,13 @@ priv fn kind_from_ext(ext: str) -> Option<Kind> {
         "taz" => .Some(.Gzip),
         "zst" => .Some(.Zstd),
         "tzst" => .Some(.Zstd),
+        "7z" => .Some(.SevenZ),
+        "rar" => .Some(.Rar),
+        "xz" => .Some(.Xz),
+        "txz" => .Some(.Xz),
+        "bz2" => .Some(.Bz2),
+        "tbz2" => .Some(.Bz2),
+        "tbz" => .Some(.Bz2),
         "pdf" => .Some(.Pdf),
         "pptx" => .Some(.Pptx),
         "docx" => .Some(.Docx),

@@ -1,0 +1,453 @@
+namespace drishti
+
+pub struct RarEntry {
+    pub name: str
+    pub size: u64
+    pub packed: u64
+    pub mtime: u64
+    pub host: str
+    pub method: str
+    pub is_dir: bool
+    pub solid: bool
+    pub encrypted: bool
+    pub unsafe_name: bool
+}
+
+pub struct RarList {
+    pub entries: Vec<RarEntry>
+    pub files: u64
+    pub dirs: u64
+    pub bytes: u64
+    pub version: str
+    pub solid: bool
+    pub encrypted: bool
+    pub multivolume: bool
+    pub truncated: bool
+    pub notes: Vec<str>
+}
+
+pub fn rar_parse(path: str, data: [u8]) -> RarList fails { Error } {
+    if data.len() >= 8 && starts_with_bytes(data, b"Rar!\x1a\x07\x01\x00") {
+        return rar5_parse(path, data)?
+    }
+    if data.len() >= 7 && starts_with_bytes(data, b"Rar!\x1a\x07\x00") {
+        return rar4_parse(path, data)?
+    }
+    if data.len() < 8 && (starts_with_bytes(data, b"Rar!") || data.len() < 7) {
+        fail .Malformed { path: path.clone(), detail: "truncated RAR archive" }
+    }
+    fail .Malformed { path: path.clone(), detail: "not a RAR archive" }
+}
+
+priv fn rar4_parse(path: str, data: [u8]) -> RarList fails { Error } {
+    let entries = Vec.new()
+    let notes = Vec.new()
+    let files: u64 = 0
+    let dirs: u64 = 0
+    let bytes: u64 = 0
+    let solid = false
+    let encrypted = false
+    let multivolume = false
+    let truncated = false
+    let at: u64 = 7
+    while at + 7 <= data.len() && entries.len() < ARC_MAX_ENTRIES {
+        let crc = std.bytes.load_u16_le(data, at)
+        let kind = data[at + 2]
+        let flags = std.bytes.load_u16_le(data, at + 3)
+        let hsize = std.bytes.load_u16_le(data, at + 5).to_u64()
+        if hsize < 7 || at + hsize > data.len() {
+            truncated = true
+            break
+        }
+        let body_crc = crc32_bytes(data[(at + 2)..(at + hsize)]) & 0xffff
+        if body_crc != crc.to_u64() {
+            fail .Malformed { path: path.clone(), detail: "RAR4 header CRC mismatch" }
+        }
+        if kind == 0x73 {
+            if (flags & 0x0008) != 0 {
+                solid = true
+            }
+            if (flags & 0x0080) != 0 {
+                encrypted = true
+            }
+            if (flags & 0x0001) != 0 {
+                multivolume = true
+            }
+            at += hsize
+            continue
+        }
+        if kind == 0x7b {
+            break
+        }
+        if kind != 0x74 {
+            let skip = hsize
+            if (flags & 0x8000) != 0 && at + hsize + 4 <= data.len() {
+                skip += std.bytes.load_u32_le(data, at + 7).to_u64()
+            }
+            at += skip
+            continue
+        }
+        if hsize < 32 {
+            fail .Malformed { path: path.clone(), detail: "truncated RAR4 file header" }
+        }
+        let packed = std.bytes.load_u32_le(data, at + 7).to_u64()
+        let size = std.bytes.load_u32_le(data, at + 11).to_u64()
+        let host = rar4_host(data[at + 15])
+        let dos = std.bytes.load_u32_le(data, at + 20)
+        let method = rar4_method(data[at + 25])
+        let name_size = std.bytes.load_u16_le(data, at + 26).to_u64()
+        if 32 + name_size > hsize {
+            fail .Malformed { path: path.clone(), detail: "truncated RAR4 file name" }
+        }
+        let name = rar_clip(lossy(data[(at + 32)..(at + 32 + name_size)]))
+        let is_dir = (flags & 0x00e0) == 0x00e0
+        let file_solid = (flags & 0x0010) != 0
+        let file_enc = (flags & 0x0004) != 0
+        if file_solid {
+            solid = true
+        }
+        if file_enc {
+            encrypted = true
+        }
+        let unsafe_name = path_is_unsafe(name)
+        if unsafe_name {
+            notes.push("path traversal name displayed only")
+        }
+        entries.push(RarEntry {
+            name,
+            size,
+            packed,
+            mtime: rar4_dos_unix(dos),
+            host,
+            method,
+            is_dir,
+            solid: file_solid,
+            encrypted: file_enc,
+            unsafe_name,
+        })
+        if is_dir {
+            dirs += 1
+        } else {
+            files += 1
+            bytes += size
+        }
+        at += hsize + packed
+        if at > data.len() {
+            truncated = true
+            break
+        }
+    }
+    if at < data.len() && entries.is_empty() && !truncated {
+        truncated = at + 7 > data.len()
+    }
+    RarList { entries, files, dirs, bytes, version: "RAR4", solid, encrypted, multivolume, truncated, notes }
+}
+
+priv fn rar5_parse(path: str, data: [u8]) -> RarList fails { Error } {
+    let entries = Vec.new()
+    let notes = Vec.new()
+    let files: u64 = 0
+    let dirs: u64 = 0
+    let bytes: u64 = 0
+    let solid = false
+    let encrypted = false
+    let multivolume = false
+    let truncated = false
+    let at: u64 = 8
+    while at + 5 <= data.len() && entries.len() < ARC_MAX_ENTRIES {
+        let crc = std.bytes.load_u32_le(data, at)
+        let cur = at + 4
+        let hsize = rar_vint(path, data, mut cur)?
+        let header_start = cur
+        if hsize > data.len() - header_start {
+            truncated = true
+            break
+        }
+        let header_end = header_start + hsize
+        if crc32_bytes(data[(at + 4)..header_end]) != crc {
+            fail .Malformed { path: path.clone(), detail: "RAR5 header CRC mismatch" }
+        }
+        let htype = rar_vint(path, data, mut cur)?
+        let flags = rar_vint(path, data, mut cur)?
+        let extra: u64 = 0
+        let data_size: u64 = 0
+        if (flags & 1) != 0 {
+            extra = rar_vint(path, data, mut cur)?
+        }
+        if (flags & 2) != 0 {
+            data_size = rar_vint(path, data, mut cur)?
+        }
+        if htype == 1 {
+            let aflags = rar_vint(path, data, mut cur)?
+            if (aflags & 0x0001) != 0 {
+                multivolume = true
+            }
+            if (aflags & 0x0002) != 0 {
+                let _ = rar_vint(path, data, mut cur)?
+            }
+            if (aflags & 0x0004) != 0 {
+                solid = true
+            }
+        } else {
+            if htype == 4 {
+                encrypted = true
+            } else {
+                if htype == 5 {
+                    break
+                } else {
+                    if htype == 2 || htype == 3 {
+                        let parsed = rar5_file(path, data, mut cur, header_end, extra, htype == 2)?
+                        if parsed.encrypted {
+                            encrypted = true
+                        }
+                        if parsed.solid {
+                            solid = true
+                        }
+                        if parsed.unsafe_name {
+                            notes.push("path traversal name displayed only")
+                        }
+                        if htype == 2 {
+                            parsed.packed = data_size
+                            if parsed.is_dir {
+                                dirs += 1
+                            } else {
+                                files += 1
+                                bytes += parsed.size
+                            }
+                            entries.push(parsed)
+                        }
+                    }
+                }
+            }
+        }
+        at = header_end + data_size
+        if at > data.len() {
+            truncated = true
+            break
+        }
+    }
+    if entries.is_empty() && data.len() < 16 {
+        truncated = true
+    }
+    RarList { entries, files, dirs, bytes, version: "RAR5", solid, encrypted, multivolume, truncated, notes }
+}
+
+priv fn rar5_file(path: str, data: [u8], mut cur: u64, header_end: u64, extra: u64, is_file: bool) -> RarEntry fails { Error } {
+    let fflags = rar_vint(path, data, mut cur)?
+    let size = rar_vint(path, data, mut cur)?
+    let attr = rar_vint(path, data, mut cur)?
+    let mtime: u64 = 0
+    if (fflags & 0x0002) != 0 {
+        if cur + 4 > header_end {
+            fail .Malformed { path: path.clone(), detail: "truncated RAR5 mtime" }
+        }
+        mtime = std.bytes.load_u32_le(data, cur).to_u64()
+        cur += 4
+    }
+    if (fflags & 0x0004) != 0 {
+        if cur + 4 > header_end {
+            fail .Malformed { path: path.clone(), detail: "truncated RAR5 CRC" }
+        }
+        cur += 4
+    }
+    let comp = rar_vint(path, data, mut cur)?
+    let host_id = rar_vint(path, data, mut cur)?
+    let name_len = rar_vint(path, data, mut cur)?
+    if name_len > ARC_NAME_CAP || cur + name_len > header_end {
+        fail .Malformed { path: path.clone(), detail: "truncated RAR5 file name" }
+    }
+    let name = rar_clip(lossy(data[cur..(cur + name_len)]))
+    cur += name_len
+    if mtime == 0 && extra > 0 && extra <= header_end {
+        mtime = rar5_extra_mtime(data, header_end - extra, header_end)
+    }
+    let method_id = (comp >> 7) & 7
+    let method = rar5_method(method_id)
+    let solid = (comp & 0x40) != 0
+    let is_dir = (fflags & 0x0001) != 0 || (attr & 0x10) != 0
+    let encrypted = extra > 0 && rar5_extra_encrypted(data, header_end - extra, header_end)
+    let _ = is_file
+    RarEntry {
+        name: name.clone(),
+        size,
+        packed: 0,
+        mtime,
+        host: rar5_host(host_id),
+        method,
+        is_dir,
+        solid,
+        encrypted,
+        unsafe_name: path_is_unsafe(name),
+    }
+}
+
+priv fn rar5_extra_encrypted(data: [u8], start: u64, end: u64) -> bool {
+    let at = start
+    while at < end {
+        let cur = at
+        let size = rar_vint_loose(data, mut cur, end)
+        if size == 0 || cur + size > end {
+            break
+        }
+        let rec_end = cur + size
+        let kind = rar_vint_loose(data, mut cur, rec_end)
+        if kind == 1 {
+            return true
+        }
+        at = rec_end
+    }
+    false
+}
+
+priv fn rar5_extra_mtime(data: [u8], start: u64, end: u64) -> u64 {
+    let at = start
+    while at < end {
+        let cur = at
+        let size = rar_vint_loose(data, mut cur, end)
+        if size == 0 || cur + size > end {
+            break
+        }
+        let rec_end = cur + size
+        let kind = rar_vint_loose(data, mut cur, rec_end)
+        if kind == 3 && cur < rec_end {
+            let flags = rar_vint_loose(data, mut cur, rec_end)
+            let unix = (flags & 0x0001) != 0
+            if (flags & 0x0002) != 0 {
+                if unix && cur + 4 <= rec_end {
+                    return std.bytes.load_u32_le(data, cur).to_u64()
+                }
+                if !unix && cur + 8 <= rec_end {
+                    return sz_filetime_unix_rar(std.bytes.load_u64_le(data, cur))
+                }
+            }
+        }
+        at = rec_end
+    }
+    0
+}
+
+priv fn sz_filetime_unix_rar(ft: u64) -> u64 {
+    let epoch = 116_444_736_000_000_000
+    if ft < epoch {
+        return 0
+    }
+    (ft - epoch) / 10_000_000
+}
+
+priv fn rar_vint(path: str, data: [u8], mut at: u64) -> u64 fails { Error } {
+    let value: u64 = 0
+    let shift: u64 = 0
+    let n: u64 = 0
+    while n < 10 {
+        if at >= data.len() {
+            fail .Malformed { path: path.clone(), detail: "truncated RAR vint" }
+        }
+        let b = data[at]
+        at += 1
+        value |= (b & 0x7f).to_u64() << shift
+        if (b & 0x80) == 0 {
+            return value
+        }
+        shift += 7
+        n += 1
+    }
+    fail .Malformed { path: path.clone(), detail: "RAR vint is too long" }
+}
+
+priv fn rar_vint_loose(data: [u8], mut at: u64, end: u64) -> u64 {
+    let value: u64 = 0
+    let shift: u64 = 0
+    let n: u64 = 0
+    while n < 10 && at < end {
+        let b = data[at]
+        at += 1
+        value |= (b & 0x7f).to_u64() << shift
+        if (b & 0x80) == 0 {
+            return value
+        }
+        shift += 7
+        n += 1
+    }
+    0
+}
+
+priv fn rar4_host(id: u8) -> str {
+    match id {
+        0 => "MS-DOS",
+        1 => "OS/2",
+        2 => "Windows",
+        3 => "Unix",
+        4 => "Mac OS",
+        5 => "BeOS",
+        _ => "other",
+    }
+}
+
+priv fn rar5_host(id: u64) -> str {
+    if id == 0 {
+        "Windows"
+    } else {
+        if id == 1 {
+            "Unix"
+        } else {
+            "other"
+        }
+    }
+}
+
+priv fn rar4_method(m: u8) -> str {
+    match m {
+        0x30 => "store",
+        0x31 => "fastest",
+        0x32 => "fast",
+        0x33 => "normal",
+        0x34 => "good",
+        0x35 => "best",
+        _ => "unknown",
+    }
+}
+
+priv fn rar5_method(m: u64) -> str {
+    match m {
+        0 => "store",
+        1 => "fastest",
+        2 => "fast",
+        3 => "normal",
+        4 => "good",
+        5 => "best",
+        _ => "unknown",
+    }
+}
+
+priv fn rar4_dos_unix(dos: u32) -> u64 {
+    let t = dos.to_u64()
+    let year = 1980 + (t >> 25)
+    let month = (t >> 21) & 15
+    let day = (t >> 16) & 31
+    let hour = (t >> 11) & 31
+    let min = (t >> 5) & 63
+    let sec = (t & 31) * 2
+    rar_civil_unix(year, month, day, hour, min, sec)
+}
+
+priv fn rar_civil_unix(year: u64, month: u64, day: u64, hour: u64, min: u64, sec: u64) -> u64 {
+    if month == 0 || day == 0 {
+        return 0
+    }
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    days * 86400 + hour * 3600 + min * 60 + sec
+}
+
+priv fn rar_clip(name: str) -> str {
+    if name.len() <= ARC_NAME_CAP {
+        name.clone()
+    } else {
+        name[0..ARC_NAME_CAP].clone()
+    }
+}

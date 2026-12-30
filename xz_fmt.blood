@@ -1,0 +1,256 @@
+namespace drishti
+
+pub struct XzBlock {
+    pub dict: u64
+    pub check: str
+    pub compressed: u64
+    pub uncompressed: u64
+    pub has_csize: bool
+    pub has_usize: bool
+}
+
+pub struct XzInfo {
+    pub ok: bool
+    pub check: str
+    pub blocks: Vec<XzBlock>
+    pub streams: u64
+    pub truncated: bool
+}
+
+pub fn xz_inspect(path: str, data: [u8]) -> XzInfo fails { Error } {
+    if starts_with_bytes(data, b"\xfd7zXZ\x00") && data.len() < 12 {
+        fail .Malformed { path: path.clone(), detail: "truncated xz stream" }
+    }
+    if data.len() < 12 || !starts_with_bytes(data, b"\xfd7zXZ\x00") {
+        fail .Malformed { path: path.clone(), detail: "not an xz stream" }
+    }
+    let blocks = Vec.new()
+    let streams: u64 = 0
+    let truncated = false
+    let check_name = "unknown"
+    let at: u64 = 0
+    while at + 12 <= data.len() && streams < 1024 {
+        if !starts_with_bytes(data[at..data.len()], b"\xfd7zXZ\x00") {
+            if streams == 0 {
+                fail .Malformed { path: path.clone(), detail: "not an xz stream" }
+            }
+            break
+        }
+        if crc32_bytes(data[(at + 6)..(at + 8)]) != std.bytes.load_u32_le(data, at + 8) {
+            fail .Malformed { path: path.clone(), detail: "xz stream header CRC mismatch" }
+        }
+        let check_id = data[at + 7] & 15
+        check_name = xz_check_name(check_id)
+        at += 12
+        streams += 1
+        while at < data.len() {
+            if data[at] == 0 {
+                break
+            }
+            if blocks.len() >= 65_536 {
+                fail .Limit { path: path.clone(), detail: "xz block count exceeds the safety cap" }
+            }
+            let header_size = (data[at].to_u64() + 1) * 4
+            if header_size > data.len() - at {
+                truncated = true
+                break
+            }
+            let header_end = at + header_size
+            if crc32_bytes(data[at..(header_end - 4)]) != std.bytes.load_u32_le(data, header_end - 4) {
+                fail .Malformed { path: path.clone(), detail: "xz block header CRC mismatch" }
+            }
+            let flags = data[at + 1]
+            let cur = at + 2
+            let csize: u64 = 0
+            let usize: u64 = 0
+            let has_c = (flags & 0x40) != 0
+            let has_u = (flags & 0x80) != 0
+            if has_c {
+                csize = xz_vli(path, data, mut cur, header_end - 4)?
+            }
+            if has_u {
+                usize = xz_vli(path, data, mut cur, header_end - 4)?
+            }
+            let filter = xz_vli(path, data, mut cur, header_end - 4)?
+            let props_size = xz_vli(path, data, mut cur, header_end - 4)?
+            let dict: u64 = 0
+            if filter == 0x21 && props_size == 1 && cur < header_end - 4 {
+                dict = lzma2_dict_size(data[cur])?
+            }
+            blocks.push(XzBlock { dict, check: check_name.clone(), compressed: csize, uncompressed: usize, has_csize: has_c, has_usize: has_u })
+            at = header_end
+            if has_c {
+                let pad = (4 - (csize % 4)) % 4
+                at += csize + pad + xz_check_size_id(check_id)
+            } else {
+                // Compressed size is optional; skip the rest of this stream's blocks via the index if present.
+                break
+            }
+            if at > data.len() {
+                truncated = true
+                break
+            }
+        }
+        if truncated {
+            break
+        }
+        if at >= data.len() {
+            truncated = true
+            break
+        }
+        // skip index + footer if present
+        let index_start = at
+        at += 1
+        let count = xz_vli_loose(data, mut at)
+        for _ in 0..count {
+            let _ = xz_vli_loose(data, mut at)
+            let _ = xz_vli_loose(data, mut at)
+        }
+        let pad = (4 - ((at - index_start) % 4)) % 4
+        at += pad + 4
+        if at + 12 <= data.len() {
+            at += 12
+        } else {
+            truncated = true
+            break
+        }
+        while at < data.len() && data[at] == 0 {
+            at += 1
+        }
+    }
+    XzInfo { ok: true, check: check_name, blocks, streams, truncated }
+}
+
+pub fn xz_decode_all(path: str, data: [u8], max_out: u64) -> Vec<u8> fails { Error } {
+    let info = xz_inspect(path, data)?
+    let out = Vec.new()
+    let at: u64 = 0
+    let streams: u64 = 0
+    while at + 12 <= data.len() && streams < 1024 {
+        if !starts_with_bytes(arc_copy_range(data, at, 6), b"\xfd7zXZ\x00") {
+            break
+        }
+        let check_id = data[at + 7] & 15
+        at += 12
+        streams += 1
+        while at < data.len() && data[at] != 0 {
+            let header_size = (data[at].to_u64() + 1) * 4
+            if header_size > data.len() - at {
+                fail .Malformed { path: path.clone(), detail: "truncated xz block header" }
+            }
+            let flags = data[at + 1]
+            let cur = at + 2
+            let header_end = at + header_size
+            let csize: u64 = 0
+            if (flags & 0x40) != 0 {
+                csize = xz_vli(path, data, mut cur, header_end - 4)?
+            }
+            if (flags & 0x80) != 0 {
+                let _ = xz_vli(path, data, mut cur, header_end - 4)?
+            }
+            let filter = xz_vli(path, data, mut cur, header_end - 4)?
+            let props_size = xz_vli(path, data, mut cur, header_end - 4)?
+            if filter != 0x21 || props_size != 1 || cur >= header_end - 4 {
+                fail .Malformed { path: path.clone(), detail: "unsupported xz filter" }
+            }
+            let prop = data[cur]
+            let payload_at = header_end
+            let payload_end = data.len()
+            if csize > 0 {
+                if csize > data.len() - payload_at {
+                    fail .Malformed { path: path.clone(), detail: "truncated xz block payload" }
+                }
+                payload_end = payload_at + csize
+            }
+            let payload = arc_copy_range(data, payload_at, payload_end - payload_at)
+            let room = if max_out > out.len() { max_out - out.len() } else { 0 }
+            let decoded = lzma2_decode(path, prop, payload, room)?
+            for b in decoded.data {
+                out.push(b)
+            }
+            let used = if csize > 0 { csize } else { decoded.consumed }
+            let pad = (4 - (used % 4)) % 4
+            at = payload_at + used + pad + xz_check_size_id(check_id)
+            if out.len() >= max_out {
+                return out
+            }
+        }
+        // skip index/footer loosely
+        if at < data.len() && data[at] == 0 {
+            let index_start = at
+            at += 1
+            let count = xz_vli_loose(data, mut at)
+            for _ in 0..count {
+                let _ = xz_vli_loose(data, mut at)
+                let _ = xz_vli_loose(data, mut at)
+            }
+            at += (4 - ((at - index_start) % 4)) % 4
+            at += 4
+            if at + 12 <= data.len() {
+                at += 12
+            }
+        }
+        while at < data.len() && data[at] == 0 {
+            at += 1
+        }
+    }
+    let _ = info
+    out
+}
+
+priv fn xz_vli(path: str, data: [u8], mut at: u64, limit: u64) -> u64 fails { Error } {
+    let value: u64 = 0
+    let shift: u64 = 0
+    let n: u64 = 0
+    while n < 9 {
+        if at >= limit || at >= data.len() {
+            fail .Malformed { path: path.clone(), detail: "truncated xz integer" }
+        }
+        let b = data[at]
+        at += 1
+        value |= (b & 0x7f).to_u64() << shift
+        if (b & 0x80) == 0 {
+            return value
+        }
+        shift += 7
+        n += 1
+    }
+    fail .Malformed { path: path.clone(), detail: "xz integer is too long" }
+}
+
+priv fn xz_vli_loose(data: [u8], mut at: u64) -> u64 {
+    let value: u64 = 0
+    let shift: u64 = 0
+    let n: u64 = 0
+    while n < 9 && at < data.len() {
+        let b = data[at]
+        at += 1
+        value |= (b & 0x7f).to_u64() << shift
+        if (b & 0x80) == 0 {
+            return value
+        }
+        shift += 7
+        n += 1
+    }
+    0
+}
+
+pub fn xz_check_name(id: u8) -> str {
+    match id {
+        0 => "None",
+        1 => "CRC32",
+        4 => "CRC64",
+        10 => "SHA-256",
+        _ => "unknown",
+    }
+}
+
+priv fn xz_check_size_id(id: u8) -> u64 {
+    match id {
+        0 => 0,
+        1 => 4,
+        4 => 8,
+        10 => 32,
+        _ => 0,
+    }
+}

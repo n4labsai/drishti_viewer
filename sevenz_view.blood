@@ -1,0 +1,127 @@
+namespace drishti
+
+pub fn render_7z_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let data = read_all(path)?
+    render_7z_bytes(path, data, opts, mut out)?
+}
+
+pub fn render_7z_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if opts.nest >= ARC_MAX_NEST {
+        fail .Limit { path: path.clone(), detail: "nested archive depth limit reached" }
+    }
+    let listing = sevenz_parse(path, data, arc_budget(opts))?
+    if !opts.entry.is_empty() {
+        sevenz_render_entry(path, data, listing, opts, mut out)?
+        return
+    }
+    let cap = arc_entry_cap(opts)
+    let limit = if opts.all || cap == 0 { listing.entries.len() } else { std.num.min(cap, listing.entries.len()) }
+    if !opts.plain {
+        let extra = ""
+        extra.push_u64(limit)
+        extra.push(" entries")
+        header_line(mut out, path, .SevenZ, extra, opts.color)
+        out.push_str("format: 7z\n")
+        out.push_str("next_header: offset=")
+        out.push_str(push_u64_str(listing.next_off))
+        out.push_str(" size=")
+        out.push_str(push_u64_str(listing.next_size))
+        out.push_byte('\n')
+        out.push_str("header: ")
+        out.push_str(if listing.encoded_header { "encoded" } else { "plain" })
+        out.push_byte('\n')
+        if !listing.method.is_empty() {
+            out.push_str("method: ")
+            out.push_str(listing.method)
+            out.push_byte('\n')
+        }
+        out.push_str(if listing.solid { "solid: yes\n" } else { "solid: no\n" })
+        out.push_str(if listing.encrypted { "encrypted: yes\n" } else { "encrypted: no\n" })
+    }
+    let table = Table.new()
+    table.headers = ["type", "size", "mtime", "attr", "method", "name"]
+    for e in listing.entries {
+        let name = e.name.clone()
+        if e.unsafe_name {
+            name.push("  [unsafe path]")
+        }
+        let kind = if e.is_dir { "dir" } else { "file" }
+        table.rows.push([kind, human_size(e.size), arc_mtime_str(e.mtime, true), e.attr.clone(), e.method.clone(), name])
+    }
+    let shown = Table.new()
+    shown.headers = table.headers
+    for i in 0..limit {
+        shown.rows.push(table.rows[i].clone())
+    }
+    render_table(shown, 0, mut out)
+    if !opts.all && table.rows.len() > limit {
+        out.push_str("... ")
+        out.push_str(push_u64_str(table.rows.len() - limit))
+        out.push_str(" more entries (pass --all)\n")
+    }
+    if !opts.plain {
+        out.push_str("files: ")
+        out.push_str(push_u64_str(listing.files))
+        out.push_str("  dirs: ")
+        out.push_str(push_u64_str(listing.dirs))
+        out.push_str("  bytes: ")
+        out.push_str(push_u64_str(listing.bytes))
+        out.push_byte('\n')
+        for n in listing.notes {
+            out.push_str("note: ")
+            out.push_str(n)
+            out.push_byte('\n')
+        }
+        out.push_str("inspect a stored entry with --entry PATH\n")
+    }
+}
+
+priv fn sevenz_render_entry(path: str, data: [u8], listing: SevenZList, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    for e in listing.entries {
+        if e.name == opts.entry {
+            if e.is_dir {
+                out.push_str("directory ")
+                out.push_str(e.name)
+                out.push_byte('\n')
+                return
+            }
+            if !e.copy {
+                out.push_str("note: --entry is only supported for stored/copy 7z entries\n")
+                return
+            }
+            if e.data_at > data.len() || e.size > data.len() - e.data_at {
+                fail .Malformed { path: path.clone(), detail: "truncated 7z stored entry" }
+            }
+            let take = std.num.min(e.size, ARC_HEAD_BYTES)
+            let payload = arc_copy_range(data, e.data_at, take)
+            let kind = detect(e.name, payload, false)
+            let nested = Options { nest: opts.nest + 1, entry: "", ..wave11_opts(opts) }
+            render_bytes(e.name, payload, kind, nested, mut out)?
+            return
+        }
+    }
+    fail .Missing { path: opts.entry.clone() }
+}
+
+pub fn wave11_opts(o: Options) -> Options {
+    Options {
+        lines: o.lines,
+        all: o.all,
+        width: o.width,
+        color: o.color,
+        sheet: o.sheet.clone(),
+        entry: "",
+        plain: o.plain,
+        preview: o.preview,
+        page: o.page,
+        pages: o.pages.clone(),
+        slide: o.slide,
+        notes: o.notes,
+        chapter: o.chapter,
+        depth: o.depth,
+        stream: o.stream,
+        table: o.table.clone(),
+        batch: o.batch,
+        nest: o.nest,
+    }
+}

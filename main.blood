@@ -18,7 +18,7 @@ pub struct Args {
     plain: bool = false,
     @cli.Command(long: "sheet", help: "Excel or OpenDocument sheet name")
     sheet: str = "",
-    @cli.Command(long: "entry", help: "Inspect a path inside a zip, tar, gzip, or zstd archive")
+    @cli.Command(long: "entry", help: "Inspect a path inside a zip, tar, gzip, zstd, xz, bz2, or stored 7z archive")
     entry: str = "",
     @cli.Command(long: "detect", help: "Print the detected format and exit")
     detect: bool = false,

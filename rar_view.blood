@@ -1,0 +1,76 @@
+namespace drishti
+
+pub fn render_rar_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let data = read_all(path)?
+    render_rar_bytes(path, data, opts, mut out)?
+}
+
+pub fn render_rar_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) fails { Error } {
+    if opts.nest >= ARC_MAX_NEST {
+        fail .Limit { path: path.clone(), detail: "nested archive depth limit reached" }
+    }
+    if !opts.entry.is_empty() {
+        out.push_str("note: RAR --entry is unsupported; this viewer lists headers only\n")
+        return
+    }
+    let listing = rar_parse(path, data)?
+    if listing.entries.is_empty() && listing.truncated {
+        fail .Malformed { path: path.clone(), detail: "truncated RAR archive" }
+    }
+    let cap = arc_entry_cap(opts)
+    let limit = if opts.all || cap == 0 { listing.entries.len() } else { std.num.min(cap, listing.entries.len()) }
+    if !opts.plain {
+        let extra = ""
+        extra.push_u64(limit)
+        extra.push(" entries")
+        header_line(mut out, path, .Rar, extra, opts.color)
+        out.push_str("format: ")
+        out.push_str(listing.version)
+        out.push_byte('\n')
+        out.push_str(if listing.solid { "solid: yes\n" } else { "solid: no\n" })
+        out.push_str(if listing.encrypted { "encrypted: yes\n" } else { "encrypted: no\n" })
+        out.push_str(if listing.multivolume { "multivolume: yes\n" } else { "multivolume: no\n" })
+    }
+    let table = Table.new()
+    table.headers = ["type", "size", "packed", "mtime", "host", "method", "name"]
+    for e in listing.entries {
+        let name = e.name.clone()
+        if e.unsafe_name {
+            name.push("  [unsafe path]")
+        }
+        let kind = if e.is_dir { "dir" } else { "file" }
+        table.rows.push([kind, human_size(e.size), human_size(e.packed), arc_mtime_str(e.mtime, true), e.host.clone(), e.method.clone(), name])
+    }
+    let shown = Table.new()
+    shown.headers = table.headers
+    for i in 0..limit {
+        shown.rows.push(table.rows[i].clone())
+    }
+    render_table(shown, 0, mut out)
+    if !opts.all && table.rows.len() > limit {
+        out.push_str("... ")
+        out.push_str(push_u64_str(table.rows.len() - limit))
+        out.push_str(" more entries (pass --all)\n")
+    }
+    if !opts.plain {
+        out.push_str("files: ")
+        out.push_str(push_u64_str(listing.files))
+        out.push_str("  dirs: ")
+        out.push_str(push_u64_str(listing.dirs))
+        out.push_str("  bytes: ")
+        out.push_str(push_u64_str(listing.bytes))
+        out.push_byte('\n')
+        if listing.truncated {
+            out.push_str("note: RAR archive is truncated\n")
+        }
+        for n in listing.notes {
+            out.push_str("note: ")
+            out.push_str(n)
+            out.push_byte('\n')
+        }
+        out.push_str("RAR decompression is not supported\n")
+    }
+    if listing.truncated && opts.all {
+        fail .Malformed { path: path.clone(), detail: "truncated RAR archive" }
+    }
+}

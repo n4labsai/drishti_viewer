@@ -1,0 +1,832 @@
+namespace drishti
+
+pub struct SevenZEntry {
+    pub name: str
+    pub size: u64
+    pub packed: u64
+    pub mtime: u64
+    pub attr: str
+    pub method: str
+    pub is_dir: bool
+    pub empty: bool
+    pub crc: u32
+    pub has_crc: bool
+    pub unsafe_name: bool
+    pub copy: bool
+    pub data_at: u64
+}
+
+pub struct SevenZList {
+    pub entries: Vec<SevenZEntry>
+    pub files: u64
+    pub dirs: u64
+    pub bytes: u64
+    pub solid: bool
+    pub encrypted: bool
+    pub encoded_header: bool
+    pub method: str
+    pub truncated: bool
+    pub notes: Vec<str>
+    pub next_off: u64
+    pub next_size: u64
+}
+
+struct SzCursor {
+    data: Vec<u8>
+    at: u64
+}
+
+struct SzFolder {
+    method: str
+    copy: bool
+    aes: bool
+    props: Vec<u8>
+    unpack: u64
+    n_out: u64
+    pack_at: u64
+    pack_size: u64
+}
+
+pub fn sevenz_parse(path: str, data: [u8], budget: u64) -> SevenZList fails { Error } {
+    if starts_with_bytes(data, b"7z\xbc\xaf\x27\x1c") && data.len() < 32 {
+        fail .Malformed { path: path.clone(), detail: "truncated 7z archive" }
+    }
+    if data.len() < 32 || !starts_with_bytes(data, b"7z\xbc\xaf\x27\x1c") {
+        fail .Malformed { path: path.clone(), detail: "not a 7z archive" }
+    }
+    let start_crc = std.bytes.load_u32_le(data, 8)
+    if start_crc != crc32_bytes(data[12..32]) {
+        fail .Malformed { path: path.clone(), detail: "7z start header CRC mismatch" }
+    }
+    let next_off = std.bytes.load_u64_le(data, 12)
+    let next_size = std.bytes.load_u64_le(data, 20)
+    let next_crc = std.bytes.load_u32_le(data, 28)
+    if next_size > 16_777_216 {
+        fail .Limit { path: path.clone(), detail: "7z next header exceeds the safety cap" }
+    }
+    let hdr_at = 32 + next_off
+    if next_off > data.len() || hdr_at > data.len() || next_size > data.len() - hdr_at {
+        fail .Malformed { path: path.clone(), detail: "truncated 7z next header" }
+    }
+    let raw = arc_copy_range(data, hdr_at, next_size)
+    if next_crc != crc32_bytes(raw) {
+        fail .Malformed { path: path.clone(), detail: "7z next header CRC mismatch" }
+    }
+    let notes = Vec.new()
+    let encoded = raw.len() > 0 && raw[0] == 0x17
+    let header = if encoded {
+        sevenz_decode_header(path, data, raw, budget, mut notes)?
+    } else {
+        raw
+    }
+    sevenz_parse_header(path, data, header, encoded, next_off, next_size, notes)?
+}
+
+priv fn sevenz_decode_header(path: str, file: [u8], raw: [u8], budget: u64, mut notes: Vec<str>) -> Vec<u8> fails { Error } {
+    let cur = SzCursor { data: arc_copy(raw), at: 1 }
+    if sz_byte(path, mut cur)? != 0x06 {
+        fail .Malformed { path: path.clone(), detail: "7z encoded header is missing PackInfo" }
+    }
+    let pack_pos = sz_num(path, mut cur)?
+    let n_streams = sz_num(path, mut cur)?
+    if n_streams == 0 || n_streams > 1024 {
+        fail .Limit { path: path.clone(), detail: "7z encoded header stream count is invalid" }
+    }
+    let sizes = sz_read_sizes(path, mut cur, n_streams)?
+    sz_skip_crc_or_end(path, mut cur)?
+    if sz_byte(path, mut cur)? != 0x07 {
+        fail .Malformed { path: path.clone(), detail: "7z encoded header is missing UnpackInfo" }
+    }
+    let folders = sz_read_folders(path, mut cur)?
+    if folders.is_empty() {
+        fail .Malformed { path: path.clone(), detail: "7z encoded header has no folders" }
+    }
+    let folder = folders[0].clone()
+    let packed_at = 32 + pack_pos
+    let packed_size = sizes[0]
+    if packed_at > file.len() || packed_size > file.len() - packed_at {
+        fail .Malformed { path: path.clone(), detail: "truncated 7z encoded header payload" }
+    }
+    let packed = arc_copy_range(file, packed_at, packed_size)
+    sevenz_decode_folder(path, folder, packed, budget, mut notes)?
+}
+
+priv fn sevenz_decode_folder(path: str, folder: SzFolder, packed: [u8], budget: u64, mut notes: Vec<str>) -> Vec<u8> fails { Error } {
+    if folder.aes {
+        notes.push("encrypted 7z header or stream")
+        fail .Malformed { path: path.clone(), detail: "encrypted 7z streams are not decoded" }
+    }
+    if folder.copy {
+        if packed.len() > budget {
+            fail .Limit { path: path.clone(), detail: "7z copy stream exceeds the decompressed-bytes budget" }
+        }
+        return arc_copy(packed)
+    }
+    if folder.method == "LZMA" {
+        return lzma1_decode(path, folder.props, packed, folder.unpack, budget)?
+    }
+    if folder.method == "LZMA2" {
+        if folder.props.is_empty() {
+            fail .Malformed { path: path.clone(), detail: "7z LZMA2 folder is missing properties" }
+        }
+        let decoded = lzma2_decode(path, folder.props[0], packed, budget)?
+        return decoded.data
+    }
+    notes.push("unsupported 7z coder")
+    fail .Malformed { path: path.clone(), detail: "unsupported 7z coder" }
+}
+
+priv fn sevenz_parse_header(path: str, file: [u8], header: [u8], encoded: bool, next_off: u64, next_size: u64, notes: Vec<str>) -> SevenZList fails { Error } {
+    let cur = SzCursor { data: arc_copy(header), at: 0 }
+    let id = sz_byte(path, mut cur)?
+    if id != 0x01 {
+        fail .Malformed { path: path.clone(), detail: "7z header is not a Header block" }
+    }
+    let folders = Vec.new()
+    let pack_pos: u64 = 0
+    let pack_sizes = Vec.new()
+    let sub_sizes = Vec.new()
+    let sub_crc = Vec.new()
+    let sub_has_crc = Vec.new()
+    while true {
+        let nid = sz_byte(path, mut cur)?
+        if nid == 0x00 {
+            break
+        }
+        if nid == 0x02 || nid == 0x03 {
+            sz_skip_props(path, mut cur)?
+            continue
+        }
+        if nid == 0x04 {
+            let streams = sz_read_streams(path, mut cur)?
+            pack_pos = streams.0
+            pack_sizes = streams.1
+            folders = streams.2
+            sub_sizes = streams.3
+            sub_crc = streams.4
+            sub_has_crc = streams.5
+            continue
+        }
+        if nid == 0x05 {
+            return sevenz_read_files(path, file, mut cur, folders, pack_pos, pack_sizes, sub_sizes, sub_crc, sub_has_crc, encoded, next_off, next_size, notes)?
+        }
+        fail .Malformed { path: path.clone(), detail: "unknown 7z header id" }
+    }
+    SevenZList {
+        entries: [],
+        files: 0,
+        dirs: 0,
+        bytes: 0,
+        solid: false,
+        encrypted: false,
+        encoded_header: encoded,
+        method: "",
+        truncated: false,
+        notes: notes.clone(),
+        next_off,
+        next_size,
+    }
+}
+
+priv fn sz_read_streams(path: str, mut cur: SzCursor) -> (u64, Vec<u64>, Vec<SzFolder>, Vec<u64>, Vec<u32>, Vec<bool>) fails { Error } {
+    let pack_pos: u64 = 0
+    let pack_sizes = Vec.new()
+    if sz_peek(cur) == 0x06 {
+        let _ = sz_byte(path, mut cur)?
+        pack_pos = sz_num(path, mut cur)?
+        let n = sz_num(path, mut cur)?
+        if n > ARC_MAX_ENTRIES {
+            fail .Limit { path: path.clone(), detail: "7z pack stream count exceeds the safety cap" }
+        }
+        pack_sizes = sz_read_sizes(path, mut cur, n)?
+        sz_skip_crc_or_end(path, mut cur)?
+    }
+    let folders = Vec.new()
+    if sz_peek(cur) == 0x07 {
+        let _ = sz_byte(path, mut cur)?
+        folders = sz_read_folders(path, mut cur)?
+    }
+    let sub_sizes = Vec.new()
+    let sub_crc = Vec.new()
+    let sub_has = Vec.new()
+    if sz_peek(cur) == 0x08 {
+        let _ = sz_byte(path, mut cur)?
+        let parsed = sz_read_substreams(path, mut cur, folders)?
+        sub_sizes = parsed.0
+        sub_crc = parsed.1
+        sub_has = parsed.2
+    } else {
+        for f in folders {
+            sub_sizes.push(f.unpack)
+            sub_crc.push(0)
+            sub_has.push(false)
+        }
+    }
+    if sz_peek(cur) == 0x00 {
+        let _ = sz_byte(path, mut cur)?
+    }
+    (pack_pos, pack_sizes, folders, sub_sizes, sub_crc, sub_has)
+}
+
+priv fn sz_read_folders(path: str, mut cur: SzCursor) -> Vec<SzFolder> fails { Error } {
+    if sz_byte(path, mut cur)? != 0x0b {
+        fail .Malformed { path: path.clone(), detail: "7z UnpackInfo is missing Folder" }
+    }
+    let n = sz_num(path, mut cur)?
+    if n > ARC_MAX_ENTRIES {
+        fail .Limit { path: path.clone(), detail: "7z folder count exceeds the safety cap" }
+    }
+    let external = sz_byte(path, mut cur)?
+    if external != 0 {
+        fail .Malformed { path: path.clone(), detail: "external 7z folders are not supported" }
+    }
+    let folders = Vec.new()
+    for _ in 0..n {
+        folders.push(sz_read_folder(path, mut cur)?)
+    }
+    if sz_byte(path, mut cur)? != 0x0c {
+        fail .Malformed { path: path.clone(), detail: "7z folder unpack sizes are missing" }
+    }
+    for i in 0..folders.len() {
+        let n_out = if folders[i].n_out == 0 { 1 } else { folders[i].n_out }
+        let last: u64 = 0
+        for _ in 0..n_out {
+            last = sz_num(path, mut cur)?
+            if last > TAR_MAX_SIZE {
+                fail .Limit { path: path.clone(), detail: "7z unpack size exceeds the safety cap" }
+            }
+        }
+        folders[i].unpack = last
+    }
+    if sz_peek(cur) == 0x0a {
+        let _ = sz_byte(path, mut cur)?
+        sz_read_crc_vec(path, mut cur, folders.len())?
+    }
+    if sz_peek(cur) == 0x00 {
+        let _ = sz_byte(path, mut cur)?
+    }
+    folders
+}
+
+priv fn sz_read_folder(path: str, mut cur: SzCursor) -> SzFolder fails { Error } {
+    let n_coders = sz_num(path, mut cur)?
+    if n_coders == 0 || n_coders > 16 {
+        fail .Limit { path: path.clone(), detail: "7z coder count is invalid" }
+    }
+    let method = ""
+    let copy = true
+    let aes = false
+    let props = Vec.new()
+    let total_in: u64 = 0
+    let total_out: u64 = 0
+    for _ in 0..n_coders {
+        let flag = sz_byte(path, mut cur)?
+        let id_size = (flag & 15).to_u64()
+        let id = sz_take(path, mut cur, id_size)?
+        let in_n: u64 = 1
+        let out_n: u64 = 1
+        if (flag & 0x10) != 0 {
+            in_n = sz_num(path, mut cur)?
+            out_n = sz_num(path, mut cur)?
+        }
+        total_in += in_n
+        total_out += out_n
+        let coder_props = Vec.new()
+        if (flag & 0x20) != 0 {
+            let psz = sz_num(path, mut cur)?
+            if psz > 64 {
+                fail .Limit { path: path.clone(), detail: "7z coder properties exceed the safety cap" }
+            }
+            coder_props = sz_take(path, mut cur, psz)?
+        }
+        let name = sz_method_name(id)
+        if method.is_empty() || name != "Copy" {
+            method = name.clone()
+            props = coder_props
+        }
+        if name != "Copy" {
+            copy = false
+        }
+        if name == "AES" {
+            aes = true
+        }
+        if (flag & 0x80) != 0 {
+            fail .Malformed { path: path.clone(), detail: "unsupported 7z alternative coder" }
+        }
+    }
+    let bind = if n_coders > 0 { n_coders - 1 } else { 0 }
+    for _ in 0..bind {
+        let _ = sz_num(path, mut cur)?
+        let _ = sz_num(path, mut cur)?
+    }
+    let packed_streams = if total_in > bind { total_in - bind } else { 1 }
+    if packed_streams > 1 {
+        for _ in 1..packed_streams {
+            let _ = sz_num(path, mut cur)?
+        }
+    }
+    SzFolder { method, copy, aes, props, unpack: 0, n_out: total_out, pack_at: 0, pack_size: 0 }
+}
+
+priv fn sz_read_substreams(path: str, mut cur: SzCursor, folders: Vec<SzFolder>) -> (Vec<u64>, Vec<u32>, Vec<bool>) fails { Error } {
+    let counts: Vec<u64> = Vec.new()
+    for _ in 0..folders.len() {
+        counts.push(1)
+    }
+    let sizes = Vec.new()
+    let crcs = Vec.new()
+    let has = Vec.new()
+    for i in 0..folders.len() {
+        sizes.push(folders[i].unpack)
+    }
+    while true {
+        let id = sz_peek(cur)
+        if id == 0x00 {
+            let _ = sz_byte(path, mut cur)?
+            break
+        }
+        if id == 0x0d {
+            let _ = sz_byte(path, mut cur)?
+            for i in 0..folders.len() {
+                counts[i] = sz_num(path, mut cur)?
+                if counts[i] > ARC_MAX_ENTRIES {
+                    fail .Limit { path: path.clone(), detail: "7z substream count exceeds the safety cap" }
+                }
+            }
+            continue
+        }
+        if id == 0x09 {
+            let _ = sz_byte(path, mut cur)?
+            sizes = []
+            for i in 0..folders.len() {
+                let n = counts[i]
+                if n == 0 {
+                    continue
+                }
+                let sum: u64 = 0
+                for _ in 1..n {
+                    let s = sz_num(path, mut cur)?
+                    sizes.push(s)
+                    sum += s
+                }
+                if folders[i].unpack < sum {
+                    fail .Malformed { path: path.clone(), detail: "7z substream sizes exceed the folder size" }
+                }
+                sizes.push(folders[i].unpack - sum)
+            }
+            continue
+        }
+        if id == 0x0a {
+            let _ = sz_byte(path, mut cur)?
+            let total = if sizes.is_empty() { folders.len() } else { sizes.len() }
+            let got = sz_read_crc_vec(path, mut cur, total)?
+            crcs = got.0
+            has = got.1
+            continue
+        }
+        break
+    }
+    if sizes.is_empty() {
+        for i in 0..folders.len() {
+            sizes.push(folders[i].unpack)
+        }
+    }
+    while crcs.len() < sizes.len() {
+        crcs.push(0)
+        has.push(false)
+    }
+    (sizes, crcs, has)
+}
+
+priv fn sevenz_read_files(path: str, file: [u8], mut cur: SzCursor, folders: Vec<SzFolder>, pack_pos: u64, pack_sizes: Vec<u64>, sub_sizes: Vec<u64>, sub_crc: Vec<u32>, sub_has: Vec<bool>, encoded: bool, next_off: u64, next_size: u64, notes: Vec<str>) -> SevenZList fails { Error } {
+    let notes_out = notes.clone()
+    let n = sz_num(path, mut cur)?
+    if n > ARC_MAX_ENTRIES {
+        fail .Limit { path: path.clone(), detail: "7z file count exceeds the safety cap" }
+    }
+    let empty_stream = Vec.filled(n, false)
+    let empty_file = Vec.new()
+    let names = Vec.new()
+    let mtimes = Vec.filled(n, 0)
+    let attrs = Vec.filled(n, 0)
+    while true {
+        let pid = sz_byte(path, mut cur)?
+        if pid == 0x00 {
+            break
+        }
+        let size = sz_num(path, mut cur)?
+        if size > 16_777_216 {
+            fail .Limit { path: path.clone(), detail: "7z property exceeds the safety cap" }
+        }
+        let payload = sz_take(path, mut cur, size)?
+        if pid == 0x0e {
+            empty_stream = sz_bits(payload, n)
+        } else {
+            if pid == 0x0f {
+                empty_file = sz_bits(payload, sz_count_true(empty_stream))
+            } else {
+                if pid == 0x11 {
+                    names = sz_read_names(path, payload, n)?
+                } else {
+                    if pid == 0x14 {
+                        mtimes = sz_read_times(payload, n)
+                    } else {
+                        if pid == 0x15 {
+                            attrs = sz_read_attrs(payload, n)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if names.len() < n {
+        let padded = names.clone()
+        padded.reserve(n - padded.len())
+        while padded.len() < n {
+            padded.push("")
+        }
+        names = padded
+    }
+    let entries = Vec.new()
+    let files: u64 = 0
+    let dirs: u64 = 0
+    let bytes: u64 = 0
+    let stream_i: u64 = 0
+    let empty_i: u64 = 0
+    let pack_cursor = 32 + pack_pos
+    let folder_i: u64 = 0
+    let folder_stream: u64 = 0
+    let solid = folders.len() == 1 && n > 1
+    let encrypted = false
+    let method = if folders.is_empty() { "" } else { folders[0].method.clone() }
+    for f in folders {
+        if f.aes {
+            encrypted = true
+        }
+        if f.method != method && !method.is_empty() {
+            notes_out.push("mixed 7z methods")
+        }
+    }
+    let folder_pack_at = pack_cursor
+    let folder_pack_size: u64 = 0
+    if !pack_sizes.is_empty() {
+        folder_pack_size = pack_sizes[0]
+    }
+    for i in 0..n {
+        let is_empty = empty_stream[i]
+        let is_dir = false
+        let size: u64 = 0
+        let copy = false
+        let data_at: u64 = 0
+        let packed: u64 = 0
+        let crc: u32 = 0
+        let has_crc = false
+        if is_empty {
+            is_dir = true
+            if empty_i < empty_file.len() && empty_file[empty_i] {
+                is_dir = false
+            }
+            empty_i += 1
+        } else {
+            if stream_i < sub_sizes.len() {
+                size = sub_sizes[stream_i]
+            }
+            if stream_i < sub_crc.len() {
+                crc = sub_crc[stream_i]
+                has_crc = stream_i < sub_has.len() && sub_has[stream_i]
+            }
+            if folder_i < folders.len() {
+                copy = folders[folder_i].copy && !folders[folder_i].aes
+                packed = folder_pack_size
+                data_at = folder_pack_at
+                if copy {
+                    data_at = folder_pack_at + folder_stream
+                }
+                folder_stream += size
+            }
+            stream_i += 1
+        }
+        let name = names[i].clone()
+        let unsafe_name = path_is_unsafe(name)
+        if unsafe_name {
+            notes_out.push("path traversal name displayed only")
+        }
+        let attr = sz_attr_str(attrs[i], is_dir)
+        entries.push(SevenZEntry {
+            name: sz_clip(name),
+            size,
+            packed,
+            mtime: mtimes[i],
+            attr,
+            method: if is_dir || size == 0 { "" } else { method.clone() },
+            is_dir,
+            empty: is_empty && !is_dir,
+            crc,
+            has_crc,
+            unsafe_name,
+            copy,
+            data_at,
+        })
+        if is_dir {
+            dirs += 1
+        } else {
+            files += 1
+            bytes += size
+        }
+    }
+    let _ = file
+    SevenZList {
+        entries,
+        files,
+        dirs,
+        bytes,
+        solid,
+        encrypted,
+        encoded_header: encoded,
+        method,
+        truncated: false,
+        notes: notes_out,
+        next_off,
+        next_size,
+    }
+}
+
+priv fn sz_read_names(path: str, payload: [u8], n: u64) -> Vec<str> fails { Error } {
+    if payload.is_empty() {
+        fail .Malformed { path: path.clone(), detail: "truncated 7z name table" }
+    }
+    if payload[0] != 0 {
+        fail .Malformed { path: path.clone(), detail: "external 7z names are not supported" }
+    }
+    let names = Vec.new()
+    let i: u64 = 1
+    let cur = Vec.new()
+    while i + 1 < payload.len() && names.len() < n {
+        let ch = payload[i].to_u64() | (payload[i + 1].to_u64() << 8)
+        i += 2
+        if ch == 0 {
+            names.push(sz_utf16(cur))
+            cur = []
+        } else {
+            if ch < 128 {
+                cur.push(ch.to_u8())
+            } else {
+                cur.push('?')
+            }
+        }
+    }
+    names
+}
+
+priv fn sz_utf16(bytes: Vec<u8>) -> str {
+    lossy(bytes)
+}
+
+priv fn sz_read_times(payload: [u8], n: u64) -> Vec<u64> {
+    let out = Vec.filled(n, 0)
+    if payload.is_empty() {
+        return out
+    }
+    let all = payload[0] != 0
+    let i: u64 = 1
+    let defined = Vec.filled(n, all)
+    if !all {
+        defined = sz_bits(payload[1..payload.len()], n)
+        i = 1 + (n + 7) / 8
+    }
+    if i < payload.len() && payload[i] != 0 {
+        return out
+    }
+    i += 1
+    for k in 0..n {
+        if defined[k] && i + 8 <= payload.len() {
+            let ft = std.bytes.load_u64_le(payload, i)
+            out[k] = sz_filetime_unix(ft)
+            i += 8
+        }
+    }
+    out
+}
+
+priv fn sz_filetime_unix(ft: u64) -> u64 {
+    let epoch = 116_444_736_000_000_000
+    if ft < epoch {
+        return 0
+    }
+    (ft - epoch) / 10_000_000
+}
+
+priv fn sz_read_attrs(payload: [u8], n: u64) -> Vec<u64> {
+    let out = Vec.filled(n, 0)
+    if payload.is_empty() {
+        return out
+    }
+    let all = payload[0] != 0
+    let i: u64 = 1
+    let defined = Vec.filled(n, all)
+    if !all {
+        defined = sz_bits(payload[1..payload.len()], n)
+        i = 1 + (n + 7) / 8
+    }
+    if i < payload.len() && payload[i] != 0 {
+        return out
+    }
+    i += 1
+    for k in 0..n {
+        if defined[k] && i + 4 <= payload.len() {
+            out[k] = std.bytes.load_u32_le(payload, i).to_u64()
+            i += 4
+        }
+    }
+    out
+}
+
+priv fn sz_attr_str(attr: u64, is_dir: bool) -> str {
+    let s = ""
+    if is_dir || (attr & 0x10) != 0 {
+        s.push("D")
+    } else {
+        s.push("-")
+    }
+    if (attr & 0x01) != 0 {
+        s.push("R")
+    }
+    if (attr & 0x20) != 0 {
+        s.push("A")
+    }
+    s
+}
+
+priv fn sz_bits(payload: [u8], n: u64) -> Vec<bool> {
+    let out = Vec.filled(n, false)
+    for i in 0..n {
+        let byte = i / 8
+        if byte >= payload.len() {
+            break
+        }
+        let bit = 7 - (i % 8)
+        out[i] = ((payload[byte].to_u64() >> bit) & 1) != 0
+    }
+    out
+}
+
+priv fn sz_count_true(bits: Vec<bool>) -> u64 {
+    let n: u64 = 0
+    for b in bits {
+        if b {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn sz_read_sizes(path: str, mut cur: SzCursor, n: u64) -> Vec<u64> fails { Error } {
+    if sz_byte(path, mut cur)? != 0x09 {
+        fail .Malformed { path: path.clone(), detail: "7z PackInfo is missing sizes" }
+    }
+    let sizes = Vec.new()
+    for _ in 0..n {
+        sizes.push(sz_num(path, mut cur)?)
+    }
+    sizes
+}
+
+priv fn sz_skip_crc_or_end(path: str, mut cur: SzCursor) fails { Error } {
+    let id = sz_peek(cur)
+    if id == 0x00 {
+        let _ = sz_byte(path, mut cur)?
+        return
+    }
+    if id == 0x0a {
+        let _ = sz_byte(path, mut cur)?
+        let _ = sz_byte(path, mut cur)?
+        return
+    }
+}
+
+priv fn sz_read_crc_vec(path: str, mut cur: SzCursor, n: u64) -> (Vec<u32>, Vec<bool>) fails { Error } {
+    let all = sz_byte(path, mut cur)? != 0
+    let defined = Vec.filled(n, all)
+    if !all {
+        let nbytes = (n + 7) / 8
+        let bits = sz_take(path, mut cur, nbytes)?
+        defined = sz_bits(bits, n)
+    }
+    let crcs = Vec.new()
+    let has = Vec.new()
+    for i in 0..n {
+        if defined[i] {
+            let raw = sz_take(path, mut cur, 4)?
+            crcs.push(std.bytes.load_u32_le(raw, 0))
+            has.push(true)
+        } else {
+            crcs.push(0)
+            has.push(false)
+        }
+    }
+    (crcs, has)
+}
+
+priv fn sz_skip_props(path: str, mut cur: SzCursor) fails { Error } {
+    while true {
+        let id = sz_byte(path, mut cur)?
+        if id == 0 {
+            return
+        }
+        let size = sz_num(path, mut cur)?
+        let _ = sz_take(path, mut cur, size)?
+    }
+}
+
+priv fn sz_method_name(id: [u8]) -> str {
+    if id.len() == 1 && id[0] == 0x00 {
+        return "Copy"
+    }
+    if id.len() == 1 && id[0] == 0x21 {
+        return "LZMA2"
+    }
+    if id.len() == 3 && id[0] == 0x03 && id[1] == 0x01 && id[2] == 0x01 {
+        return "LZMA"
+    }
+    if id.len() == 3 && id[0] == 0x03 && id[1] == 0x04 && id[2] == 0x01 {
+        return "PPMd"
+    }
+    if id.len() == 4 && id[0] == 0x06 && id[1] == 0xf1 && id[2] == 0x07 && id[3] == 0x01 {
+        return "AES"
+    }
+    if id.len() == 1 && id[0] == 0x03 {
+        return "Delta"
+    }
+    "other"
+}
+
+priv fn sz_num(path: str, mut cur: SzCursor) -> u64 fails { Error } {
+    let first = sz_byte(path, mut cur)?
+    if first < 0x80 {
+        return first.to_u64()
+    }
+    let extra: u64 = 0
+    let mask: u8 = 0x80
+    while extra < 8 && (first & mask) != 0 {
+        extra += 1
+        mask = mask >> 1
+    }
+    let value: u64 = 0
+    for k in 0..extra {
+        let b = sz_byte(path, mut cur)?
+        value |= b.to_u64() << (8 * k)
+    }
+    if extra < 8 {
+        value |= (first & (mask - 1)).to_u64() << (8 * extra)
+    }
+    value
+}
+
+priv fn sz_byte(path: str, mut cur: SzCursor) -> u8 fails { Error } {
+    if cur.at >= cur.data.len() {
+        fail .Malformed { path: path.clone(), detail: "truncated 7z header" }
+    }
+    let b = cur.data[cur.at]
+    cur.at += 1
+    b
+}
+
+priv fn sz_peek(cur: SzCursor) -> u8 {
+    if cur.at >= cur.data.len() {
+        0
+    } else {
+        cur.data[cur.at]
+    }
+}
+
+priv fn sz_take(path: str, mut cur: SzCursor, n: u64) -> Vec<u8> fails { Error } {
+    if n > cur.data.len() - cur.at {
+        fail .Malformed { path: path.clone(), detail: "truncated 7z header field" }
+    }
+    let out = Vec.new()
+    for _ in 0..n {
+        out.push(cur.data[cur.at])
+        cur.at += 1
+    }
+    out
+}
+
+priv fn sz_clip(name: str) -> str {
+    if name.len() <= ARC_NAME_CAP {
+        name.clone()
+    } else {
+        name[0..ARC_NAME_CAP].clone()
+    }
+}
+
+pub fn arc_copy_range(data: [u8], at: u64, n: u64) -> Vec<u8> {
+    let out = Vec.new()
+    if at >= data.len() {
+        return out
+    }
+    let end = std.num.min(data.len(), at + n)
+    for i in at..end {
+        out.push(data[i])
+    }
+    out
+}

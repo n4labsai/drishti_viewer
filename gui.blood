@@ -643,6 +643,10 @@ priv fn gui_badge_color(kind: Kind, is_dir: bool, badge: str) -> u32 {
         .Tar => 0x6d6d6d,
         .Gzip => 0xb45309,
         .Zstd => 0x1d4ed8,
+        .SevenZ => 0x6d6d6d,
+        .Rar => 0x7c2d12,
+        .Xz => 0x0f766e,
+        .Bz2 => 0xb45309,
         _ => 0x3d444d,
     }
 }

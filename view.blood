@@ -83,6 +83,22 @@ pub fn render_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { s
         render_zstd_path(path, opts, mut out)?
         return
     }
+    if kind is .SevenZ {
+        render_7z_path(path, opts, mut out)?
+        return
+    }
+    if kind is .Rar {
+        render_rar_path(path, opts, mut out)?
+        return
+    }
+    if kind is .Xz {
+        render_xz_path(path, opts, mut out)?
+        return
+    }
+    if kind is .Bz2 {
+        render_bz2_path(path, opts, mut out)?
+        return
+    }
     let data = read_all(path)?
     render_bytes(path, data, kind, opts, mut out)?
 }
@@ -114,6 +130,10 @@ pub fn render_bytes(path: str, data: [u8], kind: Kind, opts: Options, mut out: s
         .Tar => render_tar_bytes(path, data, opts, mut out)?,
         .Gzip => render_gzip_bytes(path, data, opts, mut out)?,
         .Zstd => render_zstd_bytes(path, data, opts, mut out)?,
+        .SevenZ => render_7z_bytes(path, data, opts, mut out)?,
+        .Rar => render_rar_bytes(path, data, opts, mut out)?,
+        .Xz => render_xz_bytes(path, data, opts, mut out)?,
+        .Bz2 => render_bz2_bytes(path, data, opts, mut out)?,
         .Xlsx => render_xlsx_bytes(path, data, opts, mut out)?,
         .Docx => render_docx_bytes(path, data, opts, mut out)?,
         .Pdf => render_pdf_bytes(path, data, opts, mut out)?,

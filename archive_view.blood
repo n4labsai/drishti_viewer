@@ -234,7 +234,7 @@ priv fn compressed_preview(path: str, mut pump: ArcPump, sniff: [u8], opts: Opti
         }
     }
     let kind = detect("decompressed.bin", head, false)
-    if kind is .Tar || kind is .Gzip || kind is .Zstd {
+    if kind is .Tar || kind is .Gzip || kind is .Zstd || kind is .SevenZ || kind is .Rar || kind is .Xz || kind is .Bz2 {
         if opts.nest >= ARC_MAX_NEST {
             out.push_str("note: nested archive depth limit reached\n")
             hex_preview(head, mut out)

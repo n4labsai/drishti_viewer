@@ -1,0 +1,102 @@
+namespace drishti
+
+pub fn render_bz2_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let data = read_all(path)?
+    render_bz2_bytes(path, data, opts, mut out)?
+}
+
+pub fn render_bz2_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let head = bz2_parse_head(data)
+    if !head.ok {
+        fail .Malformed { path: path.clone(), detail: "not a bzip2 stream" }
+    }
+    let decoded = Vec.new()
+    let blocks: u64 = 0
+    let truncated = false
+    let decode_err = ""
+    try {
+        let got = bz2_decode(path, data, arc_budget(opts))?
+        decoded = got.data
+        blocks = got.blocks
+        truncated = got.truncated
+    } catch {
+        Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+            decode_err = detail
+        },
+        Error.Missing { path: missing } => {
+            decode_err = missing
+        }
+    }
+    if decoded.is_empty() && !decode_err.is_empty() {
+        if opts.all || data.len() < 10 {
+            fail .Malformed { path: path.clone(), detail: decode_err }
+        }
+    }
+    if looks_tar_bytes(decoded) || path_looks_tar_bz2(path) {
+        if !opts.plain && opts.entry.is_empty() {
+            bz2_write_head(path, head, blocks, data.len(), opts, mut out)
+        }
+        if decoded.is_empty() {
+            if !decode_err.is_empty() {
+                out.push_str("note: ")
+                out.push_str(decode_err)
+                out.push_byte('\n')
+            }
+            if opts.all {
+                fail .Malformed { path: path.clone(), detail: "truncated or corrupt bzip2 stream" }
+            }
+            return
+        }
+        render_tar_bytes(path, decoded, opts, mut out)?
+        if truncated && !opts.plain {
+            out.push_str("note: compressed stream ended early (truncated)\n")
+        }
+        if truncated && opts.all {
+            fail .Malformed { path: path.clone(), detail: "compressed stream ended early (truncated)" }
+        }
+        return
+    }
+    if !opts.entry.is_empty() {
+        fail .Missing { path: opts.entry.clone() }
+    }
+    bz2_write_head(path, head, blocks, data.len(), opts, mut out)
+    if decoded.is_empty() {
+        if !decode_err.is_empty() {
+            out.push_str("note: ")
+            out.push_str(decode_err)
+            out.push_byte('\n')
+        }
+        if opts.all {
+            fail .Malformed { path: path.clone(), detail: if decode_err.is_empty() { "truncated or corrupt bzip2 stream" } else { decode_err.clone() } }
+        }
+        return
+    }
+    wave11_preview(path, decoded, opts, mut out)?
+    if truncated && !opts.plain {
+        out.push_str("note: bzip2 stream is truncated\n")
+    }
+}
+
+priv fn bz2_write_head(path: str, head: Bz2Head, blocks: u64, size: u64, opts: Options, mut out: std.bytes.Bytes) {
+    if opts.plain {
+        return
+    }
+    header_line(mut out, path, .Bz2, human_size(size), opts.color)
+    out.push_str("format: bzip2\n")
+    out.push_str("block_size: ")
+    out.push_str(push_u64_str(head.block_size))
+    out.push_byte('\n')
+    out.push_str("level: ")
+    out.push_str(push_u64_str((head.level - '0').to_u64()))
+    out.push_byte('\n')
+    if blocks > 0 {
+        out.push_str("blocks: ")
+        out.push_str(push_u64_str(blocks))
+        out.push_byte('\n')
+    }
+}
+
+priv fn path_looks_tar_bz2(path: str) -> bool {
+    let base = std.text.ascii_lower_str(file_name(path))
+    base.ends_with(".tar.bz2") || base.ends_with(".tbz2") || base.ends_with(".tbz")
+}

@@ -48,6 +48,10 @@ pub enum Kind {
     Tar
     Gzip
     Zstd
+    SevenZ
+    Rar
+    Xz
+    Bz2
 }
 
 pub fn Kind.label(k: Kind) -> str {
@@ -96,12 +100,16 @@ pub fn Kind.label(k: Kind) -> str {
         .Tar => "tar",
         .Gzip => "gzip",
         .Zstd => "zstd",
+        .SevenZ => "7z",
+        .Rar => "rar",
+        .Xz => "xz",
+        .Bz2 => "bz2",
     }
 }
 
 pub fn Kind.is_archive(k: Kind) -> bool {
     match k {
-        .Zip | .Tar | .Gzip | .Zstd => true,
+        .Zip | .Tar | .Gzip | .Zstd | .SevenZ | .Rar | .Xz | .Bz2 => true,
         _ => false,
     }
 }
