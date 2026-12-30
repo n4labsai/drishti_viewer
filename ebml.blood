@@ -1,0 +1,300 @@
+namespace drishti
+
+const EBML_MAX_ID_LEN: u64 = 4
+const EBML_MAX_SIZE_LEN: u64 = 8
+const EBML_READ_HDR: u64 = 16
+
+@derive(Copy)
+pub struct EbmlVint {
+    pub value: u64
+    pub len: u64
+    pub unknown: bool
+    pub ok: bool
+}
+
+pub struct EbmlElem {
+    pub at: u64
+    pub id: u64
+    pub id_len: u64
+    pub size_len: u64
+    pub hdr: u64
+    pub body_at: u64
+    pub body_len: u64
+    pub next: u64
+    pub unknown: bool
+}
+
+pub fn ebml_vint_len(first: u8) -> u64 {
+    if first >= 0x80 {
+        return 1
+    }
+    if first >= 0x40 {
+        return 2
+    }
+    if first >= 0x20 {
+        return 3
+    }
+    if first >= 0x10 {
+        return 4
+    }
+    if first >= 0x08 {
+        return 5
+    }
+    if first >= 0x04 {
+        return 6
+    }
+    if first >= 0x02 {
+        return 7
+    }
+    if first >= 0x01 {
+        return 8
+    }
+    0
+}
+
+pub fn ebml_decode_id(data: [u8], at: u64) -> EbmlVint {
+    if at >= data.len() {
+        return EbmlVint { value: 0, len: 0, unknown: false, ok: false }
+    }
+    let n = ebml_vint_len(data[at])
+    if n == 0 || n > EBML_MAX_ID_LEN || at + n > data.len() {
+        return EbmlVint { value: 0, len: n, unknown: false, ok: false }
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        value = (value << 8) | data[at + i].to_u64()
+        i += 1
+    }
+    EbmlVint { value, len: n, unknown: false, ok: true }
+}
+
+pub fn ebml_decode_size(data: [u8], at: u64) -> EbmlVint {
+    if at >= data.len() {
+        return EbmlVint { value: 0, len: 0, unknown: false, ok: false }
+    }
+    let n = ebml_vint_len(data[at])
+    if n == 0 || n > EBML_MAX_SIZE_LEN || at + n > data.len() {
+        return EbmlVint { value: 0, len: n, unknown: false, ok: false }
+    }
+    let shift: u64 = 8 - n
+    let marker: u64 = 1 << shift
+    let value = data[at].to_u64() & (marker - 1)
+    let i: u64 = 1
+    while i < n {
+        value = (value << 8) | data[at + i].to_u64()
+        i += 1
+    }
+    let ones_shift: u64 = 7 * n
+    let all_ones: u64 = (1 << ones_shift) - 1
+    EbmlVint { value, len: n, unknown: value == all_ones, ok: true }
+}
+
+pub fn ebml_uint(data: [u8], at: u64, n: u64) -> u64 {
+    if n == 0 || n > 8 || at + n > data.len() {
+        return 0
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        value = (value << 8) | data[at + i].to_u64()
+        i += 1
+    }
+    value
+}
+
+pub fn ebml_int(data: [u8], at: u64, n: u64) -> i64 {
+    let raw = ebml_uint(data, at, n)
+    if n == 0 || n > 8 {
+        return 0
+    }
+    let bits = n * 8
+    let sign_shift: u64 = bits - 1
+    let sign: u64 = 1 << sign_shift
+    if raw & sign == 0 {
+        return raw.to_i64()
+    }
+    if bits == 64 {
+        return raw.to_i64()
+    }
+    let ext: u64 = raw | (~0 << bits)
+    ext.to_i64()
+}
+
+pub fn ebml_float(data: [u8], at: u64, n: u64) -> f64 {
+    if n == 4 {
+        return ebml_f32(data, at)
+    }
+    if n == 8 {
+        return ebml_f64(data, at)
+    }
+    0.0
+}
+
+priv fn ebml_f32(data: [u8], at: u64) -> f64 {
+    if at + 4 > data.len() {
+        return 0.0
+    }
+    let bits = ebml_uint(data, at, 4)
+    let sign = bits >> 31
+    let exp = (bits >> 23) & 0xff
+    let frac = bits & 0x7fffff
+    ebml_from_ieee(sign, exp, frac, 127, 23)
+}
+
+priv fn ebml_f64(data: [u8], at: u64) -> f64 {
+    if at + 8 > data.len() {
+        return 0.0
+    }
+    let bits = ebml_uint(data, at, 8)
+    let sign = bits >> 63
+    let exp = (bits >> 52) & 0x7ff
+    let frac = bits & 0xfffffffffffff
+    ebml_from_ieee(sign, exp, frac, 1023, 52)
+}
+
+priv fn ebml_from_ieee(sign: u64, exp: u64, frac: u64, bias: u64, mant: u64) -> f64 {
+    if exp == 0 && frac == 0 {
+        return 0.0
+    }
+    let max_exp = if mant == 23 { 255 } else { 2047 }
+    if exp == max_exp {
+        return 0.0
+    }
+    let hidden: u64 = 1 << mant
+    let significand = if exp == 0 { frac } else { hidden | frac }
+    let unbiased: i64 = if exp == 0 { 1 - bias.to_i64() - mant.to_i64() } else { exp.to_i64() - bias.to_i64() - mant.to_i64() }
+    let value = significand.to_f64() * ebml_pow2(unbiased)
+    if sign == 1 {
+        0.0 - value
+    } else {
+        value
+    }
+}
+
+priv fn ebml_pow2(exp: i64) -> f64 {
+    let v: f64 = 1.0
+    if exp >= 0 {
+        let n = exp.to_u64()
+        if n > 1023 {
+            return 0.0
+        }
+        let i: u64 = 0
+        while i < n {
+            v = v * 2.0
+            i += 1
+        }
+        return v
+    }
+    let n = (0 - exp).to_u64()
+    if n > 1074 {
+        return 0.0
+    }
+    let i: u64 = 0
+    while i < n {
+        v = v / 2.0
+        i += 1
+    }
+    v
+}
+
+pub fn ebml_float_u64(data: [u8], at: u64, n: u64) -> u64 {
+    let v = ebml_float(data, at, n)
+    if v <= 0.0 {
+        return 0
+    }
+    v.to_u64()
+}
+
+pub fn ebml_read_elem(src: AudSrc, at: u64, parent_end: u64) -> EbmlElem needs { std.sys.Fs } fails { Error } {
+    if at >= parent_end || at >= src.size {
+        fail .Malformed { path: src.path.clone(), detail: "EBML element starts past parent or EOF" }
+    }
+    let remain = std.num.min(parent_end, src.size) - at
+    if remain < 2 {
+        fail .Malformed { path: src.path.clone(), detail: "truncated EBML element header" }
+    }
+    let take = std.num.min(remain, EBML_READ_HDR)
+    let hdr = aud_read(src, at, take)?
+    let id = ebml_decode_id(hdr, 0)
+    if !id.ok {
+        fail .Malformed { path: src.path.clone(), detail: "invalid EBML element ID VINT" }
+    }
+    if id.len > hdr.len() {
+        fail .Malformed { path: src.path.clone(), detail: "truncated EBML element ID" }
+    }
+    let size = ebml_decode_size(hdr, id.len)
+    if !size.ok {
+        fail .Malformed { path: src.path.clone(), detail: "invalid EBML element size VINT" }
+    }
+    let head = id.len + size.len
+    if head > hdr.len() {
+        fail .Malformed { path: src.path.clone(), detail: "truncated EBML size VINT" }
+    }
+    let body_at = at + head
+    if body_at > src.size || body_at > parent_end {
+        fail .Malformed { path: src.path.clone(), detail: "EBML element header extends past EOF" }
+    }
+    if size.unknown {
+        return EbmlElem {
+            at,
+            id: id.value,
+            id_len: id.len,
+            size_len: size.len,
+            hdr: head,
+            body_at,
+            body_len: 0,
+            next: parent_end,
+            unknown: true,
+        }
+    }
+    if size.value > src.size || body_at + size.value < body_at {
+        fail .Malformed { path: src.path.clone(), detail: "EBML element size extends past EOF" }
+    }
+    let end = body_at + size.value
+    if end > src.size {
+        fail .Malformed { path: src.path.clone(), detail: "EBML element size extends past EOF" }
+    }
+    if end > parent_end {
+        fail .Malformed { path: src.path.clone(), detail: "EBML child element extends past parent" }
+    }
+    EbmlElem {
+        at,
+        id: id.value,
+        id_len: id.len,
+        size_len: size.len,
+        hdr: head,
+        body_at,
+        body_len: size.value,
+        next: end,
+        unknown: false,
+    }
+}
+
+pub fn ebml_read_body(src: AudSrc, el: EbmlElem, cap: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if el.unknown {
+        fail .Malformed { path: src.path.clone(), detail: "cannot read unknown-size EBML body" }
+    }
+    if el.body_len > cap {
+        fail .Limit { path: src.path.clone(), detail: "EBML element exceeds read cap" }
+    }
+    if el.body_len == 0 {
+        return []
+    }
+    aud_read(src, el.body_at, el.body_len)?
+}
+
+pub fn ebml_utf8(path: str, data: [u8], cap: u64) -> str fails { Error } {
+    if data.len() > cap {
+        fail .Limit { path: path.clone(), detail: "EBML string exceeds length cap" }
+    }
+    aud_utf8_or_latin(data, 0, data.len())
+}
+
+pub fn ebml_is_master(id: u64) -> bool {
+    id == 0x1a45dfa3 || id == 0x18538067 || id == 0x114d9b74 || id == 0x4dbb || id == 0x1549a966 || id == 0x1654ae6b || id == 0xae || id == 0xe0 || id == 0xe1 || id == 0x1654ae6b || id == 0x1f43b675 || id == 0xa0 || id == 0x1c53bb6b || id == 0xbb || id == 0xb7 || id == 0x1941a469 || id == 0x61a7 || id == 0x1043a770 || id == 0x45b9 || id == 0xb6 || id == 0x80 || id == 0x1254c367 || id == 0x7373 || id == 0x63c0 || id == 0x67c8 || id == 0x6944 || id == 0x6911 || id == 0x5854 || id == 0x8e || id == 0xe9
+}
+
+pub fn ebml_segment_level(id: u64) -> bool {
+    id == 0x114d9b74 || id == 0x1549a966 || id == 0x1654ae6b || id == 0x1f43b675 || id == 0x1c53bb6b || id == 0x1941a469 || id == 0x1043a770 || id == 0x1254c367 || id == 0xec || id == 0xbf
+}

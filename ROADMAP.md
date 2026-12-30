@@ -89,12 +89,16 @@ Wave 7 viewers are written in Blood. MP3, FLAC, and OGG seek through tags and he
 
 Wave 8 viewers are written in Blood. The shared box walker handles 64-bit `largesize`, `size=0` to EOF, nested depth limits, and hostile sizes past EOF. `mdat` is measured and skipped. M4A waveform peaks and MP4/MOV thumbnails use ffmpeg when present and otherwise print a clear note. `--play` shells out to ffplay, mpv, or xdg-open when one is installed.
 
+### Wave 9
+
+| Format | Status |
+| --- | --- |
+| MKV (`.mkv`, `.mka`, `.mk3d`) | implemented: EBML header, SeekHead jumps, Info/Tracks/Tags/Chapters/Attachments/Cues, per-track table, optional ffmpeg storyboard or waveform and `--play` |
+| WebM (`.webm`, `.weba`) | implemented: DocType `webm`, VP8/VP9/AV1 and Opus/Vorbis tracks, live files without Duration estimated from the last Cluster timestamp |
+
+Wave 9 viewers are written in Blood. The shared EBML reader decodes 1–8 byte VINTs, rejects invalid markers, and treats unknown-size Segments and Clusters as live streams. Clusters and SimpleBlocks are skipped by size. Missing Duration is estimated from a bounded tail scan and marked as an estimate. Video storyboards and audio waveforms use ffmpeg when present and otherwise print a clear note.
+
 ## Upcoming waves
-
-### Audio / video
-
-- MKV
-- WebM
 
 ### Archives
 
@@ -115,5 +119,3 @@ Wave 8 viewers are written in Blood. The shared box walker handles 64-bit `large
 - ics
 - eml
 - mbox
-
-MKV and WebM are already detected. Dedicated viewers land in the waves above.

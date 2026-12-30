@@ -1,0 +1,215 @@
+namespace drishti
+
+fn render_wave9(path: str, opts: Options) -> str needs { std.sys.Fs, std.sys.Host } fails { Error, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    render_path(path, opts, mut out)?
+    out.to_str()?
+}
+
+test "ebml vint decode covers ids sizes and unknown length" {
+    let id1 = ebml_decode_id(b"\xae", 0)
+    assert id1.ok
+    assert id1.len == 1
+    assert id1.value == 0xae
+    let id4 = ebml_decode_id(b"\x1a\x45\xdf\xa3", 0)
+    assert id4.ok
+    assert id4.len == 4
+    assert id4.value == 0x1a45dfa3
+    let size1 = ebml_decode_size(b"\x81", 0)
+    assert size1.ok
+    assert size1.len == 1
+    assert size1.value == 1
+    assert !size1.unknown
+    let unk = ebml_decode_size(b"\xff", 0)
+    assert unk.ok
+    assert unk.unknown
+    let bad = ebml_decode_id(b"\x00\x01", 0)
+    assert !bad.ok
+    let size2 = ebml_decode_size(b"\x40\x80", 0)
+    assert size2.ok
+    assert size2.len == 2
+    assert size2.value == 128
+}
+
+test "detects mkv and webm by magic doctype and extension" {
+    assert detect("clip.webm", b"\x1a\x45\xdf\xa3....webm", false) == .Webm
+    assert detect("clip.mkv", b"\x1a\x45\xdf\xa3....matroska", false) == .Mkv
+    assert detect("blob.bin", b"\x1a\x45\xdf\xa3\x01\x00\x00\x00\x00\x00\x00\x1f\x42\x82\x84webm", false) == .Webm
+    assert detect("blob.bin", b"\x1a\x45\xdf\xa3........matroska", false) == .Mkv
+    assert detect("notes.mkv", b"xxxx", false) == .Mkv
+    assert detect("notes.mka", b"xxxx", false) == .Mkv
+    assert detect("notes.mk3d", b"xxxx", false) == .Mkv
+    assert detect("notes.webm", b"xxxx", false) == .Webm
+    assert detect("notes.weba", b"xxxx", false) == .Webm
+}
+
+test "detects wave 9 fixtures from disk" {
+    provide { std.sys.Host } {
+        assert detect_path("fixtures/sample_crafted.webm")? == .Webm
+        assert detect_path("fixtures/sample_crafted.mkv")? == .Mkv
+        assert detect_path("fixtures/sample_crafted.weba")? == .Webm
+        assert detect_path("fixtures/sample_crafted.mka")? == .Mkv
+        assert detect_path("fixtures/sample_live_crafted.webm")? == .Webm
+        assert detect_path("fixtures/sample_seek.webm")? == .Webm
+    }
+}
+
+test "crafted webm viewer shows vp9 opus duration and seekhead" {
+    provide { std.sys.Host } {
+        let text = render_wave9("fixtures/sample_crafted.webm", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert text.contains("[webm]")
+        assert text.contains("WebM")
+        assert text.contains("doctype: webm")
+        assert text.contains("VP9")
+        assert text.contains("Opus")
+        assert text.contains("32x24")
+        assert text.contains("duration:")
+        assert text.contains("title: Drishti WebM")
+        assert text.contains("TITLE=Drishti WebM")
+        assert text.contains("SeekHead")
+        let seek = render_wave9("fixtures/sample_seek.webm", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert seek.contains("VP9")
+        assert seek.contains("SeekHead")
+    }
+}
+
+test "crafted mkv viewer shows tracks tags chapters and attachments" {
+    provide { std.sys.Host } {
+        let text = render_wave9("fixtures/sample_crafted.mkv", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert text.contains("[mkv]")
+        assert text.contains("Matroska")
+        assert text.contains("H.264")
+        assert text.contains("AAC")
+        assert text.contains("UTF-8")
+        assert text.contains("32x24")
+        assert text.contains("TITLE=Drishti clip")
+        assert text.contains("ARTIST=N4 Labs")
+        assert text.contains("ALBUM=Wave 9")
+        assert text.contains("chapters:")
+        assert text.contains("Intro")
+        assert text.contains("Main")
+        assert text.contains("attachment: cover.png")
+        assert text.contains("image/png")
+        assert text.contains("cues:")
+        assert text.contains("forced")
+    }
+}
+
+test "audio-only webm and mka show opus or aac" {
+    provide { std.sys.Host } {
+        let weba = render_wave9("fixtures/sample_crafted.weba", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert weba.contains("[webm]")
+        assert weba.contains("Opus")
+        assert weba.contains("audio")
+        let mka = render_wave9("fixtures/sample_crafted.mka", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert mka.contains("[mkv]")
+        assert mka.contains("AAC")
+    }
+}
+
+test "missing duration is estimated from last cluster timestamp" {
+    provide { std.sys.Host } {
+        let text = render_wave9("fixtures/sample_live_crafted.webm", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert text.contains("estimate")
+        assert text.contains("duration estimated from last Cluster timestamp")
+        assert text.contains("VP8")
+        assert !text.contains("duration: 0s")
+    }
+}
+
+test "ffmpeg webm and mkv fixtures parse when present" {
+    provide { std.sys.Host } {
+        let webm = render_wave9("fixtures/sample.webm", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert webm.contains("WebM")
+        assert webm.contains("VP9")
+        assert webm.contains("Opus")
+        let mkv = render_wave9("fixtures/sample.mkv", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert mkv.contains("Matroska")
+        assert mkv.contains("H.264")
+        assert mkv.contains("AAC")
+        assert mkv.contains("Intro")
+        let live = render_wave9("fixtures/sample_live.webm", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert live.contains("WebM")
+        assert live.contains("estimate")
+        let weba = render_wave9("fixtures/sample.weba", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert weba.contains("Opus")
+        let mka = render_wave9("fixtures/sample.mka", Options { color: false, all: true, preview: false, ..Options.defaults() })?
+        assert mka.contains("AAC")
+    }
+}
+
+test "truncated and corrupt wave 9 files fail softly" {
+    provide { std.sys.Host } {
+        let paths = [
+            "fixtures/truncated.webm",
+            "fixtures/truncated.mkv",
+            "fixtures/corrupt.webm",
+            "fixtures/corrupt.mkv",
+            "fixtures/corrupt_vint.mkv",
+            "fixtures/corrupt_nest.mkv",
+            "fixtures/corrupt_string.webm",
+            "fixtures/corrupt_unknown.webm",
+            "fixtures/corrupt_maxlen.webm",
+        ]
+        for path in paths {
+            let text = ""
+            try {
+                text = render_wave9(path, Options { color: false, all: true, preview: false, ..Options.defaults() })?
+            } catch {
+                Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                    text = detail
+                },
+                Error.Missing { path: missing } => {
+                    text = missing
+                },
+                std.Malformed { .. } => {
+                    text = "truncated"
+                }
+            }
+            assert text.contains("EBML") || text.contains("truncated") || text.contains("missing") || text.contains("VINT") || text.contains("nesting") || text.contains("string") || text.contains("unknown") || text.contains("EOF") || text.contains("DocType") || text.contains("Segment") || text.contains("depth") || text.contains("range") || text.contains("Matroska")
+        }
+    }
+}
+
+test "gui badges cover mkv and webm" {
+    assert gui_badge(.Mkv, false) == "MKV"
+    assert gui_badge(.Webm, false) == "WEBM"
+    assert gui_badge_for_path("fixtures/sample_crafted.mkv", .Mkv, false) == "MKV"
+    assert gui_badge_for_path("fixtures/sample_crafted.webm", .Webm, false) == "WEBM"
+    assert gui_badge_for_path("clip.mka", .Mkv, false) == "MKA"
+    assert gui_badge_for_path("clip.weba", .Webm, false) == "WEBA"
+}
+
+test "fuzz-ish truncation of wave 9 fixtures does not crash" {
+    provide { std.sys.Host } {
+        let paths = ["fixtures/sample_crafted.webm", "fixtures/sample_crafted.mkv", "fixtures/sample_live_crafted.webm"]
+        for path in paths {
+            let data = read_all(path)?
+            let n = std.num.min(data.len(), 24)
+            let i: u64 = 0
+            while i < n {
+                let cut = data[0..i]
+                let kind = detect(path, cut, false)
+                let out = std.bytes.Bytes.new()
+                try {
+                    render_bytes(path, cut, kind, Options { color: false, all: true, preview: false, ..Options.defaults() }, mut out)?
+                } catch {
+                    Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                        assert detail.len() < 1_000_000
+                    },
+                    Error.Missing { path: missing } => {
+                        assert !missing.is_empty()
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+test "cli detect prints mkv and webm labels" {
+    provide { std.sys.Host } {
+        assert detect_path("fixtures/sample_crafted.mkv")?.label() == "mkv"
+        assert detect_path("fixtures/sample_crafted.webm")?.label() == "webm"
+    }
+}

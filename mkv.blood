@@ -1,0 +1,1353 @@
+namespace drishti
+
+const MKV_MAX_ELEMS: u64 = 4096
+const MKV_MAX_DEPTH: u64 = 12
+const MKV_MAX_TRACKS: u64 = 32
+const MKV_MAX_TAGS: u64 = 64
+const MKV_MAX_CHAPTERS: u64 = 64
+const MKV_MAX_ATTACH: u64 = 32
+const MKV_MAX_CUES: u64 = 100_000
+const MKV_MAX_CLUSTERS: u64 = 4096
+const MKV_META_CAP: u64 = 1_048_576
+const MKV_STR_CAP: u64 = 4096
+const MKV_HEAD_SCAN: u64 = 65_536
+const MKV_TAIL_SCAN: u64 = 1_048_576
+const MKV_CLUSTER_SCAN: u64 = 2_097_152
+const MKV_DATE_UNIX: u64 = 978_307_200
+
+const EBML_ID_EBML: u64 = 0x1a45dfa3
+const EBML_ID_DOCTYPE: u64 = 0x4282
+const EBML_ID_DOCTYPE_VER: u64 = 0x4287
+const EBML_ID_MAX_ID_LEN: u64 = 0x42f2
+const EBML_ID_MAX_SIZE_LEN: u64 = 0x42f3
+const EBML_ID_SEGMENT: u64 = 0x18538067
+const EBML_ID_SEEKHEAD: u64 = 0x114d9b74
+const EBML_ID_SEEK: u64 = 0x4dbb
+const EBML_ID_SEEK_ID: u64 = 0x53ab
+const EBML_ID_SEEK_POS: u64 = 0x53ac
+const EBML_ID_INFO: u64 = 0x1549a966
+const EBML_ID_TIMECODE_SCALE: u64 = 0x2ad7b1
+const EBML_ID_DURATION: u64 = 0x4489
+const EBML_ID_DATE_UTC: u64 = 0x4461
+const EBML_ID_TITLE: u64 = 0x7ba9
+const EBML_ID_MUXING: u64 = 0x4d80
+const EBML_ID_WRITING: u64 = 0x5741
+const EBML_ID_TRACKS: u64 = 0x1654ae6b
+const EBML_ID_TRACK: u64 = 0xae
+const EBML_ID_TRACK_NUM: u64 = 0xd7
+const EBML_ID_TRACK_TYPE: u64 = 0x83
+const EBML_ID_FLAG_DEFAULT: u64 = 0x88
+const EBML_ID_FLAG_FORCED: u64 = 0x55aa
+const EBML_ID_CODEC: u64 = 0x86
+const EBML_ID_LANG: u64 = 0x22b59c
+const EBML_ID_LANG_BCP: u64 = 0x22b59d
+const EBML_ID_NAME: u64 = 0x536e
+const EBML_ID_DEFAULT_DUR: u64 = 0x23e383
+const EBML_ID_VIDEO: u64 = 0xe0
+const EBML_ID_AUDIO: u64 = 0xe1
+const EBML_ID_PIXEL_W: u64 = 0xb0
+const EBML_ID_PIXEL_H: u64 = 0xba
+const EBML_ID_DISP_W: u64 = 0x54b0
+const EBML_ID_DISP_H: u64 = 0x54ba
+const EBML_ID_FRAME_RATE: u64 = 0x2383e3
+const EBML_ID_SAMP_FREQ: u64 = 0xb5
+const EBML_ID_CHANNELS: u64 = 0x9f
+const EBML_ID_BIT_DEPTH: u64 = 0x6264
+const EBML_ID_CLUSTER: u64 = 0x1f43b675
+const EBML_ID_CLUSTER_TIME: u64 = 0xe7
+const EBML_ID_SIMPLEBLOCK: u64 = 0xa3
+const EBML_ID_BLOCKGROUP: u64 = 0xa0
+const EBML_ID_BLOCK: u64 = 0xa1
+const EBML_ID_CUES: u64 = 0x1c53bb6b
+const EBML_ID_CUE_POINT: u64 = 0xbb
+const EBML_ID_ATTACHMENTS: u64 = 0x1941a469
+const EBML_ID_ATTACHED: u64 = 0x61a7
+const EBML_ID_FILE_NAME: u64 = 0x466e
+const EBML_ID_FILE_MIME: u64 = 0x4660
+const EBML_ID_FILE_DATA: u64 = 0x465c
+const EBML_ID_CHAPTERS: u64 = 0x1043a770
+const EBML_ID_EDITION: u64 = 0x45b9
+const EBML_ID_CHAPTER: u64 = 0xb6
+const EBML_ID_CHAP_START: u64 = 0x91
+const EBML_ID_CHAP_DISPLAY: u64 = 0x80
+const EBML_ID_CHAP_STRING: u64 = 0x85
+const EBML_ID_TAGS: u64 = 0x1254c367
+const EBML_ID_TAG: u64 = 0x7373
+const EBML_ID_TARGETS: u64 = 0x63c0
+const EBML_ID_SIMPLE_TAG: u64 = 0x67c8
+const EBML_ID_TAG_NAME: u64 = 0x45a3
+const EBML_ID_TAG_STRING: u64 = 0x4487
+const EBML_ID_VOID: u64 = 0xec
+const EBML_ID_CRC: u64 = 0xbf
+
+pub struct MkvTrack {
+    pub number: u64
+    pub kind: u64
+    pub codec: str
+    pub language: str
+    pub name: str
+    pub default: bool
+    pub forced: bool
+    pub width: u64
+    pub height: u64
+    pub display_w: u64
+    pub display_h: u64
+    pub fps_milli: u64
+    pub sample_rate: u64
+    pub channels: u64
+    pub bit_depth: u64
+    pub default_duration: u64
+}
+
+pub struct MkvAttach {
+    pub name: str
+    pub mime: str
+    pub size: u64
+}
+
+pub struct MkvInfo {
+    pub doctype: str
+    pub doctype_version: u64
+    pub max_id_len: u64
+    pub max_size_len: u64
+    pub timestamp_scale: u64
+    pub duration_ticks: u64
+    pub duration_ns: u64
+    pub duration_estimated: bool
+    pub title: str
+    pub muxing_app: str
+    pub writing_app: str
+    pub date_utc: i64
+    pub has_date: bool
+    pub tracks: Vec<MkvTrack>
+    pub tags: Vec<str>
+    pub chapters: Vec<str>
+    pub attachments: Vec<MkvAttach>
+    pub notes: Vec<str>
+    pub cues: u64
+    pub clusters: u64
+    pub first_cluster_ts: u64
+    pub has_first_cluster: bool
+    pub used_seekhead: bool
+    pub segment_at: u64
+    pub segment_data: u64
+    pub elems: u64
+    pub audio_only: bool
+}
+
+pub fn mkv_empty_track() -> MkvTrack {
+    MkvTrack {
+        number: 0,
+        kind: 0,
+        codec: "",
+        language: "eng",
+        name: "",
+        default: true,
+        forced: false,
+        width: 0,
+        height: 0,
+        display_w: 0,
+        display_h: 0,
+        fps_milli: 0,
+        sample_rate: 8000,
+        channels: 1,
+        bit_depth: 0,
+        default_duration: 0,
+    }
+}
+
+pub fn mkv_empty_info() -> MkvInfo {
+    MkvInfo {
+        doctype: "",
+        doctype_version: 0,
+        max_id_len: 4,
+        max_size_len: 8,
+        timestamp_scale: 1_000_000,
+        duration_ticks: 0,
+        duration_ns: 0,
+        duration_estimated: false,
+        title: "",
+        muxing_app: "",
+        writing_app: "",
+        date_utc: 0,
+        has_date: false,
+        tracks: [],
+        tags: [],
+        chapters: [],
+        attachments: [],
+        notes: [],
+        cues: 0,
+        clusters: 0,
+        first_cluster_ts: 0,
+        has_first_cluster: false,
+        used_seekhead: false,
+        segment_at: 0,
+        segment_data: 0,
+        elems: 0,
+        audio_only: false,
+    }
+}
+
+pub fn parse_mkv(src: AudSrc) -> MkvInfo needs { std.sys.Fs } fails { Error } {
+    if src.size < 4 {
+        fail .Malformed { path: src.path.clone(), detail: "truncated EBML file: shorter than the EBML magic" }
+    }
+    let prefix = aud_read(src, 0, std.num.min(src.size, 4))?
+    if prefix.len() < 4 || prefix[0] != 0x1a || prefix[1] != 0x45 || prefix[2] != 0xdf || prefix[3] != 0xa3 {
+        fail .Malformed { path: src.path.clone(), detail: "not an EBML/Matroska file: missing 1A 45 DF A3 magic" }
+    }
+    let info = mkv_empty_info()
+    let at: u64 = 0
+    let found_segment = false
+    while at + 2 <= src.size {
+        if info.elems >= MKV_MAX_ELEMS {
+            fail .Limit { path: src.path.clone(), detail: "EBML element count exceeds 4096" }
+        }
+        let el = ebml_read_elem(src, at, src.size)?
+        info.elems += 1
+        if el.id == EBML_ID_EBML {
+            mkv_parse_header(src, el, mut info)?
+        }
+        if el.id == EBML_ID_SEGMENT {
+            found_segment = true
+            info.segment_at = el.at
+            info.segment_data = el.body_at
+            mkv_parse_segment(src, el, mut info)?
+            break
+        }
+        if el.unknown {
+            fail .Malformed { path: src.path.clone(), detail: "unknown-size EBML element before Segment" }
+        }
+        if el.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "EBML element size does not advance" }
+        }
+        at = el.next
+    }
+    if info.doctype.is_empty() {
+        fail .Malformed { path: src.path.clone(), detail: "EBML header is missing DocType" }
+    }
+    if info.doctype != "matroska" && info.doctype != "webm" {
+        fail .Malformed { path: src.path.clone(), detail: "unsupported EBML DocType" }
+    }
+    if !found_segment {
+        fail .Malformed { path: src.path.clone(), detail: "EBML file is missing a Segment" }
+    }
+    mkv_finish(src, mut info)?
+    info
+}
+
+priv fn mkv_parse_header(src: AudSrc, el: EbmlElem, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    if el.unknown {
+        fail .Malformed { path: src.path.clone(), detail: "EBML header has unknown size" }
+    }
+    if el.body_len > MKV_HEAD_SCAN {
+        fail .Limit { path: src.path.clone(), detail: "EBML header exceeds 64 KiB" }
+    }
+    mkv_walk_header(src, el.body_at, el.body_at + el.body_len, 1, mut info)?
+}
+
+priv fn mkv_walk_header(src: AudSrc, start: u64, end: u64, depth: u64, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    if depth > MKV_MAX_DEPTH {
+        fail .Limit { path: src.path.clone(), detail: "EBML nesting exceeds depth 12" }
+    }
+    let at = start
+    while at + 2 <= end {
+        mkv_count(src, mut info)?
+        let child = ebml_read_elem(src, at, end)?
+        if child.unknown {
+            fail .Malformed { path: src.path.clone(), detail: "unknown-size element inside EBML header" }
+        }
+        if child.id == EBML_ID_MAX_ID_LEN {
+            info.max_id_len = mkv_read_uint(src, child)?
+            if info.max_id_len == 0 || info.max_id_len > 4 {
+                fail .Malformed { path: src.path.clone(), detail: "EBMLMaxIDLength is out of range" }
+            }
+        }
+        if child.id == EBML_ID_MAX_SIZE_LEN {
+            info.max_size_len = mkv_read_uint(src, child)?
+            if info.max_size_len == 0 || info.max_size_len > 8 {
+                fail .Malformed { path: src.path.clone(), detail: "EBMLMaxSizeLength is out of range" }
+            }
+        }
+        if child.id == EBML_ID_DOCTYPE {
+            info.doctype = mkv_read_str(src, child)?
+        }
+        if child.id == EBML_ID_DOCTYPE_VER {
+            info.doctype_version = mkv_read_uint(src, child)?
+        }
+        if child.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "EBML header element size does not advance" }
+        }
+        at = child.next
+    }
+}
+
+priv fn mkv_parse_segment(src: AudSrc, el: EbmlElem, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    let end = if el.unknown { src.size } else { el.body_at + el.body_len }
+    if el.unknown {
+        info.notes.push("Segment has unknown size")
+    }
+    let seek = mkv_find_seekhead(src, el.body_at, end, mut info)?
+    if seek.found {
+        info.used_seekhead = true
+        mkv_follow_seeks(src, el.body_at, end, seek, mut info)?
+    }
+    mkv_walk_segment(src, el.body_at, end, mut info)?
+}
+
+@derive(Copy)
+struct MkvSeekHit {
+    found: bool
+    info_at: u64
+    tracks_at: u64
+    tags_at: u64
+    chapters_at: u64
+    cues_at: u64
+    attach_at: u64
+    has_info: bool
+    has_tracks: bool
+    has_tags: bool
+    has_chapters: bool
+    has_cues: bool
+    has_attach: bool
+}
+
+priv fn mkv_empty_seek() -> MkvSeekHit {
+    MkvSeekHit {
+        found: false,
+        info_at: 0,
+        tracks_at: 0,
+        tags_at: 0,
+        chapters_at: 0,
+        cues_at: 0,
+        attach_at: 0,
+        has_info: false,
+        has_tracks: false,
+        has_tags: false,
+        has_chapters: false,
+        has_cues: false,
+        has_attach: false,
+    }
+}
+
+priv fn mkv_find_seekhead(src: AudSrc, start: u64, end: u64, mut info: MkvInfo) -> MkvSeekHit needs { std.sys.Fs } fails { Error } {
+    let hit = mkv_empty_seek()
+    let at = start
+    let scanned: u64 = 0
+    while at + 2 <= end && scanned < 32 {
+        mkv_count(src, mut info)?
+        let child = ebml_read_elem(src, at, end)?
+        scanned += 1
+        if child.id == EBML_ID_SEEKHEAD {
+            if child.unknown {
+                fail .Malformed { path: src.path.clone(), detail: "SeekHead has unknown size" }
+            }
+            hit.found = true
+            mkv_parse_seekhead(src, child, mut hit, mut info)?
+            return hit
+        }
+        if child.id == EBML_ID_CLUSTER {
+            return hit
+        }
+        if child.unknown {
+            return hit
+        }
+        if child.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "EBML element size does not advance" }
+        }
+        at = child.next
+    }
+    hit
+}
+
+priv fn mkv_parse_seekhead(src: AudSrc, el: EbmlElem, mut hit: MkvSeekHit, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    let at = el.body_at
+    let end = el.body_at + el.body_len
+    while at + 2 <= end {
+        mkv_count(src, mut info)?
+        let child = ebml_read_elem(src, at, end)?
+        if child.unknown {
+            fail .Malformed { path: src.path.clone(), detail: "unknown-size element inside SeekHead" }
+        }
+        if child.id == EBML_ID_SEEK {
+            mkv_parse_seek(src, child, mut hit, mut info)?
+        }
+        if child.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "SeekHead child size does not advance" }
+        }
+        at = child.next
+    }
+}
+
+priv fn mkv_parse_seek(src: AudSrc, el: EbmlElem, mut hit: MkvSeekHit, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    let at = el.body_at
+    let end = el.body_at + el.body_len
+    let seek_id: u64 = 0
+    let seek_pos: u64 = 0
+    let have_id = false
+    let have_pos = false
+    while at + 2 <= end {
+        mkv_count(src, mut info)?
+        let child = ebml_read_elem(src, at, end)?
+        if child.unknown {
+            fail .Malformed { path: src.path.clone(), detail: "unknown-size element inside Seek" }
+        }
+        if child.id == EBML_ID_SEEK_ID {
+            let body = mkv_read_bytes(src, child, 8)?
+            let decoded = ebml_decode_id(body, 0)
+            if decoded.ok {
+                seek_id = decoded.value
+                have_id = true
+            }
+        }
+        if child.id == EBML_ID_SEEK_POS {
+            seek_pos = mkv_read_uint(src, child)?
+            have_pos = true
+        }
+        if child.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "Seek child size does not advance" }
+        }
+        at = child.next
+    }
+    if !have_id || !have_pos {
+        return
+    }
+    if seek_id == EBML_ID_INFO {
+        hit.info_at = seek_pos
+        hit.has_info = true
+    }
+    if seek_id == EBML_ID_TRACKS {
+        hit.tracks_at = seek_pos
+        hit.has_tracks = true
+    }
+    if seek_id == EBML_ID_TAGS {
+        hit.tags_at = seek_pos
+        hit.has_tags = true
+    }
+    if seek_id == EBML_ID_CHAPTERS {
+        hit.chapters_at = seek_pos
+        hit.has_chapters = true
+    }
+    if seek_id == EBML_ID_CUES {
+        hit.cues_at = seek_pos
+        hit.has_cues = true
+    }
+    if seek_id == EBML_ID_ATTACHMENTS {
+        hit.attach_at = seek_pos
+        hit.has_attach = true
+    }
+}
+
+priv fn mkv_follow_seeks(src: AudSrc, segment_data: u64, end: u64, hit: MkvSeekHit, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    if hit.has_info {
+        mkv_jump_parse(src, segment_data, end, hit.info_at, EBML_ID_INFO, mut info)?
+    }
+    if hit.has_tracks {
+        mkv_jump_parse(src, segment_data, end, hit.tracks_at, EBML_ID_TRACKS, mut info)?
+    }
+    if hit.has_tags {
+        mkv_jump_parse(src, segment_data, end, hit.tags_at, EBML_ID_TAGS, mut info)?
+    }
+    if hit.has_chapters {
+        mkv_jump_parse(src, segment_data, end, hit.chapters_at, EBML_ID_CHAPTERS, mut info)?
+    }
+    if hit.has_cues {
+        mkv_jump_parse(src, segment_data, end, hit.cues_at, EBML_ID_CUES, mut info)?
+    }
+    if hit.has_attach {
+        mkv_jump_parse(src, segment_data, end, hit.attach_at, EBML_ID_ATTACHMENTS, mut info)?
+    }
+}
+
+priv fn mkv_jump_parse(src: AudSrc, segment_data: u64, end: u64, rel: u64, want: u64, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    if rel > src.size || segment_data + rel < segment_data {
+        fail .Malformed { path: src.path.clone(), detail: "SeekHead position extends past EOF" }
+    }
+    let at = segment_data + rel
+    if at >= end || at >= src.size {
+        fail .Malformed { path: src.path.clone(), detail: "SeekHead position extends past Segment" }
+    }
+    mkv_count(src, mut info)?
+    let el = ebml_read_elem(src, at, end)?
+    if el.id != want {
+        info.notes.push("SeekHead entry did not match the expected element")
+        return
+    }
+    mkv_dispatch(src, el, end, 1, mut info)?
+}
+
+priv fn mkv_walk_segment(src: AudSrc, start: u64, end: u64, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    let at = start
+    let scanned: u64 = 0
+    while at + 2 <= end {
+        if scanned >= MKV_MAX_ELEMS {
+            info.notes.push("segment walk stopped at element budget")
+            break
+        }
+        mkv_count(src, mut info)?
+        let el = ebml_read_elem_soft(src, at, end)?
+        if !el.ok {
+            break
+        }
+        scanned += 1
+        if el.elem.id == EBML_ID_CLUSTER {
+            mkv_note_cluster(src, el.elem, end, mut info)?
+            if info.clusters >= MKV_MAX_CLUSTERS {
+                info.notes.push("cluster scan stopped at budget")
+                break
+            }
+            let next = mkv_cluster_next(src, el.elem, end)?
+            if next <= at {
+                fail .Malformed { path: src.path.clone(), detail: "Cluster size does not advance" }
+            }
+            at = next
+            if at > start && at - start > MKV_CLUSTER_SCAN && info.tracks.len() > 0 && (info.duration_ns > 0 || info.duration_estimated) {
+                info.notes.push("cluster scan stopped early")
+                break
+            }
+            continue
+        }
+        if el.elem.unknown {
+            fail .Malformed { path: src.path.clone(), detail: "unknown-size Segment child is not a Cluster" }
+        }
+        if info.used_seekhead && mkv_already(info, el.elem.id) {
+            at = el.elem.next
+            continue
+        }
+        mkv_dispatch(src, el.elem, end, 1, mut info)?
+        if el.elem.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "EBML element size does not advance" }
+        }
+        at = el.elem.next
+    }
+}
+
+struct MkvSoft {
+    ok: bool
+    elem: EbmlElem
+}
+
+priv fn ebml_read_elem_soft(src: AudSrc, at: u64, parent_end: u64) -> MkvSoft needs { std.sys.Fs } fails { Error } {
+    let dummy = EbmlElem { at: 0, id: 0, id_len: 0, size_len: 0, hdr: 0, body_at: 0, body_len: 0, next: 0, unknown: false }
+    if at + 2 > parent_end || at + 2 > src.size {
+        return MkvSoft { ok: false, elem: dummy }
+    }
+    let el = ebml_read_elem(src, at, parent_end)?
+    MkvSoft { ok: true, elem: el }
+}
+
+priv fn mkv_already(info: MkvInfo, id: u64) -> bool {
+    if id == EBML_ID_INFO && (info.duration_ns > 0 || !info.title.is_empty() || !info.muxing_app.is_empty()) {
+        return true
+    }
+    if id == EBML_ID_TRACKS && !info.tracks.is_empty() {
+        return true
+    }
+    if id == EBML_ID_TAGS && !info.tags.is_empty() {
+        return true
+    }
+    if id == EBML_ID_CHAPTERS && !info.chapters.is_empty() {
+        return true
+    }
+    if id == EBML_ID_CUES && info.cues > 0 {
+        return true
+    }
+    if id == EBML_ID_ATTACHMENTS && !info.attachments.is_empty() {
+        return true
+    }
+    if id == EBML_ID_SEEKHEAD {
+        return true
+    }
+    false
+}
+
+priv fn mkv_dispatch(src: AudSrc, el: EbmlElem, parent_end: u64, depth: u64, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    if depth > MKV_MAX_DEPTH {
+        fail .Limit { path: src.path.clone(), detail: "EBML nesting exceeds depth 12" }
+    }
+    if el.id == EBML_ID_INFO {
+        mkv_parse_info(src, el, depth, mut info)?
+    }
+    if el.id == EBML_ID_TRACKS {
+        mkv_parse_tracks(src, el, depth, mut info)?
+    }
+    if el.id == EBML_ID_TAGS {
+        mkv_parse_tags(src, el, depth, mut info)?
+    }
+    if el.id == EBML_ID_CHAPTERS {
+        mkv_parse_chapters(src, el, depth, mut info)?
+    }
+    if el.id == EBML_ID_ATTACHMENTS {
+        mkv_parse_attachments(src, el, depth, mut info)?
+    }
+    if el.id == EBML_ID_CUES {
+        mkv_parse_cues(src, el, depth, mut info)?
+    }
+    if el.unknown && el.id != EBML_ID_CLUSTER && el.id != EBML_ID_SEGMENT {
+        fail .Malformed { path: src.path.clone(), detail: "unknown-size abuse in nested EBML element" }
+    }
+    let _ = parent_end
+}
+
+priv fn mkv_parse_info(src: AudSrc, el: EbmlElem, depth: u64, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    mkv_need_known(src, el, "Info")?
+    let at = el.body_at
+    let end = el.body_at + el.body_len
+    while at + 2 <= end {
+        mkv_count(src, mut info)?
+        let child = ebml_read_elem(src, at, end)?
+        mkv_need_known(src, child, "Info child")?
+        if child.id == EBML_ID_TIMECODE_SCALE {
+            let scale = mkv_read_uint(src, child)?
+            if scale == 0 {
+                fail .Malformed { path: src.path.clone(), detail: "TimestampScale is zero" }
+            }
+            info.timestamp_scale = scale
+        }
+        if child.id == EBML_ID_DURATION {
+            let body = mkv_read_bytes(src, child, 8)?
+            let ticks = ebml_float(body, 0, child.body_len)
+            if ticks > 0.0 {
+                info.duration_ticks = ticks.to_u64()
+                info.duration_ns = mkv_ticks_ns(ticks, info.timestamp_scale)
+            }
+        }
+        if child.id == EBML_ID_TITLE {
+            info.title = mkv_read_str(src, child)?
+        }
+        if child.id == EBML_ID_MUXING {
+            info.muxing_app = mkv_read_str(src, child)?
+        }
+        if child.id == EBML_ID_WRITING {
+            info.writing_app = mkv_read_str(src, child)?
+        }
+        if child.id == EBML_ID_DATE_UTC {
+            let body = mkv_read_bytes(src, child, 8)?
+            info.date_utc = ebml_int(body, 0, child.body_len)
+            info.has_date = true
+        }
+        if child.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "Info child size does not advance" }
+        }
+        at = child.next
+    }
+    let _ = depth
+}
+
+priv fn mkv_parse_tracks(src: AudSrc, el: EbmlElem, depth: u64, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    mkv_need_known(src, el, "Tracks")?
+    if !info.tracks.is_empty() {
+        return
+    }
+    let at = el.body_at
+    let end = el.body_at + el.body_len
+    while at + 2 <= end {
+        mkv_count(src, mut info)?
+        let child = ebml_read_elem(src, at, end)?
+        mkv_need_known(src, child, "Tracks child")?
+        if child.id == EBML_ID_TRACK {
+            if info.tracks.len() >= MKV_MAX_TRACKS {
+                fail .Limit { path: src.path.clone(), detail: "Matroska track count exceeds 32" }
+            }
+            info.tracks.push(mkv_parse_track(src, child, depth + 1, mut info)?)
+        }
+        if child.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "Tracks child size does not advance" }
+        }
+        at = child.next
+    }
+}
+
+priv fn mkv_parse_track(src: AudSrc, el: EbmlElem, depth: u64, mut info: MkvInfo) -> MkvTrack needs { std.sys.Fs } fails { Error } {
+    if depth > MKV_MAX_DEPTH {
+        fail .Limit { path: src.path.clone(), detail: "EBML nesting exceeds depth 12" }
+    }
+    let track = mkv_empty_track()
+    let at = el.body_at
+    let end = el.body_at + el.body_len
+    while at + 2 <= end {
+        mkv_count(src, mut info)?
+        let child = ebml_read_elem(src, at, end)?
+        mkv_need_known(src, child, "TrackEntry child")?
+        if child.id == EBML_ID_TRACK_NUM {
+            track.number = mkv_read_uint(src, child)?
+        }
+        if child.id == EBML_ID_TRACK_TYPE {
+            track.kind = mkv_read_uint(src, child)?
+        }
+        if child.id == EBML_ID_CODEC {
+            track.codec = mkv_read_str(src, child)?
+        }
+        if child.id == EBML_ID_LANG {
+            track.language = mkv_read_str(src, child)?
+        }
+        if child.id == EBML_ID_LANG_BCP {
+            track.language = mkv_read_str(src, child)?
+        }
+        if child.id == EBML_ID_NAME {
+            track.name = mkv_read_str(src, child)?
+        }
+        if child.id == EBML_ID_FLAG_DEFAULT {
+            track.default = mkv_read_uint(src, child)? != 0
+        }
+        if child.id == EBML_ID_FLAG_FORCED {
+            track.forced = mkv_read_uint(src, child)? != 0
+        }
+        if child.id == EBML_ID_DEFAULT_DUR {
+            track.default_duration = mkv_read_uint(src, child)?
+            if track.default_duration > 0 && track.fps_milli == 0 {
+                track.fps_milli = 1_000_000_000_000 / track.default_duration
+            }
+        }
+        if child.id == EBML_ID_VIDEO {
+            mkv_parse_video(src, child, depth + 1, mut track, mut info)?
+        }
+        if child.id == EBML_ID_AUDIO {
+            mkv_parse_audio(src, child, depth + 1, mut track, mut info)?
+        }
+        if child.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "TrackEntry child size does not advance" }
+        }
+        at = child.next
+    }
+    track
+}
+
+priv fn mkv_parse_video(src: AudSrc, el: EbmlElem, depth: u64, mut track: MkvTrack, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    if depth > MKV_MAX_DEPTH {
+        fail .Limit { path: src.path.clone(), detail: "EBML nesting exceeds depth 12" }
+    }
+    let at = el.body_at
+    let end = el.body_at + el.body_len
+    while at + 2 <= end {
+        mkv_count(src, mut info)?
+        let child = ebml_read_elem(src, at, end)?
+        mkv_need_known(src, child, "Video child")?
+        if child.id == EBML_ID_PIXEL_W {
+            track.width = mkv_read_uint(src, child)?
+        }
+        if child.id == EBML_ID_PIXEL_H {
+            track.height = mkv_read_uint(src, child)?
+        }
+        if child.id == EBML_ID_DISP_W {
+            track.display_w = mkv_read_uint(src, child)?
+        }
+        if child.id == EBML_ID_DISP_H {
+            track.display_h = mkv_read_uint(src, child)?
+        }
+        if child.id == EBML_ID_FRAME_RATE {
+            let body = mkv_read_bytes(src, child, 8)?
+            let fps = ebml_float(body, 0, child.body_len)
+            if fps > 0.0 {
+                track.fps_milli = (fps * 1000.0).to_u64()
+            }
+        }
+        if child.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "Video child size does not advance" }
+        }
+        at = child.next
+    }
+}
+
+priv fn mkv_parse_audio(src: AudSrc, el: EbmlElem, depth: u64, mut track: MkvTrack, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    if depth > MKV_MAX_DEPTH {
+        fail .Limit { path: src.path.clone(), detail: "EBML nesting exceeds depth 12" }
+    }
+    let at = el.body_at
+    let end = el.body_at + el.body_len
+    while at + 2 <= end {
+        mkv_count(src, mut info)?
+        let child = ebml_read_elem(src, at, end)?
+        mkv_need_known(src, child, "Audio child")?
+        if child.id == EBML_ID_SAMP_FREQ {
+            let body = mkv_read_bytes(src, child, 8)?
+            let hz = ebml_float(body, 0, child.body_len)
+            if hz > 0.0 {
+                track.sample_rate = hz.to_u64()
+            }
+        }
+        if child.id == EBML_ID_CHANNELS {
+            track.channels = mkv_read_uint(src, child)?
+        }
+        if child.id == EBML_ID_BIT_DEPTH {
+            track.bit_depth = mkv_read_uint(src, child)?
+        }
+        if child.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "Audio child size does not advance" }
+        }
+        at = child.next
+    }
+}
+
+priv fn mkv_parse_tags(src: AudSrc, el: EbmlElem, depth: u64, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    mkv_need_known(src, el, "Tags")?
+    if !info.tags.is_empty() {
+        return
+    }
+    mkv_walk_tags(src, el.body_at, el.body_at + el.body_len, depth, "", mut info)?
+}
+
+priv fn mkv_walk_tags(src: AudSrc, start: u64, end: u64, depth: u64, prefix: str, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    if depth > MKV_MAX_DEPTH {
+        fail .Limit { path: src.path.clone(), detail: "EBML nesting exceeds depth 12" }
+    }
+    let at = start
+    let tag_name = ""
+    while at + 2 <= end {
+        mkv_count(src, mut info)?
+        let child = ebml_read_elem(src, at, end)?
+        mkv_need_known(src, child, "Tags child")?
+        if child.id == EBML_ID_TAG || child.id == EBML_ID_SIMPLE_TAG || child.id == EBML_ID_TARGETS {
+            mkv_walk_tags(src, child.body_at, child.body_at + child.body_len, depth + 1, prefix, mut info)?
+        }
+        if child.id == EBML_ID_TAG_NAME {
+            tag_name = mkv_read_str(src, child)?
+        }
+        if child.id == EBML_ID_TAG_STRING {
+            if info.tags.len() >= MKV_MAX_TAGS {
+                fail .Limit { path: src.path.clone(), detail: "Matroska tag count exceeds 64" }
+            }
+            let value = mkv_read_str(src, child)?
+            let line = if tag_name.is_empty() { "tag" } else { tag_name.clone() }
+            line.push("=")
+            line.push(value)
+            info.tags.push(line)
+        }
+        if child.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "Tags child size does not advance" }
+        }
+        at = child.next
+    }
+}
+
+priv fn mkv_parse_chapters(src: AudSrc, el: EbmlElem, depth: u64, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    mkv_need_known(src, el, "Chapters")?
+    if !info.chapters.is_empty() {
+        return
+    }
+    mkv_walk_chapters(src, el.body_at, el.body_at + el.body_len, depth, mut info)?
+}
+
+priv fn mkv_walk_chapters(src: AudSrc, start: u64, end: u64, depth: u64, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    if depth > MKV_MAX_DEPTH {
+        fail .Limit { path: src.path.clone(), detail: "EBML nesting exceeds depth 12" }
+    }
+    let at = start
+    while at + 2 <= end {
+        mkv_count(src, mut info)?
+        let child = ebml_read_elem(src, at, end)?
+        mkv_need_known(src, child, "Chapters child")?
+        if child.id == EBML_ID_CHAPTER {
+            mkv_parse_chapter_atom(src, child, depth + 1, mut info)?
+        } else {
+            if child.id == EBML_ID_EDITION || child.id == EBML_ID_CHAPTERS {
+                mkv_walk_chapters(src, child.body_at, child.body_at + child.body_len, depth + 1, mut info)?
+            }
+        }
+        if child.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "Chapters child size does not advance" }
+        }
+        at = child.next
+    }
+}
+
+priv fn mkv_parse_chapter_atom(src: AudSrc, el: EbmlElem, depth: u64, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    if depth > MKV_MAX_DEPTH {
+        fail .Limit { path: src.path.clone(), detail: "EBML nesting exceeds depth 12" }
+    }
+    if info.chapters.len() >= MKV_MAX_CHAPTERS {
+        fail .Limit { path: src.path.clone(), detail: "Matroska chapter count exceeds 64" }
+    }
+    let start_ns: u64 = 0
+    let title = ""
+    let at = el.body_at
+    let end = el.body_at + el.body_len
+    while at + 2 <= end {
+        mkv_count(src, mut info)?
+        let child = ebml_read_elem(src, at, end)?
+        mkv_need_known(src, child, "ChapterAtom child")?
+        if child.id == EBML_ID_CHAP_START {
+            start_ns = mkv_read_uint(src, child)?
+        }
+        if child.id == EBML_ID_CHAP_DISPLAY {
+            title = mkv_chapter_title(src, child, depth + 1, mut info)?
+        }
+        if child.id == EBML_ID_CHAPTER {
+            mkv_parse_chapter_atom(src, child, depth + 1, mut info)?
+        }
+        if child.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "ChapterAtom child size does not advance" }
+        }
+        at = child.next
+    }
+    let line = aud_duration_str(start_ns / 1_000_000, 1000)
+    line.push(" ")
+    if title.is_empty() {
+        line.push("chapter")
+    } else {
+        line.push(title)
+    }
+    info.chapters.push(line)
+}
+
+priv fn mkv_chapter_title(src: AudSrc, el: EbmlElem, depth: u64, mut info: MkvInfo) -> str needs { std.sys.Fs } fails { Error } {
+    if depth > MKV_MAX_DEPTH {
+        fail .Limit { path: src.path.clone(), detail: "EBML nesting exceeds depth 12" }
+    }
+    let title = ""
+    let at = el.body_at
+    let end = el.body_at + el.body_len
+    while at + 2 <= end {
+        mkv_count(src, mut info)?
+        let child = ebml_read_elem(src, at, end)?
+        mkv_need_known(src, child, "ChapterDisplay child")?
+        if child.id == EBML_ID_CHAP_STRING {
+            title = mkv_read_str(src, child)?
+        }
+        if child.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "ChapterDisplay child size does not advance" }
+        }
+        at = child.next
+    }
+    title
+}
+
+priv fn mkv_parse_attachments(src: AudSrc, el: EbmlElem, depth: u64, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    mkv_need_known(src, el, "Attachments")?
+    if !info.attachments.is_empty() {
+        return
+    }
+    let at = el.body_at
+    let end = el.body_at + el.body_len
+    while at + 2 <= end {
+        mkv_count(src, mut info)?
+        let child = ebml_read_elem(src, at, end)?
+        mkv_need_known(src, child, "Attachments child")?
+        if child.id == EBML_ID_ATTACHED {
+            if info.attachments.len() >= MKV_MAX_ATTACH {
+                fail .Limit { path: src.path.clone(), detail: "Matroska attachment count exceeds 32" }
+            }
+            info.attachments.push(mkv_parse_attached(src, child, depth + 1, mut info)?)
+        }
+        if child.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "Attachments child size does not advance" }
+        }
+        at = child.next
+    }
+}
+
+priv fn mkv_parse_attached(src: AudSrc, el: EbmlElem, depth: u64, mut info: MkvInfo) -> MkvAttach needs { std.sys.Fs } fails { Error } {
+    if depth > MKV_MAX_DEPTH {
+        fail .Limit { path: src.path.clone(), detail: "EBML nesting exceeds depth 12" }
+    }
+    let att = MkvAttach { name: "", mime: "", size: 0 }
+    let at = el.body_at
+    let end = el.body_at + el.body_len
+    while at + 2 <= end {
+        mkv_count(src, mut info)?
+        let child = ebml_read_elem(src, at, end)?
+        mkv_need_known(src, child, "AttachedFile child")?
+        if child.id == EBML_ID_FILE_NAME {
+            att.name = mkv_read_str(src, child)?
+        }
+        if child.id == EBML_ID_FILE_MIME {
+            att.mime = mkv_read_str(src, child)?
+        }
+        if child.id == EBML_ID_FILE_DATA {
+            att.size = child.body_len
+        }
+        if child.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "AttachedFile child size does not advance" }
+        }
+        at = child.next
+    }
+    att
+}
+
+priv fn mkv_parse_cues(src: AudSrc, el: EbmlElem, depth: u64, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    mkv_need_known(src, el, "Cues")?
+    if info.cues > 0 {
+        return
+    }
+    let at = el.body_at
+    let end = el.body_at + el.body_len
+    while at + 2 <= end {
+        mkv_count(src, mut info)?
+        let child = ebml_read_elem(src, at, end)?
+        mkv_need_known(src, child, "Cues child")?
+        if child.id == EBML_ID_CUE_POINT {
+            info.cues += 1
+            if info.cues > MKV_MAX_CUES {
+                fail .Limit { path: src.path.clone(), detail: "Matroska cue count exceeds 100000" }
+            }
+        }
+        if child.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "Cues child size does not advance" }
+        }
+        at = child.next
+    }
+    let _ = depth
+}
+
+priv fn mkv_note_cluster(src: AudSrc, el: EbmlElem, parent_end: u64, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    info.clusters += 1
+    if info.has_first_cluster {
+        return
+    }
+    let end = if el.unknown { parent_end } else { el.body_at + el.body_len }
+    let at = el.body_at
+    let steps: u64 = 0
+    while at + 2 <= end && steps < 16 {
+        let child = ebml_read_elem_soft(src, at, end)?
+        if !child.ok {
+            break
+        }
+        if child.elem.unknown {
+            break
+        }
+        if child.elem.id == EBML_ID_CLUSTER_TIME {
+            info.first_cluster_ts = mkv_read_uint(src, child.elem)?
+            info.has_first_cluster = true
+            return
+        }
+        if child.elem.next <= at {
+            break
+        }
+        at = child.elem.next
+        steps += 1
+    }
+}
+
+priv fn mkv_cluster_next(src: AudSrc, el: EbmlElem, parent_end: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    if !el.unknown {
+        return el.next
+    }
+    let at = el.body_at
+    while at + 2 <= parent_end {
+        let child = ebml_read_elem_soft(src, at, parent_end)?
+        if !child.ok {
+            return parent_end
+        }
+        if ebml_segment_level(child.elem.id) {
+            return at
+        }
+        if child.elem.unknown {
+            fail .Malformed { path: src.path.clone(), detail: "unknown-size abuse inside Cluster" }
+        }
+        if child.elem.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "Cluster child size does not advance" }
+        }
+        at = child.elem.next
+    }
+    parent_end
+}
+
+priv fn mkv_finish(src: AudSrc, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    if info.duration_ns == 0 {
+        let last = mkv_tail_cluster_ts(src, info)?
+        if last.has {
+            let ticks = last.ts + last.rel + mkv_default_ticks(info)
+            info.duration_ticks = ticks
+            info.duration_ns = ticks * info.timestamp_scale
+            info.duration_estimated = true
+            info.notes.push("duration estimated from last Cluster timestamp")
+        }
+    }
+    let video = false
+    let audio = false
+    for t in info.tracks {
+        if t.kind == 1 {
+            video = true
+        }
+        if t.kind == 2 {
+            audio = true
+        }
+    }
+    info.audio_only = audio && !video
+    if info.used_seekhead {
+        info.notes.push("SeekHead used to locate metadata")
+    }
+}
+
+@derive(Copy)
+struct MkvTailTs {
+    has: bool
+    ts: u64
+    rel: u64
+}
+
+priv fn mkv_default_ticks(info: MkvInfo) -> u64 {
+    for t in info.tracks {
+        if t.default_duration > 0 && info.timestamp_scale > 0 {
+            return t.default_duration / info.timestamp_scale
+        }
+    }
+    0
+}
+
+priv fn mkv_tail_cluster_ts(src: AudSrc, info: MkvInfo) -> MkvTailTs needs { std.sys.Fs } fails { Error } {
+    let miss = MkvTailTs { has: false, ts: 0, rel: 0 }
+    if src.size < 8 {
+        return miss
+    }
+    let take = std.num.min(src.size, MKV_TAIL_SCAN)
+    let at = src.size - take
+    let tail = aud_read(src, at, take)?
+    if tail.len() < 4 {
+        return miss
+    }
+    let i = tail.len() - 4
+    loop (off: u64 = i) {
+        if tail[off] == 0x1f && tail[off + 1] == 0x43 && tail[off + 2] == 0xb6 && tail[off + 3] == 0x75 {
+            let abs = at + off
+            if abs >= info.segment_data {
+                let ts = mkv_cluster_ts_at(src, abs, src.size)?
+                if ts.has {
+                    return ts
+                }
+            }
+        }
+        if off == 0 {
+            break
+        }
+        continue(off - 1)
+    }
+    miss
+}
+
+priv fn mkv_cluster_ts_at(src: AudSrc, at: u64, end: u64) -> MkvTailTs needs { std.sys.Fs } fails { Error } {
+    let miss = MkvTailTs { has: false, ts: 0, rel: 0 }
+    let el = try {
+        ebml_read_elem(src, at, end)?
+    } catch {
+        Error.Malformed { .. } | Error.Limit { .. } | Error.Io { .. } | Error.Missing { .. } => {
+            return miss
+        }
+    }
+    if el.id != EBML_ID_CLUSTER {
+        return miss
+    }
+    let body_end = if el.unknown { end } else { el.body_at + el.body_len }
+    let pos = el.body_at
+    let steps: u64 = 0
+    while pos + 2 <= body_end && steps < 16 {
+        let child = try {
+            ebml_read_elem(src, pos, body_end)?
+        } catch {
+            Error.Malformed { .. } | Error.Limit { .. } | Error.Io { .. } | Error.Missing { .. } => {
+                return miss
+            }
+        }
+        if child.unknown {
+            return miss
+        }
+        if child.id == EBML_ID_CLUSTER_TIME {
+            let ts = mkv_read_uint(src, child)?
+            let rel = mkv_last_block_rel(src, el.body_at, body_end)?
+            return MkvTailTs { has: true, ts, rel }
+        }
+        if child.next <= pos {
+            return miss
+        }
+        pos = child.next
+        steps += 1
+    }
+    miss
+}
+
+priv fn mkv_last_block_rel(src: AudSrc, start: u64, end: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let rel: u64 = 0
+    let at = start
+    let steps: u64 = 0
+    while at + 2 <= end && steps < 256 {
+        let child = try {
+            ebml_read_elem(src, at, end)?
+        } catch {
+            Error.Malformed { .. } | Error.Limit { .. } | Error.Io { .. } | Error.Missing { .. } => {
+                return rel
+            }
+        }
+        if child.unknown {
+            return rel
+        }
+        if child.id == EBML_ID_SIMPLEBLOCK || child.id == EBML_ID_BLOCK {
+            let got = mkv_block_rel(src, child)?
+            if got > rel {
+                rel = got
+            }
+        }
+        if child.id == EBML_ID_BLOCKGROUP {
+            let inner = mkv_last_block_rel(src, child.body_at, child.body_at + child.body_len)?
+            if inner > rel {
+                rel = inner
+            }
+        }
+        if child.next <= at {
+            return rel
+        }
+        at = child.next
+        steps += 1
+    }
+    rel
+}
+
+priv fn mkv_block_rel(src: AudSrc, el: EbmlElem) -> u64 needs { std.sys.Fs } fails { Error } {
+    if el.body_len < 4 {
+        return 0
+    }
+    let take = std.num.min(el.body_len, 8)
+    let body = aud_read(src, el.body_at, take)?
+    let track = ebml_decode_size(body, 0)
+    if !track.ok || track.len + 2 > body.len() {
+        return 0
+    }
+    let raw = ebml_int(body, track.len, 2)
+    if raw < 0 {
+        return 0
+    }
+    raw.to_u64()
+}
+
+priv fn mkv_need_known(src: AudSrc, el: EbmlElem, label: str) fails { Error } {
+    if el.unknown {
+        let detail = "unknown-size "
+        detail.push(label)
+        fail .Malformed { path: src.path.clone(), detail }
+    }
+    if el.body_len > MKV_META_CAP && el.id != EBML_ID_ATTACHMENTS && el.id != EBML_ID_ATTACHED && el.id != EBML_ID_FILE_DATA && el.id != EBML_ID_CUES && el.id != EBML_ID_CLUSTER {
+        fail .Limit { path: src.path.clone(), detail: "EBML metadata element exceeds 1 MiB" }
+    }
+}
+
+priv fn mkv_count(src: AudSrc, mut info: MkvInfo) fails { Error } {
+    if info.elems >= MKV_MAX_ELEMS {
+        fail .Limit { path: src.path.clone(), detail: "EBML element count exceeds 4096" }
+    }
+    info.elems += 1
+}
+
+priv fn mkv_read_uint(src: AudSrc, el: EbmlElem) -> u64 needs { std.sys.Fs } fails { Error } {
+    if el.body_len == 0 {
+        return 0
+    }
+    if el.body_len > 8 {
+        fail .Malformed { path: src.path.clone(), detail: "EBML integer is wider than 8 bytes" }
+    }
+    let body = aud_read(src, el.body_at, el.body_len)?
+    ebml_uint(body, 0, el.body_len)
+}
+
+priv fn mkv_read_str(src: AudSrc, el: EbmlElem) -> str needs { std.sys.Fs } fails { Error } {
+    if el.body_len > MKV_STR_CAP {
+        fail .Limit { path: src.path.clone(), detail: "EBML string exceeds 4096 bytes" }
+    }
+    if el.body_len == 0 {
+        return ""
+    }
+    let body = aud_read(src, el.body_at, el.body_len)?
+    ebml_utf8(src.path, body, MKV_STR_CAP)?
+}
+
+priv fn mkv_read_bytes(src: AudSrc, el: EbmlElem, cap: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if el.body_len > cap {
+        fail .Limit { path: src.path.clone(), detail: "EBML payload exceeds read cap" }
+    }
+    if el.body_len == 0 {
+        return []
+    }
+    aud_read(src, el.body_at, el.body_len)?
+}
+
+priv fn mkv_ticks_ns(ticks: f64, scale: u64) -> u64 {
+    if ticks <= 0.0 || scale == 0 {
+        return 0
+    }
+    let ns = ticks * scale.to_f64()
+    if ns <= 0.0 {
+        return 0
+    }
+    ns.to_u64()
+}
+
+pub fn mkv_duration_str(info: MkvInfo) -> str {
+    if info.duration_ns == 0 {
+        return "0s"
+    }
+    let text = aud_duration_str(info.duration_ns / 1_000_000, 1000)
+    if info.duration_estimated {
+        text.push(" (estimate)")
+    }
+    text
+}
+
+pub fn mkv_bitrate_kbps(src_size: u64, info: MkvInfo) -> u64 {
+    if info.duration_ns == 0 {
+        return 0
+    }
+    src_size * 8 * 1_000_000_000 / info.duration_ns / 1000
+}
+
+pub fn mkv_date_str(date_utc: i64) -> str {
+    let unix = date_utc / 1_000_000_000 + MKV_DATE_UNIX.to_i64()
+    if unix < 0 {
+        return "before Unix epoch"
+    }
+    bmff_created_str(unix.to_u64() + 2_082_844_800)
+}
+
+pub fn mkv_codec_name(codec: str) -> str {
+    match codec {
+        "V_MPEG4/ISO/AVC" => "H.264/AVC",
+        "V_MPEGH/ISO/HEVC" => "H.265/HEVC",
+        "V_VP8" => "VP8",
+        "V_VP9" => "VP9",
+        "V_AV1" => "AV1",
+        "V_MPEG4/ISO/ASP" => "MPEG-4 Visual",
+        "A_OPUS" => "Opus",
+        "A_VORBIS" => "Vorbis",
+        "A_AAC" => "AAC",
+        "A_FLAC" => "FLAC",
+        "A_AC3" => "AC-3",
+        "A_EAC3" => "E-AC-3",
+        "A_MPEG/L3" => "MP3",
+        "S_TEXT/UTF8" => "UTF-8",
+        "S_TEXT/ASS" => "ASS",
+        "S_TEXT/SSA" => "SSA",
+        "S_TEXT/WEBVTT" => "WebVTT",
+        _ => if codec.is_empty() { "unknown" } else { codec.clone() },
+    }
+}
+
+pub fn mkv_track_kind(kind: u64) -> str {
+    match kind {
+        1 => "video",
+        2 => "audio",
+        3 => "complex",
+        16 => "logo",
+        17 => "subtitle",
+        18 => "buttons",
+        32 => "control",
+        _ => "track",
+    }
+}
+
+pub fn mkv_has_video(info: MkvInfo) -> bool {
+    for t in info.tracks {
+        if t.kind == 1 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn mkv_sniff_doctype(prefix: [u8]) -> str {
+    let needle_webm = std.bytes.of_str("webm")
+    let needle_mkv = std.bytes.of_str("matroska")
+    if prefix.len() >= needle_mkv.len() && std.bytes.find(prefix, 0, prefix.len(), needle_mkv) < prefix.len() {
+        return "matroska"
+    }
+    if prefix.len() >= needle_webm.len() && std.bytes.find(prefix, 0, prefix.len(), needle_webm) < prefix.len() {
+        return "webm"
+    }
+    ""
+}

@@ -592,11 +592,87 @@ def print_wave8(args: argparse.Namespace) -> None:
             )
 
 
+def write_large_ebml(out: Path, seconds: int = 30) -> dict[str, Path]:
+    files = {
+        "mkv": out / "large.mkv",
+        "webm": out / "large.webm",
+        "mka": out / "large.mka",
+        "weba": out / "large.weba",
+    }
+    cmds = {
+        "mkv": [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", f"testsrc=size=320x240:rate=24:duration={seconds}",
+            "-f", "lavfi", "-i", f"sine=f=440:d={seconds}",
+            "-codec:v", "libx264", "-pix_fmt", "yuv420p", "-codec:a", "aac",
+            "-metadata", "title=Drishti bench", "-shortest", str(files["mkv"]),
+        ],
+        "webm": [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", f"testsrc=size=320x240:rate=24:duration={seconds}",
+            "-f", "lavfi", "-i", f"sine=f=440:d={seconds}",
+            "-codec:v", "libvpx-vp9", "-b:v", "250k", "-codec:a", "libopus",
+            "-metadata", "title=Drishti bench", "-shortest", str(files["webm"]),
+        ],
+        "mka": [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", f"sine=f=440:d={seconds}",
+            "-codec:a", "aac", "-f", "matroska", str(files["mka"]),
+        ],
+        "weba": [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", f"sine=f=440:d={seconds}",
+            "-codec:a", "libopus", "-f", "webm", str(files["weba"]),
+        ],
+    }
+    written: dict[str, Path] = {}
+    if not tool_exists("ffmpeg"):
+        print("ffmpeg missing; wave 9 media generation skipped", file=sys.stderr)
+        return written
+    for key, cmd in cmds.items():
+        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        if proc.returncode == 0 and files[key].exists():
+            written[key] = files[key]
+        else:
+            print(f"{key} generation skipped: {proc.stderr.strip()}", file=sys.stderr)
+    return written
+
+
+def print_wave9(args: argparse.Namespace) -> None:
+    files = write_large_ebml(args.out)
+    jobs: list[tuple[str, list[str]]] = []
+    for key, path in files.items():
+        jobs.append((f"drishti large.{key} --no-preview", [str(DRISHTI), "--plain", "--no-preview", str(path)]))
+        jobs.append((f"drishti large.{key}", [str(DRISHTI), "--plain", str(path)]))
+        if tool_exists("ffprobe"):
+            jobs.append((f"ffprobe large.{key}", ["ffprobe", "-hide_banner", str(path)]))
+        if tool_exists("mediainfo"):
+            jobs.append((f"mediainfo large.{key}", ["mediainfo", str(path)]))
+        if tool_exists("exiftool"):
+            jobs.append((f"exiftool large.{key}", ["exiftool", str(path)]))
+        if tool_exists("mkvinfo"):
+            jobs.append((f"mkvinfo large.{key}", ["mkvinfo", str(path)]))
+        if tool_exists("mkvmerge"):
+            jobs.append((f"mkvmerge -J large.{key}", ["mkvmerge", "-J", str(path)]))
+    for key, path in files.items():
+        print(f"{key} {path.stat().st_size} bytes")
+    print("| Command | Wall ms | CPU ms | Peak RSS MiB |")
+    print("| --- | --- | --- | --- |")
+    for label, cmd in jobs:
+        got = measure(cmd, args.runs)
+        if got is None:
+            print(f"| `{label}` | failed | failed | failed |")
+        else:
+            print(
+                f"| `{label}` | {got['wall_ms']:.2f} | {got['cpu_ms']:.2f} | {got['rss_mib']:.2f} |"
+            )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--out", type=Path, default=Path("/tmp/drishti-wave5-bench"))
-    parser.add_argument("--wave", choices=["4", "5", "6", "7", "8", "all"], default="all")
+    parser.add_argument("--wave", choices=["4", "5", "6", "7", "8", "9", "all"], default="all")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
@@ -614,6 +690,8 @@ def main() -> int:
         print_wave7(args)
     if args.wave in ("8", "all"):
         print_wave8(args)
+    if args.wave in ("9", "all"):
+        print_wave9(args)
     return 0
 
 
