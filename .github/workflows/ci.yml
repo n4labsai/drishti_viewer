@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native X11/Xft dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libx11-dev libxft-dev libxrender-dev \
+            libfontconfig1-dev libfreetype6-dev
+
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch packages, test, lint, and build
+        run: |
+          blood pkg fetch
+          blood test
+          blood lint
+          blood build -o ./drishti
+
+      - name: CLI smoke check
+        run: |
+          ./drishti --version
+          ./drishti --detect fixtures/sample.ttf
+          ./drishti --all fixtures/sample_lzw.tif > /dev/null
+
+  windows-host-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+
+      - name: Compile-check Win32 GUI host
+        run: x86_64-w64-mingw32-gcc -std=c11 -c native/gui_win32.c -o /tmp/w.o
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch packages, test, and build macOS AppKit host
+        run: |
+          blood pkg fetch
+          blood test
+          blood lint
+          blood build -o ./drishti
+          ./drishti --version

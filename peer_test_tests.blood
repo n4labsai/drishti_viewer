@@ -1,0 +1,317 @@
+namespace drishti
+
+fn render_peer(path: str, opts: Options) -> str needs { std.sys.Fs, std.sys.Host } fails { Error, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    render_path(path, opts, mut out)?
+    out.to_str()?
+}
+
+test "tiff lzw decoder handles early-change code size bump on sample_lzw.tif" {
+    provide { std.sys.Host } {
+        let raw = read_all("fixtures/sample_lzw.tif")?
+        let raster = tiff_decode_preview("fixtures/sample_lzw.tif", raw)?
+        assert raster.ok
+        assert raster.w == 24
+        assert raster.h == 16
+        let full = render_peer("fixtures/sample_lzw.tif", Options { color: false, all: true, preview: true, width: 16, ..Options.defaults() })?
+        assert full.contains("LZW")
+        assert !full.contains("corrupt TIFF LZW code")
+    }
+}
+
+test "audio and wav duration formatters do not overflow on u64 max values" {
+    let huge: u64 = 18_446_744_073_709_551_615
+    assert aud_duration_str(huge, 1) == "18446744073709551615.000s"
+    assert aud_duration_ms(huge, 1) > 0
+    assert aud_duration_str(huge, huge) == "1.000s"
+    let rf64 = std.bytes.Bytes.new()
+    rf64.push_str("RF64")
+    rf64.push_byte(0xff)
+    rf64.push_byte(0xff)
+    rf64.push_byte(0xff)
+    rf64.push_byte(0xff)
+    rf64.push_str("WAVEds64")
+    rf64.push_byte(28)
+    rf64.push_byte(0)
+    rf64.push_byte(0)
+    rf64.push_byte(0)
+    for _ in 0..24 {
+        rf64.push_byte(0xff)
+    }
+    for _ in 0..4 {
+        rf64.push_byte(0)
+    }
+    rf64.push_str("fmt ")
+    rf64.push_byte(16)
+    rf64.push_byte(0)
+    rf64.push_byte(0)
+    rf64.push_byte(0)
+    rf64.push_byte(1)
+    rf64.push_byte(0)
+    rf64.push_byte(1)
+    rf64.push_byte(0)
+    rf64.push_byte(1)
+    rf64.push_byte(0)
+    rf64.push_byte(0)
+    rf64.push_byte(0)
+    rf64.push_byte(2)
+    rf64.push_byte(0)
+    rf64.push_byte(0)
+    rf64.push_byte(0)
+    rf64.push_byte(2)
+    rf64.push_byte(0)
+    rf64.push_byte(16)
+    rf64.push_byte(0)
+    rf64.push_str("data")
+    rf64.push_byte(0xff)
+    rf64.push_byte(0xff)
+    rf64.push_byte(0xff)
+    rf64.push_byte(0xff)
+    for _ in 0..16 {
+        rf64.push_byte(0)
+    }
+    let out = std.bytes.Bytes.new()
+    provide { std.sys.Host } {
+        render_wav_bytes("huge.wav", rf64.view_of(), Options { color: false, preview: true, ..Options.defaults() }, mut out)?
+    }
+    let text = out.to_str()?
+    assert text.contains("duration:")
+}
+
+test "ics viewer handles pre-1970 dates, malformed dates, unescaping, timezones, and unclosed events" {
+    provide { std.sys.Host } {
+        let cal = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nDTSTART:19600101T000000Z\r\nDTEND:19600101T010000Z\r\nSUMMARY:Quarterly Review\\, Part 1\\; Ok\\\\Done\r\nLOCATION:Hall A\\, Floor 2\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nDTSTART;TZID=Asia/Singapore:20260715T160000\r\nDTEND;TZID=Europe/London:20260715T130000\r\nSUMMARY:Global Sync\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nDTSTART:00000000T000000Z\r\nSUMMARY:Bad Date\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        let out = std.bytes.Bytes.new()
+        render_ics_bytes("hist.ics", std.bytes.of_str(cal), Options { color: false, all: true, ..Options.defaults() }, mut out)?
+        let text = out.to_str()?
+        assert text.contains("1960-01-01 00:00:00 UTC")
+        assert text.contains("Quarterly Review, Part 1; Ok\\Done")
+        assert text.contains("Hall A, Floor 2")
+        assert text.contains("2026-07-15 08:00:00 UTC")
+        assert text.contains("2026-07-15 12:00:00 UTC")
+        let def_corrupt = render_peer("fixtures/corrupt.ics", Options { color: false, ..Options.defaults() })?
+        assert def_corrupt.contains("note:")
+        let all_failed = false
+        try {
+            let _ = render_peer("fixtures/corrupt.ics", Options { color: false, all: true, ..Options.defaults() })?
+        } catch {
+            Error.Malformed { .. } => {
+                all_failed = true
+            },
+            Error.Io { .. } | Error.Missing { .. } | Error.Limit { .. } | std.Malformed { .. } => {
+                all_failed = false
+            }
+        }
+        assert all_failed
+    }
+}
+
+test "mp3 id3v2 preserves utf-16 and latin-1 unicode text tags" {
+    // Build minimal ID3v2.3 tag with TIT2 (UTF-16LE BOM: "Café") and TPE1 (Latin-1: "René")
+    let tit2_val: Vec<u8> = [1, 0xff, 0xfe, 0x43, 0x00, 0x61, 0x00, 0x66, 0x00, 0xe9, 0x00]
+    let tpe1_val: Vec<u8> = [0, 0x52, 0x65, 0x6e, 0xe9]
+    let body = std.bytes.Bytes.new()
+    body.push_str("TIT2")
+    body.push_byte(0)
+    body.push_byte(0)
+    body.push_byte(0)
+    body.push_byte(tit2_val.len().to_u8())
+    body.push_byte(0)
+    body.push_byte(0)
+    for b in tit2_val {
+        body.push_byte(b)
+    }
+    body.push_str("TPE1")
+    body.push_byte(0)
+    body.push_byte(0)
+    body.push_byte(0)
+    body.push_byte(tpe1_val.len().to_u8())
+    body.push_byte(0)
+    body.push_byte(0)
+    for b in tpe1_val {
+        body.push_byte(b)
+    }
+    let mp3 = std.bytes.Bytes.new()
+    mp3.push_str("ID3")
+    mp3.push_byte(3)
+    mp3.push_byte(0)
+    mp3.push_byte(0)
+    mp3.push_byte(0)
+    mp3.push_byte(0)
+    mp3.push_byte(0)
+    mp3.push_byte(body.len().to_u8())
+    for b in body.view_of() {
+        mp3.push_byte(b)
+    }
+    // Append one valid MPEG1 Layer3 128kbps 44100Hz frame header + zero padding
+    mp3.push_byte(0xff)
+    mp3.push_byte(0xfb)
+    mp3.push_byte(0x90)
+    mp3.push_byte(0x00)
+    for _ in 0..413 {
+        mp3.push_byte(0)
+    }
+    let out = std.bytes.Bytes.new()
+    provide { std.sys.Host } {
+        render_mp3_bytes("unicode.mp3", mp3.view_of(), Options { color: false, preview: false, ..Options.defaults() }, mut out)?
+    }
+    let text = out.to_str()?
+    assert text.contains("title=Café")
+    assert text.contains("artist=René")
+}
+
+test "detection avoids false positives on text source markdown yaml json and raw binaries" {
+    assert detect("eml_view.blood", b"fn f() { let x = \"mime-version:\"; }\n", false) == .Text
+    assert detect("ics_view.blood", b"if s.contains(\"BEGIN:VCALENDAR\") {}\n", false) == .Text
+    assert detect("notes.txt", b"BM25 ranking algorithm\n", false) == .Text
+    assert detect("bmw.md", b"BMW i4 review\n", false) == .Markdown
+    assert detect("free.txt", b"The free tier works great.\n", false) == .Text
+    assert detect("wide.md", b"Too wide for mobile screens.\n", false) == .Markdown
+    assert detect("skip.txt", b"Can skip this section.\n", false) == .Text
+    assert detect("ftyp.txt", b"The ftyp box defines brands.\n", false) == .Text
+    assert detect("val.json", b"true\n", false) == .Json
+    assert detect("flag.txt", b"true\n", false) == .Text
+    assert detect("otto.txt", b"OTTO was an engineer.\n", false) == .Text
+    assert detect("prose.md", b"From the beginning of time.\n", false) == .Markdown
+    assert detect("prose.txt", b"From here we continue.\n", false) == .Text
+    assert detect("route.yaml", b"route:\n  from: /old\n  to: /new\n", false) == .Yaml
+    assert detect("doc.md", b"# Email\nFrom: and Subject: are headers.\n", false) == .Markdown
+    assert detect("cal.md", b"# Calendar\nContains BEGIN:VCALENDAR.\n", false) == .Markdown
+    assert detect("id3.txt", b"ID3 tags store audio metadata.\n", false) == .Text
+    assert detect("bzh.txt", b"BZh is the bzip2 prefix.\n", false) == .Text
+    assert detect("flash.bin", b"\xff\xff\xff\xff\xff\xff\xff\xff\x00\x01\x02\x03", false) == .Binary
+    assert detect("rand.bin", b"\xff\xf1\x00\x00\x00\x00\x00\x00\xde\xad\xbe\xef", false) == .Binary
+}
+
+test "eml and mbox reject corrupt or truncated inputs under --all and avoid overflow" {
+    provide { std.sys.Host } {
+        let bad_files = ["fixtures/corrupt.eml", "fixtures/truncated.eml", "fixtures/truncated.mbox"]
+        for p in bad_files {
+            let def_out = render_peer(p, Options { color: false, ..Options.defaults() })?
+            assert def_out.contains("note:")
+            let failed = false
+            try {
+                let _ = render_peer(p, Options { color: false, all: true, ..Options.defaults() })?
+            } catch {
+                Error.Malformed { .. } => {
+                    failed = true
+                },
+                Error.Io { .. } | Error.Missing { .. } | Error.Limit { .. } | std.Malformed { .. } => {
+                    failed = false
+                }
+            }
+            assert failed
+        }
+        // Body indentation is preserved (headers only are unfolded), 25-digit date and 4-digit year 0001 do not crash/misparse
+        let raw_eml = "From: Alice <a@b.com>\r\nSubject: Multi\r\n Line\r\nDate: Mon, 999999999999999999999999 Jan 2026 10:00:00 +0000\r\n\r\nline1\r\n    indented_code()\r\n"
+        let out = std.bytes.Bytes.new()
+        render_eml_bytes("indent.eml", std.bytes.of_str(raw_eml), Options { color: false, all: true, ..Options.defaults() }, mut out)?
+        let text = out.to_str()?
+        assert text.contains("Subject: Multi Line")
+        assert text.contains("line1\n    indented_code()")
+        assert eml_date_utc("Mon, 01 Jan 0001 00:00:00 +0800") == "Mon, 01 Jan 0001 00:00:00 +0800"
+        // Huge mbox --entry index fails cleanly with Missing rather than u64 overflow trap
+        let oob_missing = false
+        try {
+            let _ = render_peer("fixtures/sample.mbox", Options { color: false, entry: "999999999999999999999999", ..Options.defaults() })?
+        } catch {
+            Error.Missing { .. } => {
+                oob_missing = true
+            },
+            Error.Io { .. } | Error.Malformed { .. } | Error.Limit { .. } | std.Malformed { .. } => {
+                oob_missing = false
+            }
+        }
+        assert oob_missing
+    }
+}
+
+test "elf parser guards u64 offset plus size overflow" {
+    let buf: Vec<u8> = Vec.filled(128, 0)
+    buf[0] = 0x7f
+    buf[1] = 'E'
+    buf[2] = 'L'
+    buf[3] = 'F'
+    buf[4] = 2
+    buf[5] = 1
+    buf[6] = 1
+    buf[16] = 2
+    buf[18] = 62
+    buf[20] = 1
+    buf[32] = 64
+    buf[52] = 64
+    buf[54] = 56
+    buf[56] = 1
+    // PT_INTERP (type=3) at offset 64 with p_offset = u64::MAX - 15 and p_filesz = 100
+    buf[64] = 3
+    buf[72] = 0xf0
+    for j in 73..80 {
+        buf[j] = 0xff
+    }
+    buf[96] = 100
+    let out = std.bytes.Bytes.new()
+    render_elf_bytes("ovf.elf", buf, Options { color: false, all: true, ..Options.defaults() }, mut out)?
+    let text = out.to_str()?
+    assert text.contains("ELF64")
+}
+
+test "tar_list stops early at entry cap" {
+    let raw = std.bytes.Bytes.new()
+    for idx in 0..10 {
+        let hdr: Vec<u8> = Vec.filled(512, 0)
+        hdr[0] = 'f'
+        hdr[1] = (48 + idx).to_u8()
+        hdr[2] = '.'
+        hdr[3] = 't'
+        hdr[4] = 'x'
+        hdr[5] = 't'
+        let mode = b"0000644\0"
+        for i in 0..mode.len() {
+            hdr[100 + i] = mode[i]
+        }
+        let sz = b"00000000000\0"
+        for i in 0..sz.len() {
+            hdr[124 + i] = sz[i]
+        }
+        let mt = b"15000000000\0"
+        for i in 0..mt.len() {
+            hdr[136 + i] = mt[i]
+        }
+        hdr[156] = '0'
+        let magic = b"ustar\0"
+        for i in 0..magic.len() {
+            hdr[257 + i] = magic[i]
+        }
+        for i in 148..156 {
+            hdr[i] = ' '
+        }
+        let sum: u64 = 0
+        for b in hdr {
+            sum += b.to_u64()
+        }
+        // Write 6-digit octal checksum
+        let c = sum
+        let pos: u64 = 153
+        for _ in 0..6 {
+            hdr[pos] = (48 + (c & 7)).to_u8()
+            c = c >> 3
+            if pos > 148 {
+                pos -= 1
+            }
+        }
+        hdr[154] = 0
+        hdr[155] = ' '
+        for b in hdr {
+            raw.push_byte(b)
+        }
+    }
+    for _ in 0..1024 {
+        raw.push_byte(0)
+    }
+    provide { std.sys.Host } {
+        let pump = arc_pump_bytes("many.tar", raw.view_of(), 0, ARC_PREVIEW_BYTES)
+        let listing = tar_list(mut pump, 4)?
+        assert listing.entries.len() == 4
+        assert listing.capped
+    }
+}

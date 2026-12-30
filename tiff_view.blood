@@ -685,7 +685,7 @@ priv fn tiff_lzw(path: str, chunk: [u8]) -> Vec<u8> fails { Error } {
                 add.push(entry[0])
             }
             table.push(add)
-            if table.len() > ((1 << code_size) - 1) && code_size < 12 {
+            if table.len() >= ((1 << code_size) - 1) && code_size < 12 {
                 code_size += 1
             }
         }

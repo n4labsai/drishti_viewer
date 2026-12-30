@@ -14,6 +14,7 @@ struct ElfInfo {
     phentsize: u64
     shentsize: u64
     interp: str
+    soname: str
     needed: Vec<str>
     build_id: str
     symbols: u64
@@ -79,6 +80,11 @@ pub fn render_elf_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes
         out.push_str(info.interp)
         out.push_byte('\n')
     }
+    if !info.soname.is_empty() {
+        out.push_str("soname: ")
+        out.push_str(info.soname)
+        out.push_byte('\n')
+    }
     for dep in info.needed {
         out.push_str("needed: ")
         out.push_str(dep)
@@ -121,6 +127,7 @@ priv fn elf_empty() -> ElfInfo {
         phentsize: 0,
         shentsize: 0,
         interp: "",
+        soname: "",
         needed: [],
         build_id: "",
         symbols: 0,
@@ -128,6 +135,10 @@ priv fn elf_empty() -> ElfInfo {
         notes: [],
         truncated: false,
     }
+}
+
+priv fn elf_span_fits(off: u64, size: u64, total: u64) -> bool {
+    off <= total && size <= total - off
 }
 
 priv fn elf_parse(path: str, data: [u8]) -> ElfInfo fails { Error } {
@@ -174,11 +185,11 @@ priv fn elf_parse(path: str, data: [u8]) -> ElfInfo fails { Error } {
     if info.phnum > W13_MAX_HEADERS || info.shnum > W13_MAX_HEADERS {
         fail .Limit { path: path.clone(), detail: "ELF header count exceeds 4096" }
     }
-    if info.phnum > 0 && info.phoff + info.phnum * info.phentsize > data.len() {
+    if info.phnum > 0 && !elf_span_fits(info.phoff, info.phnum * info.phentsize, data.len()) {
         info.truncated = true
         info.notes.push("truncated program header table")
     }
-    if info.shnum > 0 && info.shoff + info.shnum * info.shentsize > data.len() {
+    if info.shnum > 0 && !elf_span_fits(info.shoff, info.shnum * info.shentsize, data.len()) {
         info.truncated = true
         info.notes.push("truncated section header table")
     }
@@ -188,16 +199,23 @@ priv fn elf_parse(path: str, data: [u8]) -> ElfInfo fails { Error } {
 }
 
 priv fn elf_read_interp(data: [u8], snap: ElfInfo, le: bool, is64: bool, mut info: ElfInfo) {
+    if snap.phentsize == 0 || snap.phoff > data.len() {
+        return
+    }
     let i: u64 = 0
     while i < snap.phnum && i < W13_MAX_HEADERS {
-        let at = snap.phoff + i * snap.phentsize
-        if at + snap.phentsize > data.len() {
+        let step_off = i * snap.phentsize
+        if !elf_span_fits(snap.phoff, step_off, data.len()) {
+            break
+        }
+        let at = snap.phoff + step_off
+        if !elf_span_fits(at, snap.phentsize, data.len()) {
             break
         }
         let typ = w13_u32(data, at, le)
         let off = if is64 { w13_u64(data, at + 8, le) } else { w13_u32(data, at + 4, le) }
         let filesz = if is64 { w13_u64(data, at + 32, le) } else { w13_u32(data, at + 16, le) }
-        if typ == 3 && off + filesz <= data.len() {
+        if typ == 3 && elf_span_fits(off, filesz, data.len()) {
             info.interp = w13_ascii(data, off, filesz)
         }
         i += 1
@@ -205,14 +223,18 @@ priv fn elf_read_interp(data: [u8], snap: ElfInfo, le: bool, is64: bool, mut inf
 }
 
 priv fn elf_read_sections(data: [u8], le: bool, is64: bool, mut info: ElfInfo) {
-    if info.shnum == 0 || info.shentsize == 0 {
+    if info.shnum == 0 || info.shentsize == 0 || info.shoff > data.len() {
         return
     }
     let shstr = elf_shstr(data, info, le, is64)
     let i: u64 = 0
     while i < info.shnum && i < W13_MAX_HEADERS {
-        let at = info.shoff + i * info.shentsize
-        if at + info.shentsize > data.len() {
+        let step_off = i * info.shentsize
+        if !elf_span_fits(info.shoff, step_off, data.len()) {
+            break
+        }
+        let at = info.shoff + step_off
+        if !elf_span_fits(at, info.shentsize, data.len()) {
             break
         }
         let name_off = w13_u32(data, at, le)
@@ -228,11 +250,11 @@ priv fn elf_read_sections(data: [u8], le: bool, is64: bool, mut info: ElfInfo) {
         if typ == 11 && entsize > 0 {
             info.dynsyms += size / entsize
         }
-        if (typ == 6 || name == ".dynamic") && off + size <= data.len() {
+        if (typ == 6 || name == ".dynamic") && elf_span_fits(off, size, data.len()) {
             let snap = info.clone()
             elf_read_dynamic(data, snap, le, is64, off, size, link, mut info)
         }
-        if typ == 7 && off + size <= data.len() {
+        if typ == 7 && elf_span_fits(off, size, data.len()) {
             elf_read_notes(data, off, size, le, mut info)
         }
         i += 1
@@ -241,20 +263,27 @@ priv fn elf_read_sections(data: [u8], le: bool, is64: bool, mut info: ElfInfo) {
 
 priv fn elf_shstr(data: [u8], info: ElfInfo, le: bool, is64: bool) -> (u64, u64) {
     let idx = if is64 { w13_u16(data, 62, le) } else { w13_u16(data, 50, le) }
-    if idx >= info.shnum {
+    if idx >= info.shnum || info.shentsize == 0 || info.shoff > data.len() {
         return (0, 0)
     }
-    let at = info.shoff + idx * info.shentsize
-    if at + info.shentsize > data.len() {
+    let step_off = idx * info.shentsize
+    if !elf_span_fits(info.shoff, step_off, data.len()) {
+        return (0, 0)
+    }
+    let at = info.shoff + step_off
+    if !elf_span_fits(at, info.shentsize, data.len()) {
         return (0, 0)
     }
     let off = if is64 { w13_u64(data, at + 24, le) } else { w13_u32(data, at + 16, le) }
     let size = if is64 { w13_u64(data, at + 32, le) } else { w13_u32(data, at + 20, le) }
+    if !elf_span_fits(off, size, data.len()) {
+        return (0, 0)
+    }
     (off, size)
 }
 
 priv fn elf_str_at(data: [u8], table: (u64, u64), off: u64) -> str {
-    if off >= table.1 {
+    if off >= table.1 || !elf_span_fits(table.0, table.1, data.len()) {
         return ""
     }
     w13_ascii(data, table.0 + off, table.1 - off)
@@ -276,6 +305,12 @@ priv fn elf_read_dynamic(data: [u8], snap: ElfInfo, le: bool, is64: bool, off: u
                 info.needed.push(name)
             }
         }
+        if tag == 14 && info.soname.is_empty() {
+            let name = elf_str_at(data, strtab, val)
+            if !name.is_empty() {
+                info.soname = name
+            }
+        }
         i += step
         if info.needed.len() > 256 {
             break
@@ -284,37 +319,56 @@ priv fn elf_read_dynamic(data: [u8], snap: ElfInfo, le: bool, is64: bool, off: u
 }
 
 priv fn elf_section_range(data: [u8], info: ElfInfo, le: bool, is64: bool, idx: u64) -> (u64, u64) {
-    if idx >= info.shnum {
+    if idx >= info.shnum || info.shentsize == 0 || info.shoff > data.len() {
         return (0, 0)
     }
-    let at = info.shoff + idx * info.shentsize
-    if at + info.shentsize > data.len() {
+    let step_off = idx * info.shentsize
+    if !elf_span_fits(info.shoff, step_off, data.len()) {
+        return (0, 0)
+    }
+    let at = info.shoff + step_off
+    if !elf_span_fits(at, info.shentsize, data.len()) {
         return (0, 0)
     }
     let off = if is64 { w13_u64(data, at + 24, le) } else { w13_u32(data, at + 16, le) }
     let size = if is64 { w13_u64(data, at + 32, le) } else { w13_u32(data, at + 20, le) }
+    if !elf_span_fits(off, size, data.len()) {
+        return (0, 0)
+    }
     (off, size)
 }
 
 priv fn elf_read_notes(data: [u8], off: u64, size: u64, le: bool, mut info: ElfInfo) {
+    if !elf_span_fits(off, size, data.len()) {
+        return
+    }
     let at = off
     let end = off + size
-    while at + 12 <= end && at + 12 <= data.len() {
+    while at <= end && end - at >= 12 && elf_span_fits(at, 12, data.len()) {
         let namesz = w13_u32(data, at, le)
         let descsz = w13_u32(data, at + 4, le)
         let typ = w13_u32(data, at + 8, le)
         let name_at = at + 12
-        let desc_at = name_at + elf_align4(namesz)
-        if desc_at + descsz > data.len() {
+        let na = elf_align4(namesz)
+        let da = elf_align4(descsz)
+        if !elf_span_fits(name_at, na, end) {
+            break
+        }
+        let desc_at = name_at + na
+        if !elf_span_fits(desc_at, descsz, end) {
             break
         }
         if typ == 3 && namesz >= 3 && w13_ascii(data, name_at, namesz) == "GNU" {
             info.build_id = w13_hex(data, desc_at, descsz)
         }
-        at = desc_at + elf_align4(descsz)
-        if at <= name_at {
+        if !elf_span_fits(desc_at, da, end) {
             break
         }
+        let next = desc_at + da
+        if next <= at {
+            break
+        }
+        at = next
     }
 }
 
@@ -323,7 +377,7 @@ priv fn elf_align4(n: u64) -> u64 {
 }
 
 priv fn elf_write_phdrs(data: [u8], info: ElfInfo, opts: Options, mut out: std.bytes.Bytes) {
-    if info.phnum == 0 {
+    if info.phnum == 0 || info.phentsize == 0 || info.phoff > data.len() {
         return
     }
     let le = info.endian == "little"
@@ -336,8 +390,12 @@ priv fn elf_write_phdrs(data: [u8], info: ElfInfo, opts: Options, mut out: std.b
             out.push_str("... more program headers (pass --all)\n")
             break
         }
-        let at = info.phoff + i * info.phentsize
-        if at + info.phentsize > data.len() {
+        let step_off = i * info.phentsize
+        if !elf_span_fits(info.phoff, step_off, data.len()) {
+            break
+        }
+        let at = info.phoff + step_off
+        if !elf_span_fits(at, info.phentsize, data.len()) {
             break
         }
         let typ = w13_u32(data, at, le)
@@ -356,7 +414,7 @@ priv fn elf_write_phdrs(data: [u8], info: ElfInfo, opts: Options, mut out: std.b
 }
 
 priv fn elf_write_shdrs(data: [u8], info: ElfInfo, opts: Options, mut out: std.bytes.Bytes) {
-    if info.shnum == 0 {
+    if info.shnum == 0 || info.shentsize == 0 || info.shoff > data.len() {
         return
     }
     let le = info.endian == "little"
@@ -370,8 +428,12 @@ priv fn elf_write_shdrs(data: [u8], info: ElfInfo, opts: Options, mut out: std.b
             out.push_str("... more section headers (pass --all)\n")
             break
         }
-        let at = info.shoff + i * info.shentsize
-        if at + info.shentsize > data.len() {
+        let step_off = i * info.shentsize
+        if !elf_span_fits(info.shoff, step_off, data.len()) {
+            break
+        }
+        let at = info.shoff + step_off
+        if !elf_span_fits(at, info.shentsize, data.len()) {
             break
         }
         let name = elf_str_at(data, shstr, w13_u32(data, at, le))

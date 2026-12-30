@@ -336,7 +336,7 @@ pub fn bmff_ffmpeg_story(path: str, count: u64) -> Vec<Vec<u8>> needs { std.sys.
         let src = aud_src_path(path)?
         let info = parse_bmff(src)?
         if info.timescale > 0 && info.duration > 0 {
-            duration_ms = info.duration * 1000 / info.timescale
+            duration_ms = aud_duration_ms(info.duration, info.timescale)
         }
     } catch {
         Error.Malformed { .. } | Error.Limit { .. } | Error.Io { .. } | Error.Missing { .. } => {

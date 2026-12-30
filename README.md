@@ -1,6 +1,6 @@
 # Drishti
 
-**See any file, instantly.** Drishti v0.11.1 is a fast, low-RAM, read-only universal viewer for text, source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, INI, SQLite, Parquet, Arrow/Feather, Avro, WAV, MP3, FLAC, OGG/Opus, M4A, AAC, MP4, MOV, MKV, WebM, AVI, Excel, Word, PowerPoint, PDF, RTF, OpenDocument, EPUB, images, fonts, ELF, iCalendar, email, directories, zip archives, tar, gzip, zstd, 7z, RAR, xz, and bzip2.
+**See any file, instantly.** Drishti v0.11.2 is a fast, low-RAM, read-only universal viewer for text, source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, INI, SQLite, Parquet, Arrow/Feather, Avro, WAV, MP3, FLAC, OGG/Opus, M4A, AAC, MP4, MOV, MKV, WebM, AVI, Excel, Word, PowerPoint, PDF, RTF, OpenDocument, EPUB, images, fonts, ELF, iCalendar, email, directories, zip archives, tar, gzip, zstd, 7z, RAR, xz, and bzip2.
 
 One native binary powers a CLI, a lean terminal TUI, and a studio-dark desktop GUI for **Linux X11**, **macOS AppKit**, and **experimental Windows Win32**. Waves 1–13 cover the formats above. Drishti is written in [Anomaly's Blood](https://github.com/anomalyco/blood).
 
