@@ -1,0 +1,23 @@
+From: Ada Lovelace <ada@example.com>
+To: =?utf-8?q?H=C3=A9llo?= Reader <reader@example.com>
+Cc: =?utf-8?q?Caf=C3=A9?= <cafe@example.com>
+Subject: =?utf-8?q?H=C3=A9llo?= test
+Date: Wed, 30 Dec 2026 10:00:00 +0800
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="===============2932849627707462899=="
+
+--===============2932849627707462899==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+body
+
+--===============2932849627707462899==
+Content-Type: application/octet-stream
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename*=utf-8''H%C3%A9llo.txt
+MIME-Version: 1.0
+
+YWJj
+
+--===============2932849627707462899==--

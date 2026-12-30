@@ -123,19 +123,20 @@ pub fn eml_parse(path: str, data: [u8]) -> EmlInfo {
     let headers = split.0
     let body = split.1
     let info = EmlInfo { from: "", to: "", cc: "", subject: "", date: "", parts: [], text: "", truncated: false }
-    info.from = eml_header(headers, "from")
-    info.to = eml_header(headers, "to")
-    info.cc = eml_header(headers, "cc")
-    info.subject = eml_header(headers, "subject")
+    info.from = rfc2047_decode(eml_header(headers, "from"))
+    info.to = rfc2047_decode(eml_header(headers, "to"))
+    info.cc = rfc2047_decode(eml_header(headers, "cc"))
+    info.subject = rfc2047_decode(eml_header(headers, "subject"))
     info.date = eml_header(headers, "date")
     let ctype = eml_header(headers, "content-type")
     let enc = eml_header(headers, "content-transfer-encoding")
+    let disp = eml_header(headers, "content-disposition")
     if ctype.is_empty() {
         info.parts.push(EmlPart { depth: 0, ctype: "text/plain", encoding: enc.clone(), name: "", size: body.len(), body: eml_decode(body, enc) })
         info.text = eml_decode(body, enc)
         return info
     }
-    eml_walk(ctype, enc, body, 0, mut info)
+    eml_walk(ctype, enc, disp, 0, body, mut info)
     if info.text.is_empty() {
         for p in info.parts {
             if eml_is_plain(p.ctype) && info.text.is_empty() {
@@ -194,13 +195,13 @@ priv fn eml_header(headers: str, want: str) -> str {
     ""
 }
 
-priv fn eml_walk(ctype: str, enc: str, body: str, depth: u64, mut info: EmlInfo) {
+priv fn eml_walk(ctype: str, enc: str, disp: str, depth: u64, body: str, mut info: EmlInfo) {
     if depth > W13_MAX_MIME_DEPTH || info.parts.len() >= W13_MAX_PARTS {
         info.truncated = true
         return
     }
     let mime = eml_mime_type(ctype)
-    let name = eml_filename(ctype)
+    let name = eml_part_filename(ctype, disp)
     if mime.starts_with("multipart/") {
         info.parts.push(EmlPart { depth, ctype: mime.clone(), encoding: enc.clone(), name: "", size: body.len(), body: "" })
         let bound = eml_boundary(ctype)
@@ -212,16 +213,15 @@ priv fn eml_walk(ctype: str, enc: str, body: str, depth: u64, mut info: EmlInfo)
             let split = eml_split_head(eml_unfold(part))
             let pct = eml_header(split.0, "content-type")
             let penc = eml_header(split.0, "content-transfer-encoding")
-            let disp = eml_header(split.0, "content-disposition")
+            let child_disp = eml_header(split.0, "content-disposition")
             let child_type = if pct.is_empty() { "text/plain" } else { pct }
-            eml_walk(child_type, penc, split.1, depth + 1, mut info)
-            let _ = disp
+            eml_walk(child_type, penc, child_disp, depth + 1, split.1, mut info)
         }
         return
     }
     let decoded = eml_decode(body, enc)
     let shown = if eml_is_html(mime) { eml_html_text(decoded) } else { decoded.clone() }
-    let fname = if name.is_empty() { eml_filename_disp(ctype) } else { name }
+    let fname = name
     info.parts.push(EmlPart { depth, ctype: mime.clone(), encoding: enc.clone(), name: fname, size: decoded.len(), body: shown.clone() })
     if eml_is_plain(mime) && info.text.is_empty() {
         info.text = decoded
@@ -237,35 +237,102 @@ priv fn eml_boundary(ctype: str) -> str {
     eml_param(ctype, "boundary")
 }
 
-priv fn eml_filename(ctype: str) -> str {
-    let n = eml_param(ctype, "name")
-    if !n.is_empty() {
-        return n
+priv fn eml_part_filename(ctype: str, disp: str) -> str {
+    let star = eml_filename_star(disp)
+    if !star.is_empty() {
+        return star
     }
-    eml_param(ctype, "filename")
+    let star_ct = eml_filename_star(ctype)
+    if !star_ct.is_empty() {
+        return star_ct
+    }
+    let from_disp = rfc2047_decode(eml_param(disp, "filename"))
+    if !from_disp.is_empty() {
+        return from_disp
+    }
+    let named = rfc2047_decode(eml_param(ctype, "name"))
+    if !named.is_empty() {
+        return named
+    }
+    rfc2047_decode(eml_param(ctype, "filename"))
 }
 
-priv fn eml_filename_disp(ctype: str) -> str {
-    eml_filename(ctype)
-}
-
-priv fn eml_param(ctype: str, key: str) -> str {
-    let lower = std.text.ascii_lower_str(ctype)
-    let needle = ""
-    needle.push(key)
-    needle.push("=")
-    let at = lower.find(needle) ?? lower.len()
-    if at >= ctype.len() {
+priv fn eml_filename_star(src: str) -> str {
+    let single = eml_param(src, "filename*")
+    if !single.is_empty() {
+        return rfc2231_decode(single)
+    }
+    let joined = eml_filename_continued(src)
+    if joined.is_empty() {
         return ""
     }
-    let rest = ctype[at + needle.len()..ctype.len()].trim()
-    if rest.starts_with("\"") {
-        let inner = rest[1..rest.len()]
-        let end = inner.find("\"") ?? inner.len()
-        return inner[0..end].clone()
+    rfc2231_decode(joined)
+}
+
+priv fn eml_filename_continued(src: str) -> str {
+    let out = ""
+    let charset = ""
+    let i: u64 = 0
+    while i < 16 {
+        let key = "filename*"
+        key.push_u64(i)
+        let plain = eml_param(src, key)
+        key.push("*")
+        let encoded = eml_param(src, key)
+        if plain.is_empty() && encoded.is_empty() {
+            break
+        }
+        if i == 0 && !encoded.is_empty() {
+            let split = rfc2231_split(encoded)
+            charset = split.0
+            out.push(split.1)
+        } else {
+            if !encoded.is_empty() {
+                out.push(encoded)
+            } else {
+                out.push(plain)
+            }
+        }
+        i += 1
     }
-    let end = rest.find(";") ?? rest.len()
-    rest[0..end].trim()
+    if out.is_empty() {
+        return ""
+    }
+    if charset.is_empty() {
+        return out
+    }
+    let wrapped = ""
+    wrapped.push(charset)
+    wrapped.push("''")
+    wrapped.push(out)
+    wrapped
+}
+
+priv fn eml_param(src: str, key: str) -> str {
+    if src.is_empty() {
+        return ""
+    }
+    let want = std.text.ascii_lower_str(key)
+    let parts = src.split(";")
+    let i: u64 = 0
+    while i < parts.len() {
+        let piece = parts[i].trim()
+        let eq = piece.find("=") ?? piece.len()
+        if eq < piece.len() {
+            let got = std.text.ascii_lower_str(piece[0..eq].trim())
+            if got == want {
+                let rest = piece[eq + 1..piece.len()].trim()
+                if rest.starts_with("\"") && rest.len() >= 2 {
+                    let inner = rest[1..rest.len()]
+                    let end = inner.find("\"") ?? inner.len()
+                    return inner[0..end].clone()
+                }
+                return rest
+            }
+        }
+        i += 1
+    }
+    ""
 }
 
 priv fn eml_split_bound(body: str, bound: str) -> Vec<str> {
@@ -425,26 +492,170 @@ priv fn eml_html_text(src: str) -> str {
     out
 }
 
-priv fn eml_date_utc(raw: str) -> str {
-    // RFC 5322 dates are converted to UTC when a numeric offset is present.
+pub fn eml_date_utc(raw: str) -> str {
+    let parsed = eml_parse_rfc5322(raw)
+    if parsed is .Some(stamp) {
+        return stamp
+    }
+    raw.trim()
+}
+
+priv fn eml_parse_rfc5322(raw: str) -> Option<str> {
     let s = raw.trim()
-    let plus = s.find("+") ?? s.len()
-    let minus = eml_find_offset(s)
-    if s.ends_with("GMT") || s.ends_with("UTC") || s.ends_with("+0000") || s.ends_with("-0000") {
-        let out = s.clone()
-        if !out.ends_with("UTC") {
-            out.push(" UTC")
+    if s.is_empty() {
+        return .None
+    }
+    let i: u64 = 0
+    // Optional day-of-week.
+    if s.len() >= 4 && s.byte(3) == ',' {
+        i = 4
+    } else {
+        let comma = s.find(",") ?? s.len()
+        if comma < s.len() && comma <= 9 {
+            i = comma + 1
         }
-        return out
     }
-    if plus < s.len() || minus < s.len() {
-        let out = s.clone()
-        out.push(" UTC")
-        return out
+    i = eml_skip_ws(s, i)
+    let day = eml_read_num(s, mut i)
+    if day == 0 || day > 31 {
+        return .None
     }
-    let out = s.clone()
-    out.push(" UTC")
-    out
+    i = eml_skip_ws(s, i)
+    let month = eml_month(s, i)
+    if month == 0 {
+        return .None
+    }
+    i = eml_skip_month(s, i)
+    i = eml_skip_ws(s, i)
+    let year_raw = eml_read_num(s, mut i)
+    let year = if year_raw < 50 { 2000 + year_raw } else { if year_raw < 100 { 1900 + year_raw } else { year_raw } }
+    if year < 1970 {
+        return .None
+    }
+    i = eml_skip_ws(s, i)
+    let hour = eml_read_num(s, mut i)
+    if i >= s.len() || s.byte(i) != ':' {
+        return .None
+    }
+    i += 1
+    let minute = eml_read_num(s, mut i)
+    let second = 0
+    if i < s.len() && s.byte(i) == ':' {
+        i += 1
+        second = eml_read_num(s, mut i)
+    }
+    if hour > 23 || minute > 59 || second > 60 {
+        return .None
+    }
+    i = eml_skip_ws(s, i)
+    let offset = eml_zone_minutes(s, i)
+    if offset is .None {
+        return .None
+    }
+    let local = w13_days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
+    let delta = (offset ?? 0) * 60
+    let utc = local.to_i64() - delta
+    if utc < 0 {
+        return .None
+    }
+    .Some(w13_unix_utc_hm(utc.to_u64()))
+}
+
+priv fn eml_skip_ws(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+        i += 1
+    }
+    i
+}
+
+priv fn eml_read_num(s: str, mut i: u64) -> u64 {
+    let n: u64 = 0
+    let seen = false
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        n = n * 10 + (s.byte(i) - '0').to_u64()
+        i += 1
+        seen = true
+    }
+    if !seen {
+        return 0
+    }
+    n
+}
+
+priv fn eml_month(s: str, at: u64) -> u64 {
+    if at + 3 > s.len() {
+        return 0
+    }
+    let m = std.text.ascii_lower_str(s[at..at + 3].clone())
+    match m {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => 0,
+    }
+}
+
+priv fn eml_skip_month(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && ((s.byte(i) >= 'A' && s.byte(i) <= 'Z') || (s.byte(i) >= 'a' && s.byte(i) <= 'z')) {
+        i += 1
+    }
+    i
+}
+
+priv fn eml_zone_minutes(s: str, at: u64) -> Option<i64> {
+    if at >= s.len() {
+        return .Some(0)
+    }
+    let b = s.byte(at)
+    if b == '+' || b == '-' {
+        if at + 5 > s.len() {
+            return .None
+        }
+        let hh = eml_two(s, at + 1)
+        let mm = eml_two(s, at + 3)
+        if hh > 23 || mm > 59 {
+            return .None
+        }
+        let mins = (hh * 60 + mm).to_i64()
+        return .Some(if b == '-' { 0 - mins } else { mins })
+    }
+    let rest = std.text.ascii_lower_str(s[at..s.len()].trim())
+    match rest {
+        "ut" => .Some(0),
+        "utc" => .Some(0),
+        "gmt" => .Some(0),
+        "z" => .Some(0),
+        "est" => .Some(-300),
+        "edt" => .Some(-240),
+        "cst" => .Some(-360),
+        "cdt" => .Some(-300),
+        "mst" => .Some(-420),
+        "mdt" => .Some(-360),
+        "pst" => .Some(-480),
+        "pdt" => .Some(-420),
+        _ => .None,
+    }
+}
+
+priv fn eml_two(s: str, at: u64) -> u64 {
+    if at + 2 > s.len() {
+        return 99
+    }
+    if s.byte(at) < '0' || s.byte(at) > '9' || s.byte(at + 1) < '0' || s.byte(at + 1) > '9' {
+        return 99
+    }
+    (s.byte(at) - '0').to_u64() * 10 + (s.byte(at + 1) - '0').to_u64()
 }
 
 priv fn eml_find_offset(s: str) -> u64 {
@@ -460,4 +671,257 @@ priv fn eml_find_offset(s: str) -> u64 {
 
 priv fn eml_digit(b: u8) -> bool {
     b >= '0' && b <= '9'
+}
+
+pub fn rfc2047_decode(raw: str) -> str {
+    let s = raw.trim()
+    if !s.contains("=?") {
+        return s
+    }
+    let out = ""
+    let i: u64 = 0
+    let pending_ws = ""
+    let last_encoded = false
+    while i < s.len() {
+        if s.byte(i) == '=' && i + 1 < s.len() && s.byte(i + 1) == '?' {
+            let word = rfc2047_word(s, i)
+            if word.ok {
+                if last_encoded {
+                    pending_ws = ""
+                } else {
+                    out.push(pending_ws)
+                    pending_ws = ""
+                }
+                out.push(word.text)
+                i = word.next
+                last_encoded = true
+                continue
+            }
+        }
+        if s.byte(i) == ' ' || s.byte(i) == '\t' {
+            pending_ws.push_scalar(s.byte(i).to_u32())
+            i += 1
+            continue
+        }
+        out.push(pending_ws)
+        pending_ws = ""
+        out.push_scalar(s.byte(i).to_u32())
+        last_encoded = false
+        i += 1
+    }
+    out.push(pending_ws)
+    out
+}
+
+struct Rfc2047Word {
+    ok: bool
+    text: str
+    next: u64
+}
+
+priv fn rfc2047_word(s: str, start: u64) -> Rfc2047Word {
+    let fail = Rfc2047Word { ok: false, text: "", next: start }
+    let i = start + 2
+    let charset = ""
+    while i < s.len() && s.byte(i) != '?' {
+        charset.push_scalar(s.byte(i).to_u32())
+        i += 1
+    }
+    if i + 2 >= s.len() || s.byte(i) != '?' {
+        return fail
+    }
+    let enc = s.byte(i + 1)
+    if s.byte(i + 2) != '?' {
+        return fail
+    }
+    i += 3
+    let payload = ""
+    while i + 1 < s.len() {
+        if s.byte(i) == '?' && s.byte(i + 1) == '=' {
+            let bytes = if enc == 'q' || enc == 'Q' {
+                rfc2047_q(payload)
+            } else {
+                if enc == 'b' || enc == 'B' {
+                    rfc2047_b(payload)
+                } else {
+                    return fail
+                }
+            }
+            return Rfc2047Word { ok: true, text: mail_charset_text(charset, bytes), next: i + 2 }
+        }
+        payload.push_scalar(s.byte(i).to_u32())
+        i += 1
+    }
+    fail
+}
+
+priv fn rfc2047_q(payload: str) -> Vec<u8> {
+    let out = Vec.new()
+    let i: u64 = 0
+    while i < payload.len() {
+        let b = payload.byte(i)
+        if b == '_' {
+            out.push(32)
+            i += 1
+            continue
+        }
+        if b == '=' && i + 2 < payload.len() {
+            let hi = eml_hex(payload.byte(i + 1))
+            let lo = eml_hex(payload.byte(i + 2))
+            if hi < 16 && lo < 16 {
+                out.push(((hi << 4) | lo).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push(b)
+        i += 1
+    }
+    out
+}
+
+priv fn rfc2047_b(payload: str) -> Vec<u8> {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let buf: u64 = 0
+    let bits: u64 = 0
+    let bytes = Vec.new()
+    let i: u64 = 0
+    while i < payload.len() {
+        let b = payload.byte(i)
+        i += 1
+        if b == '=' || b == ' ' {
+            continue
+        }
+        let v = eml_b64_val(alphabet, b)
+        if v >= 64 {
+            continue
+        }
+        buf = (buf << 6) | v
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            bytes.push(((buf >> bits) & 255).to_u8())
+        }
+    }
+    bytes
+}
+
+priv fn rfc2231_split(raw: str) -> (str, str) {
+    let first = raw.find("'") ?? raw.len()
+    if first >= raw.len() {
+        return ("", raw.clone())
+    }
+    let rest = raw[first + 1..raw.len()].clone()
+    let second = rest.find("'") ?? rest.len()
+    if second >= rest.len() {
+        return (raw[0..first].clone(), rest)
+    }
+    (raw[0..first].clone(), rest[second + 1..rest.len()].clone())
+}
+
+priv fn rfc2231_decode(raw: str) -> str {
+    let split = rfc2231_split(raw)
+    let bytes = rfc2231_percent(split.1)
+    if split.0.is_empty() {
+        return rfc2047_decode(lossy(bytes))
+    }
+    mail_charset_text(split.0, bytes)
+}
+
+priv fn rfc2231_percent(raw: str) -> Vec<u8> {
+    let out = Vec.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '%' && i + 2 < raw.len() {
+            let hi = eml_hex(raw.byte(i + 1))
+            let lo = eml_hex(raw.byte(i + 2))
+            if hi < 16 && lo < 16 {
+                out.push(((hi << 4) | lo).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push(b)
+        i += 1
+    }
+    out
+}
+
+priv fn mail_charset_text(charset: str, bytes: Vec<u8>) -> str {
+    let cs = std.text.ascii_lower_str(charset.trim())
+    if cs == "utf-8" || cs == "utf8" || cs.is_empty() {
+        return lossy(bytes)
+    }
+    if cs == "us-ascii" || cs == "ascii" {
+        return mail_ascii_bytes(bytes)
+    }
+    if cs == "iso-8859-1" || cs == "iso8859-1" || cs == "latin1" || cs == "latin-1" {
+        return mail_latin1(bytes)
+    }
+    if cs == "windows-1252" || cs == "cp1252" || cs == "windows1252" {
+        return mail_cp1252(bytes)
+    }
+    lossy(bytes)
+}
+
+priv fn mail_ascii_bytes(bytes: Vec<u8>) -> str {
+    let out = ""
+    for b in bytes {
+        if b < 128 {
+            out.push_scalar(b.to_u32())
+        } else {
+            out.push_scalar(0xfffd)
+        }
+    }
+    out
+}
+
+priv fn mail_latin1(bytes: Vec<u8>) -> str {
+    let out = ""
+    for b in bytes {
+        out.push_scalar(b.to_u32())
+    }
+    out
+}
+
+priv fn mail_cp1252(bytes: Vec<u8>) -> str {
+    let out = ""
+    for b in bytes {
+        out.push_scalar(mail_cp1252_cp(b))
+    }
+    out
+}
+
+priv fn mail_cp1252_cp(b: u8) -> u32 {
+    match b {
+        0x80 => 0x20ac,
+        0x82 => 0x201a,
+        0x83 => 0x0192,
+        0x84 => 0x201e,
+        0x85 => 0x2026,
+        0x86 => 0x2020,
+        0x87 => 0x2021,
+        0x88 => 0x02c6,
+        0x89 => 0x2030,
+        0x8a => 0x0160,
+        0x8b => 0x2039,
+        0x8c => 0x0152,
+        0x8e => 0x017d,
+        0x91 => 0x2018,
+        0x92 => 0x2019,
+        0x93 => 0x201c,
+        0x94 => 0x201d,
+        0x95 => 0x2022,
+        0x96 => 0x2013,
+        0x97 => 0x2014,
+        0x98 => 0x02dc,
+        0x99 => 0x2122,
+        0x9a => 0x0161,
+        0x9b => 0x203a,
+        0x9c => 0x0153,
+        0x9e => 0x017e,
+        0x9f => 0x0178,
+        _ => b.to_u32(),
+    }
 }

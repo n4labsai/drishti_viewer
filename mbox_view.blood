@@ -101,7 +101,7 @@ priv fn mbox_scan(data: [u8]) -> Vec<MboxMsg> {
         let end = if i + 1 < starts.len() { starts[i + 1] } else { data.len() }
         let slice = w13_copy(data, start, if end > start { end - start } else { 0 })
         let info = eml_parse("", slice)
-        let date = if info.date.is_empty() { mbox_sep_date(seps[i].clone()) } else { eml_date_public(info.date) }
+        let date = if info.date.is_empty() { mbox_sep_date(seps[i].clone()) } else { eml_date_utc(info.date) }
         msgs.push(MboxMsg {
             index: i + 1,
             date,
@@ -116,17 +116,5 @@ priv fn mbox_scan(data: [u8]) -> Vec<MboxMsg> {
 }
 
 priv fn mbox_sep_date(line: str) -> str {
-    let s = line.clone()
-    s.push(" UTC")
-    s
-}
-
-pub fn eml_date_public(raw: str) -> str {
-    let s = raw.trim()
-    if s.ends_with("UTC") {
-        return s
-    }
-    let out = s.clone()
-    out.push(" UTC")
-    out
+    line.clone()
 }
