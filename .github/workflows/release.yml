@@ -1,0 +1,241 @@
+name: Release Desktop Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.11.2)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native X11/Xft dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libx11-dev libxft-dev libxrender-dev \
+            libfontconfig1-dev libfreetype6-dev
+
+      - name: Install Blood 0.0.25 toolchain
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Test, lint, and build release binary (Linux x86-64)
+        run: |
+          blood pkg fetch
+          blood test
+          blood lint
+          blood build --release -o ./drishti
+          ./drishti --version
+          ./drishti --detect fixtures/sample.ttf
+          ./drishti --all fixtures/sample_lzw.tif > /dev/null
+
+      - name: Package Linux x86-64 tarball
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          STAGE="drishti-${TAG}-linux-x86_64"
+          mkdir -p "dist/${STAGE}/packaging"
+          cp ./drishti "dist/${STAGE}/drishti"
+          chmod +x "dist/${STAGE}/drishti"
+          cp packaging/install-desktop.sh packaging/drishti.desktop "dist/${STAGE}/packaging/"
+          cp README.md LICENSE "dist/${STAGE}/"
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          ls -lh "dist/${STAGE}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/drishti-*-linux-x86_64.tar.gz
+
+  build-macos:
+    needs: resolve
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.25 toolchain
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build release binary and Drishti.app (macOS arm64)
+        run: |
+          blood pkg fetch
+          blood lint
+          blood build --release -o ./drishti
+          ./drishti --version
+          ./drishti --detect fixtures/sample.ttf
+          ./drishti --all fixtures/sample_lzw.tif > /dev/null
+          sh packaging/macos/build-app.sh
+
+      - name: Package macOS arm64 zip
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          STAGE="drishti-${TAG}-macos-arm64"
+          mkdir -p "dist/${STAGE}"
+          cp -R ./Drishti.app "dist/${STAGE}/Drishti.app"
+          cp ./drishti "dist/${STAGE}/drishti"
+          chmod +x "dist/${STAGE}/drishti"
+          cp packaging/macos/README.md "dist/${STAGE}/MACOS_INSTALL.md"
+          cp README.md LICENSE "dist/${STAGE}/"
+          (cd dist && ditto -c -k --sequesterRsrc --keepParent "${STAGE}" "${STAGE}.zip")
+          ls -lh "dist/${STAGE}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/drishti-*-macos-arm64.zip
+
+  build-windows:
+    needs: resolve
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      BLOOD_WIN_DIRECT_LLD: "1"
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure Git LF endings before checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - uses: actions/checkout@v4
+
+      - name: Enter Visual Studio Developer Shell (amd64)
+        run: |
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          $before = [System.Collections.Generic.HashSet[string]]::new([string[]]($env:PATH -split ';'), [System.StringComparer]::OrdinalIgnoreCase)
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          foreach ($p in ($env:PATH -split ';')) {
+            if ($p -and -not $before.Contains($p)) {
+              $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+            $val = [System.Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+
+      - name: Install Blood 0.0.25 toolchain
+        run: |
+          curl.exe -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.ps1
+          pwsh -NoProfile -File install.ps1 -Version 0.0.25 -InstallRoot C:\blood -NoPathUpdate
+          "C:\blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build release binary (Windows x86-64)
+        run: |
+          blood --version
+          blood pkg fetch
+          blood build --release -o .\drishti.exe
+          .\drishti.exe --version
+          .\drishti.exe --detect fixtures\sample.ttf
+          .\drishti.exe --all fixtures\sample_lzw.tif | Out-Null
+
+      - name: Package Windows x86-64 zip
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          $stage = "drishti-$($env:TAG)-windows-x86_64"
+          $dir = "dist\$stage"
+          New-Item -ItemType Directory -Force -Path "$dir\packaging\windows" | Out-Null
+          Copy-Item .\drishti.exe "$dir\drishti.exe"
+          Copy-Item packaging\windows\install-windows.ps1 "$dir\packaging\windows\"
+          Copy-Item packaging\windows\drishti-open-with.reg "$dir\packaging\windows\"
+          Copy-Item README.md, LICENSE "$dir\"
+          Compress-Archive -Path $dir -DestinationPath "dist\$stage.zip" -Force
+          Get-Item "dist\$stage.zip" | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/drishti-*-windows-x86_64.zip
+
+  publish:
+    needs: [resolve, build-linux, build-macos, build-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum drishti-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          NOTES=$(cat <<EOF
+          ## Drishti ${TAG} — Desktop Executables (Waves 1–13)
+
+          One native binary powers the CLI (\`drishti FILE\`), terminal TUI (\`--interactive\`), and studio-dark desktop GUI (\`--gui\`).
+
+          ### Downloads
+          - **Linux (x86-64, X11/Xft):** \`drishti-${TAG}-linux-x86_64.tar.gz\` — extract and run \`./drishti\` or \`sh packaging/install-desktop.sh\`
+          - **macOS (Apple Silicon arm64, AppKit):** \`drishti-${TAG}-macos-arm64.zip\` — drag \`Drishti.app\` to \`/Applications\` (or use the bundled \`drishti\` CLI binary)
+          - **Windows (x86-64, Win32):** \`drishti-${TAG}-windows-x86_64.zip\` — run \`drishti.exe\` or \`powershell -File packaging\\windows\\install-windows.ps1\`
+          - **Checksums:** \`SHA256SUMS.txt\`
+
+          ### Highlights in ${TAG}
+          - Supports 60+ formats across Waves 1–13 (documents, spreadsheets, PDF, config, SQLite/Parquet/Arrow/Avro, audio/video metadata & waveforms, tar/gzip/zstd/7z/RAR/xz/bz2, SVG/BMP/TIFF/ICO/WebP/AVIF/HEIC, fonts, ELF, hex, ICS, EML, MBOX).
+          - Includes Wave 1–13 peer-test fixes: TIFF 6.0 LZW early-change decoder, arithmetic overflow guards, detection false-positive fixes, O(1) \`tar_list\` streaming, bounded zstd memory, MP3 UTF-16/Latin-1 tags, and ICS/EML/MBOX/ELF polish.
+          EOF
+          )
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber
+            gh release edit "${TAG}" --notes "${NOTES}"
+          else
+            gh release create "${TAG}" release-assets/* \
+              --title "Drishti ${TAG} (Linux / macOS / Windows)" \
+              --notes "${NOTES}"
+          fi
