@@ -5,6 +5,7 @@
 One native binary powers a CLI, a lean terminal TUI, and a studio-dark desktop GUI for **Linux X11**, **macOS AppKit**, and **experimental Windows Win32**. Waves 1–13 cover the formats above. Drishti is written in [Anomaly's Blood](https://github.com/anomalyco/blood).
 
 [MIT License](LICENSE) · [Benchmarks](BENCHMARKS.md) · [Roadmap](ROADMAP.md)
+**Status and handoff:** see [STATUS.md](STATUS.md).
 
 ## Screenshots
 
