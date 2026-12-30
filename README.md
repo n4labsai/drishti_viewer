@@ -1,6 +1,6 @@
 # Drishti
 
-**See any file, instantly.** Drishti v0.7.0 is a fast, low-RAM, read-only universal viewer for text, source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, INI, SQLite, Parquet, Arrow/Feather, Avro, WAV, MP3, FLAC, OGG/Opus, M4A, MP4, MOV, MKV, WebM, Excel, Word, PowerPoint, PDF, RTF, OpenDocument, EPUB, images, directories, and zip archives.
+**See any file, instantly.** Drishti v0.7.1 is a fast, low-RAM, read-only universal viewer for text, source, Markdown, CSV/TSV, JSON, YAML, TOML, XML, INI, SQLite, Parquet, Arrow/Feather, Avro, WAV, MP3, FLAC, OGG/Opus, M4A, MP4, MOV, MKV, WebM, Excel, Word, PowerPoint, PDF, RTF, OpenDocument, EPUB, images, directories, and zip archives.
 
 One native binary powers a CLI, a lean terminal TUI, and a studio-dark desktop GUI for **Linux X11**, **macOS AppKit**, and **experimental Windows Win32**. Waves 1–9 cover the formats above. Drishti is written in [Anomaly's Blood](https://github.com/anomalyco/blood).
 
@@ -164,7 +164,7 @@ drishti [OPTIONS] [PATH]
 | `--detect` | Print the detected format and exit |
 | `--interactive` | Open the terminal browser |
 | `--gui` | Open the native desktop viewer |
-| `--no-preview` | Skip image pixel preview |
+| `--no-preview` | Skip image pixels, audio waveforms, and video storyboards |
 
 ## Native desktop GUI
 
@@ -326,16 +326,16 @@ Full methodology and comparison tables are in [BENCHMARKS.md](BENCHMARKS.md). Nu
 | Wave 5 `large.ini` default cap | 3.52 ms, 5.93 MiB RSS |
 | Wave 5 `large.sqlite` default preview | 4.35 ms, 5.98 MiB RSS |
 | Wave 5 `large.parquet` default preview | 29.81 ms, 16.93 MiB RSS |
-| Wave 6 `large.arrow` default preview | 9.92 ms, 6.82 MiB RSS |
-| Wave 6 `large.avro` default preview | 13.84 ms, 6.14 MiB RSS |
-| Wave 6 `large.wav` default preview | 26.81 ms, 5.80 MiB RSS |
-| Wave 7 `large.mp3 --no-preview` | 2.18 ms, 6.09 MiB RSS |
-| Wave 7 `large.flac` default preview | 5.94 ms, 6.88 MiB RSS |
-| Wave 8 `large.m4a --no-preview` | 2.10 ms, 6.14 MiB RSS |
-| Wave 8 `large.mp4 --no-preview` | 2.11 ms, 6.09 MiB RSS |
-| Wave 8 `large.mov --no-preview` | 2.36 ms, 6.09 MiB RSS |
-| Wave 9 `large.mkv --no-preview` | 3.89 ms, 6.28 MiB RSS |
-| Wave 9 `large.webm --no-preview` | 3.71 ms, 6.29 MiB RSS |
+| Wave 6 `large.arrow` default preview | 4.08 ms, 7.01 MiB RSS |
+| Wave 6 `large.avro` default preview | 6.56 ms, 6.25 MiB RSS |
+| Wave 6 `large.wav` default preview | 16.63 ms, 6.12 MiB RSS |
+| Wave 7 `large.mp3 --no-preview` | 2.62 ms, 6.14 MiB RSS |
+| Wave 7 `large.flac` default preview | 8.98 ms, 6.91 MiB RSS |
+| Wave 8 `large.m4a --no-preview` | 2.85 ms, 6.29 MiB RSS |
+| Wave 8 `large.mp4 --no-preview` | 2.61 ms, 6.10 MiB RSS |
+| Wave 8 `large.mov --no-preview` | 2.93 ms, 6.33 MiB RSS |
+| Wave 9 `large.mkv --no-preview` | 3.27 ms, 6.37 MiB RSS |
+| Wave 9 `large.webm --no-preview` | 2.99 ms, 6.37 MiB RSS |
 
 The binary includes image decoding, zip/xlsx/docx/pptx, PDF text extraction, syntax highlighting, the TUI runtime, and the native GUI host. Startup stays in the low milliseconds because detection only reads a short prefix and text viewing never loads the whole file unless `--all` is set.
 

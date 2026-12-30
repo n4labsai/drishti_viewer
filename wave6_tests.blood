@@ -215,6 +215,68 @@ test "wave 6 preview budgets stop early" {
     }
 }
 
+fn wave_pcm(amp: i64, frames: u64) -> Vec<u8> {
+    let pcm = Vec.new()
+    let i: u64 = 0
+    while i < frames {
+        let sample = if (i / 8) % 2 == 0 { amp } else { 0 - amp }
+        let bits = if sample < 0 { (sample + 65536).to_u64() } else { sample.to_u64() }
+        pcm.push((bits % 256).to_u8())
+        pcm.push((bits / 256).to_u8())
+        i += 1
+    }
+    pcm
+}
+
+fn wave_glyphs(amp: i64) -> str {
+    let pcm = wave_pcm(amp, 256)
+    let peaks = aud_peaks_from_pcm16(pcm, 16)
+    let out = std.bytes.Bytes.new()
+    aud_write_wave(peaks, Options { color: false, ..Options.defaults() }, mut out)
+    out.to_str() ?? ""
+}
+
+fn wave_has_ink(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b != ' ' && b != '\n' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn raster_has_wave(pixels: Vec<u8>) -> bool {
+    let i: u64 = 0
+    while i + 3 < pixels.len() {
+        if pixels[i] == 0xe1 && pixels[i + 1] == 0x1d && pixels[i + 2] == 0x48 {
+            return true
+        }
+        i += 4
+    }
+    false
+}
+
+test "waveform normalization keeps silence blank and lifts quiet mid and loud peaks" {
+    let silent = wave_glyphs(0)
+    assert !wave_has_ink(silent)
+    let quiet = wave_glyphs(4096)
+    assert wave_has_ink(quiet)
+    assert !quiet.contains("         ")
+    let mid = wave_glyphs(2048)
+    assert wave_has_ink(mid)
+    let loud = wave_glyphs(32000)
+    assert wave_has_ink(loud)
+    let silent_raster = aud_raster(aud_peaks_from_pcm16(wave_pcm(0, 256), 32), 32, 24)
+    assert !raster_has_wave(silent_raster.2)
+    let mid_raster = aud_raster(aud_peaks_from_pcm16(wave_pcm(2048, 256), 32), 32, 24)
+    assert raster_has_wave(mid_raster.2)
+    let quiet_raster = aud_raster(aud_peaks_from_pcm16(wave_pcm(4096, 256), 32), 32, 24)
+    assert raster_has_wave(quiet_raster.2)
+}
+
 test "gui badges cover arrow avro and wav" {
     assert gui_badge(.Arrow, false) == "ARRW"
     assert gui_badge(.Avro, false) == "AVRO"

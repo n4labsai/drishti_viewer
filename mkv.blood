@@ -35,6 +35,7 @@ const EBML_ID_WRITING: u64 = 0x5741
 const EBML_ID_TRACKS: u64 = 0x1654ae6b
 const EBML_ID_TRACK: u64 = 0xae
 const EBML_ID_TRACK_NUM: u64 = 0xd7
+const EBML_ID_TRACK_UID: u64 = 0x73c5
 const EBML_ID_TRACK_TYPE: u64 = 0x83
 const EBML_ID_FLAG_DEFAULT: u64 = 0x88
 const EBML_ID_FLAG_FORCED: u64 = 0x55aa
@@ -77,11 +78,20 @@ const EBML_ID_TARGETS: u64 = 0x63c0
 const EBML_ID_SIMPLE_TAG: u64 = 0x67c8
 const EBML_ID_TAG_NAME: u64 = 0x45a3
 const EBML_ID_TAG_STRING: u64 = 0x4487
+const EBML_ID_TAG_TRACK_UID: u64 = 0x63c5
 const EBML_ID_VOID: u64 = 0xec
 const EBML_ID_CRC: u64 = 0xbf
 
+pub struct MkvTag {
+    pub track_uid: u64
+    pub has_track: bool
+    pub name: str
+    pub value: str
+}
+
 pub struct MkvTrack {
     pub number: u64
+    pub uid: u64
     pub kind: u64
     pub codec: str
     pub language: str
@@ -120,7 +130,7 @@ pub struct MkvInfo {
     pub date_utc: i64
     pub has_date: bool
     pub tracks: Vec<MkvTrack>
-    pub tags: Vec<str>
+    pub tags: Vec<MkvTag>
     pub chapters: Vec<str>
     pub attachments: Vec<MkvAttach>
     pub notes: Vec<str>
@@ -138,6 +148,7 @@ pub struct MkvInfo {
 pub fn mkv_empty_track() -> MkvTrack {
     MkvTrack {
         number: 0,
+        uid: 0,
         kind: 0,
         codec: "",
         language: "eng",
@@ -672,6 +683,9 @@ priv fn mkv_parse_track(src: AudSrc, el: EbmlElem, depth: u64, mut info: MkvInfo
         if child.id == EBML_ID_TRACK_NUM {
             track.number = mkv_read_uint(src, child)?
         }
+        if child.id == EBML_ID_TRACK_UID {
+            track.uid = mkv_read_uint(src, child)?
+        }
         if child.id == EBML_ID_TRACK_TYPE {
             track.kind = mkv_read_uint(src, child)?
         }
@@ -792,32 +806,157 @@ priv fn mkv_walk_tags(src: AudSrc, start: u64, end: u64, depth: u64, prefix: str
         fail .Limit { path: src.path.clone(), detail: "EBML nesting exceeds depth 12" }
     }
     let at = start
-    let tag_name = ""
     while at + 2 <= end {
         mkv_count(src, mut info)?
         let child = ebml_read_elem(src, at, end)?
         mkv_need_known(src, child, "Tags child")?
-        if child.id == EBML_ID_TAG || child.id == EBML_ID_SIMPLE_TAG || child.id == EBML_ID_TARGETS {
-            mkv_walk_tags(src, child.body_at, child.body_at + child.body_len, depth + 1, prefix, mut info)?
-        }
-        if child.id == EBML_ID_TAG_NAME {
-            tag_name = mkv_read_str(src, child)?
-        }
-        if child.id == EBML_ID_TAG_STRING {
-            if info.tags.len() >= MKV_MAX_TAGS {
-                fail .Limit { path: src.path.clone(), detail: "Matroska tag count exceeds 64" }
-            }
-            let value = mkv_read_str(src, child)?
-            let line = if tag_name.is_empty() { "tag" } else { tag_name.clone() }
-            line.push("=")
-            line.push(value)
-            info.tags.push(line)
+        if child.id == EBML_ID_TAG {
+            mkv_parse_tag(src, child, depth + 1, mut info)?
         }
         if child.next <= at {
             fail .Malformed { path: src.path.clone(), detail: "Tags child size does not advance" }
         }
         at = child.next
     }
+    let _ = prefix
+}
+
+priv fn mkv_parse_tag(src: AudSrc, el: EbmlElem, depth: u64, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    if depth > MKV_MAX_DEPTH {
+        fail .Limit { path: src.path.clone(), detail: "EBML nesting exceeds depth 12" }
+    }
+    let track_uid: u64 = 0
+    let has_track = false
+    let at = el.body_at
+    let end = el.body_at + el.body_len
+    while at + 2 <= end {
+        mkv_count(src, mut info)?
+        let child = ebml_read_elem(src, at, end)?
+        mkv_need_known(src, child, "Tag child")?
+        if child.id == EBML_ID_TARGETS {
+            let got = mkv_parse_targets(src, child, depth + 1, mut info)?
+            if got.has_track {
+                track_uid = got.uid
+                has_track = true
+            }
+        }
+        if child.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "Tag child size does not advance" }
+        }
+        at = child.next
+    }
+    at = el.body_at
+    while at + 2 <= end {
+        mkv_count(src, mut info)?
+        let child = ebml_read_elem(src, at, end)?
+        mkv_need_known(src, child, "Tag child")?
+        if child.id == EBML_ID_SIMPLE_TAG {
+            mkv_parse_simple_tag(src, child, depth + 1, track_uid, has_track, mut info)?
+        }
+        if child.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "Tag child size does not advance" }
+        }
+        at = child.next
+    }
+}
+
+@derive(Copy)
+struct MkvTarget {
+    uid: u64
+    has_track: bool
+}
+
+priv fn mkv_parse_targets(src: AudSrc, el: EbmlElem, depth: u64, mut info: MkvInfo) -> MkvTarget needs { std.sys.Fs } fails { Error } {
+    if depth > MKV_MAX_DEPTH {
+        fail .Limit { path: src.path.clone(), detail: "EBML nesting exceeds depth 12" }
+    }
+    let hit = MkvTarget { uid: 0, has_track: false }
+    let at = el.body_at
+    let end = el.body_at + el.body_len
+    while at + 2 <= end {
+        mkv_count(src, mut info)?
+        let child = ebml_read_elem(src, at, end)?
+        mkv_need_known(src, child, "Targets child")?
+        if child.id == EBML_ID_TAG_TRACK_UID {
+            hit.uid = mkv_read_uint(src, child)?
+            hit.has_track = hit.uid != 0
+        }
+        if child.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "Targets child size does not advance" }
+        }
+        at = child.next
+    }
+    hit
+}
+
+priv fn mkv_parse_simple_tag(src: AudSrc, el: EbmlElem, depth: u64, track_uid: u64, has_track: bool, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {
+    if depth > MKV_MAX_DEPTH {
+        fail .Limit { path: src.path.clone(), detail: "EBML nesting exceeds depth 12" }
+    }
+    let tag_name = ""
+    let tag_value = ""
+    let have_value = false
+    let at = el.body_at
+    let end = el.body_at + el.body_len
+    while at + 2 <= end {
+        mkv_count(src, mut info)?
+        let child = ebml_read_elem(src, at, end)?
+        mkv_need_known(src, child, "SimpleTag child")?
+        if child.id == EBML_ID_TAG_NAME {
+            tag_name = mkv_read_str(src, child)?
+        }
+        if child.id == EBML_ID_TAG_STRING {
+            tag_value = mkv_read_str(src, child)?
+            have_value = true
+        }
+        if child.id == EBML_ID_SIMPLE_TAG {
+            mkv_parse_simple_tag(src, child, depth + 1, track_uid, has_track, mut info)?
+        }
+        if child.next <= at {
+            fail .Malformed { path: src.path.clone(), detail: "SimpleTag child size does not advance" }
+        }
+        at = child.next
+    }
+    if have_value {
+        if info.tags.len() >= MKV_MAX_TAGS {
+            fail .Limit { path: src.path.clone(), detail: "Matroska tag count exceeds 64" }
+        }
+        info.tags.push(MkvTag { track_uid, has_track, name: tag_name, value: tag_value })
+    }
+}
+
+pub fn mkv_tag_line(info: MkvInfo, tag: MkvTag) -> str {
+    let line = "tag ["
+    if tag.has_track {
+        let number = mkv_track_number_for_uid(info, tag.track_uid)
+        if number > 0 {
+            line.push("track ")
+            line.push_u64(number)
+        } else {
+            line.push("track uid ")
+            line.push_u64(tag.track_uid)
+        }
+    } else {
+        line.push("file")
+    }
+    line.push("]: ")
+    if tag.name.is_empty() {
+        line.push("tag")
+    } else {
+        line.push(tag.name)
+    }
+    line.push("=")
+    line.push(tag.value)
+    line
+}
+
+priv fn mkv_track_number_for_uid(info: MkvInfo, uid: u64) -> u64 {
+    for t in info.tracks {
+        if t.uid == uid {
+            return t.number
+        }
+    }
+    0
 }
 
 priv fn mkv_parse_chapters(src: AudSrc, el: EbmlElem, depth: u64, mut info: MkvInfo) needs { std.sys.Fs } fails { Error } {

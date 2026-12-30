@@ -55,7 +55,7 @@ pub fn wav_gui_raster(path: str, width: u64, height: u64) -> (u32, u32, Vec<u8>)
     let src = WavSrc { path: path.clone(), mem: [], size: st.len, use_mem: false }
     let info = parse_wav(src)?
     let peaks = wav_peaks(src, info, width)?
-    wav_raster(peaks, width, height)
+    aud_raster(peaks, width, height)
 }
 
 priv fn render_wav_src(src: WavSrc, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
@@ -111,7 +111,7 @@ priv fn render_wav_src(src: WavSrc, opts: Options, mut out: std.bytes.Bytes) nee
     try {
         let peaks = wav_peaks(src, info, cols)?
         out.push_str("waveform:\n")
-        wav_write_wave(peaks, opts, mut out)
+        aud_write_wave(peaks, opts, mut out)
     } catch {
         Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
             out.push_str("note: ")

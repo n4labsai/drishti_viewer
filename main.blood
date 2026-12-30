@@ -24,7 +24,7 @@ pub struct Args {
     detect: bool = false,
     @cli.Command(long: "interactive", help: "Open the terminal browser")
     interactive: bool = false,
-    @cli.Command(long: "no-preview", help: "Skip image pixel preview")
+    @cli.Command(long: "no-preview", help: "Skip image pixels, audio waveforms, and video storyboards")
     no_preview: bool = false,
     @cli.Command(long: "page", help: "PDF page number to show")
     page: u64 = 0,
@@ -89,7 +89,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
 }
 
 fn run() needs { std.sys.Host, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, GuiHost } fails { Error, std.sys.IoError, cli.Usage } {
-    let args = cli.try_parse_env_as<Args>("drishti", "0.7.0")?
+    let args = cli.try_parse_env_as<Args>("drishti", "0.7.1")?
     let fd: i32 = 1
     let tty = std.sys.Stdio.is_tty(fd)
     let opts = options_from(args, tty)
