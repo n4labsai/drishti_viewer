@@ -157,7 +157,7 @@ priv fn gzip_write_head(path: str, head: GzipHead, tail: [u8], size: u64, opts: 
     out.push_str(if head.method == 8 { "deflate" } else { "unknown" })
     out.push_byte('\n')
     out.push_str("mtime: ")
-    out.push_str(push_u64_str(head.mtime))
+    out.push_str(arc_mtime_str(head.mtime, true))
     out.push_byte('\n')
     out.push_str("os: ")
     out.push_str(gzip_os_name(head.os))
@@ -315,14 +315,16 @@ priv fn render_tar_pump(path: str, mut pump: ArcPump, kind: Kind, opts: Options,
         tar_render_entry(path, mut pump, opts, mut out)?
         return
     }
-    let listing = tar_list(mut pump, arc_entry_cap(opts))?
+    let listing = tar_list(mut pump, 0)?
     if listing.entries.is_empty() && listing.truncated {
         fail .Malformed { path: path.clone(), detail: "truncated tar archive" }
     }
+    let cap = arc_entry_cap(opts)
+    let limit = if opts.all || cap == 0 { listing.entries.len() } else { std.num.min(cap, listing.entries.len()) }
     if !opts.plain {
         if kind is .Tar {
             let extra = ""
-            extra.push_u64(listing.entries.len())
+            extra.push_u64(limit)
             extra.push(" entries")
             header_line(mut out, path, .Tar, extra, opts.color)
         }
@@ -337,7 +339,17 @@ priv fn render_tar_pump(path: str, mut pump: ArcPump, kind: Kind, opts: Options,
         }
         table.rows.push([e.kind.clone(), e.mode.clone(), e.owner.clone(), human_size(e.size), tar_mtime_str(e.mtime), name, e.link.clone()])
     }
-    render_table(table, 0, mut out)
+    let shown = Table.new()
+    shown.headers = table.headers
+    for i in 0..limit {
+        shown.rows.push(table.rows[i].clone())
+    }
+    render_table(shown, 0, mut out)
+    if !opts.all && table.rows.len() > limit {
+        out.push_str("... ")
+        out.push_str(push_u64_str(table.rows.len() - limit))
+        out.push_str(" more entries (pass --all)\n")
+    }
     if !opts.plain {
         out.push_str("files: ")
         out.push_str(push_u64_str(listing.files))
@@ -346,14 +358,18 @@ priv fn render_tar_pump(path: str, mut pump: ArcPump, kind: Kind, opts: Options,
         out.push_str("  bytes: ")
         out.push_str(push_u64_str(listing.bytes))
         out.push_byte('\n')
-        if listing.capped {
+        if listing.capped || (!opts.all && listing.entries.len() > limit) {
             out.push_str("note: listing stopped at the preview budget (pass --all)\n")
         }
         if listing.budget_hit {
             out.push_str("note: stopped at the decompressed-bytes budget\n")
         }
         if listing.truncated {
-            out.push_str("note: tar archive is truncated\n")
+            if kind is .Tar {
+                out.push_str("note: tar archive is truncated\n")
+            } else {
+                out.push_str("note: compressed stream ended early (truncated)\n")
+            }
         }
         for n in listing.notes {
             out.push_str("note: ")
@@ -361,6 +377,9 @@ priv fn render_tar_pump(path: str, mut pump: ArcPump, kind: Kind, opts: Options,
             out.push_byte('\n')
         }
         out.push_str("inspect an entry with --entry PATH\n")
+    }
+    if listing.truncated && opts.all {
+        fail .Malformed { path: path.clone(), detail: "compressed stream ended early (truncated)" }
     }
 }
 
@@ -387,8 +406,6 @@ priv fn tar_render_entry(path: str, mut pump: ArcPump, opts: Options, mut out: s
 }
 
 priv fn tar_mtime_str(mtime: u64) -> str {
-    let s = ""
-    s.push_u64(mtime)
-    s
+    arc_mtime_str(mtime, false)
 }
 

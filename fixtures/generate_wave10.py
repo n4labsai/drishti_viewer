@@ -6,6 +6,7 @@ from __future__ import annotations
 import gzip
 import io
 import os
+import random
 import tarfile
 from pathlib import Path
 
@@ -21,6 +22,7 @@ def tar_bytes(entries: list[tuple[str, bytes, str]], fmt: int = tarfile.PAX_FORM
     with tarfile.open(fileobj=buf, mode="w", format=fmt) as tf:
         for name, payload, kind in entries:
             info = tarfile.TarInfo(name=name)
+            info.mtime = 1_704_067_200
             if kind == "dir":
                 info.type = tarfile.DIRTYPE
                 info.mode = 0o755
@@ -111,6 +113,22 @@ def main() -> None:
 
     write_bytes(ROOT / "truncated.tar", sample[:600])
     write_bytes(ROOT / "truncated.tar.gz", named.getvalue()[:20])
+    cut_src = io.BytesIO()
+    with tarfile.open(fileobj=cut_src, mode="w") as tf:
+        for i in range(80):
+            rng = random.Random(1000 + i)
+            payload = bytes(rng.randrange(256) for _ in range(1200))
+            info = tarfile.TarInfo(name=f"cut{i:03d}.txt")
+            info.size = len(payload)
+            info.mtime = 1_704_067_200
+            info.mode = 0o644
+            tf.addfile(info, io.BytesIO(payload))
+    cut_gz = gzip.compress(cut_src.getvalue(), mtime=1_704_067_200)
+    write_bytes(ROOT / "cut.tar.gz", cut_gz[:4000] if len(cut_gz) > 4000 else cut_gz[: max(64, len(cut_gz) // 2)])
+    zero_gz = io.BytesIO()
+    with gzip.GzipFile(filename="zero.txt", mode="wb", fileobj=zero_gz, mtime=0) as gz:
+        gz.write(b"mtime zero\n")
+    write_bytes(ROOT / "sample_mtime0.gz", zero_gz.getvalue())
     write_bytes(ROOT / "truncated.zst", zstd_bytes(sample)[:8])
     write_bytes(ROOT / "corrupt.tar", b"not a tar header" + b"\x00" * 600)
     write_bytes(ROOT / "corrupt.gz", b"\x1f\x8b\x08\x00" + b"\xff" * 24)

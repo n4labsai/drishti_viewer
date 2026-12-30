@@ -147,6 +147,9 @@ fn run() needs { std.sys.Host, terminal.HostSys, terminal.TermWakeCtlSys, std.os
         render_path(args.path, opts, mut out)?
     } catch {
         e => {
+            if !out.is_empty() {
+                std.sys.Stdio.write_out(out.view_of())?
+            }
             report_error(e)?
             fail e
         }

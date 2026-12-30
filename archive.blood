@@ -51,6 +51,7 @@ pub struct ArcPump {
     pub in_eof: bool
     pub out_eof: bool
     pub hit_budget: bool
+    pub stream_cut: bool
     pub gz: std.compress.gzip.Decoder
     pub zs: std.compress.zstd.Decoder
 }
@@ -102,6 +103,7 @@ priv fn arc_pump_make(path: str, move mem: Vec<u8>, size: u64, use_mem: bool, co
         in_eof: false,
         out_eof: false,
         hit_budget: false,
+        stream_cut: false,
         gz: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out }),
         zs: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out, max_window: std.compress.zstd.MAX_DECODE_WINDOW, reject_large_window: false }),
     }
@@ -208,7 +210,13 @@ priv fn arc_gz_step(mut pump: ArcPump, step: u64, mut out: Vec<u8>) needs { std.
             std.compress.gzip.Error.OutputTooLarge => {
                 pump.hit_budget = true
             },
-            std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt | std.compress.gzip.Error.Truncated | std.compress.gzip.Error.ChecksumMismatch => {
+            std.compress.gzip.Error.Truncated | std.compress.gzip.Error.ChecksumMismatch => {
+                if pump.produced == 0 && out.is_empty() {
+                    fail .Malformed { path: pump.path.clone(), detail: "gzip stream could not be inflated" }
+                }
+                pump.stream_cut = true
+            },
+            std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt => {
                 fail .Malformed { path: pump.path.clone(), detail: "gzip stream could not be inflated" }
             }
         }
@@ -220,7 +228,13 @@ priv fn arc_gz_step(mut pump: ArcPump, step: u64, mut out: Vec<u8>) needs { std.
             std.compress.gzip.Error.OutputTooLarge => {
                 pump.hit_budget = true
             },
-            std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt | std.compress.gzip.Error.Truncated | std.compress.gzip.Error.ChecksumMismatch => {
+            std.compress.gzip.Error.Truncated | std.compress.gzip.Error.ChecksumMismatch => {
+                if pump.produced == 0 && out.is_empty() {
+                    fail .Malformed { path: pump.path.clone(), detail: "gzip stream could not be inflated" }
+                }
+                pump.stream_cut = true
+            },
+            std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt => {
                 fail .Malformed { path: pump.path.clone(), detail: "gzip stream could not be inflated" }
             }
         }
@@ -232,10 +246,17 @@ priv fn arc_gz_step(mut pump: ArcPump, step: u64, mut out: Vec<u8>) needs { std.
             std.compress.gzip.Error.OutputTooLarge => {
                 pump.hit_budget = true
             },
-            std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt | std.compress.gzip.Error.Truncated | std.compress.gzip.Error.ChecksumMismatch => {
+            std.compress.gzip.Error.Truncated | std.compress.gzip.Error.ChecksumMismatch => {
                 if pump.produced == 0 && out.is_empty() {
                     fail .Malformed { path: pump.path.clone(), detail: "gzip stream could not be inflated" }
                 }
+                pump.stream_cut = true
+            },
+            std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt => {
+                if pump.produced == 0 && out.is_empty() {
+                    fail .Malformed { path: pump.path.clone(), detail: "gzip stream could not be inflated" }
+                }
+                pump.stream_cut = true
             }
         }
         if out.is_empty() {
@@ -376,7 +397,8 @@ pub fn arc_skip(mut pump: ArcPump, n: u64) needs { std.sys.Fs } fails { Error } 
             if pump.hit_budget {
                 return
             }
-            fail .Malformed { path: pump.path.clone(), detail: "truncated archive payload" }
+            pump.stream_cut = true
+            return
         }
         left -= got.len()
         if pump.hit_budget {
@@ -532,6 +554,49 @@ pub fn tar_pad(size: u64) -> u64 {
     } else {
         TAR_BLOCK - rem
     }
+}
+
+pub fn arc_mtime_str(mtime: u64, zero_none: bool) -> str {
+    if mtime == 0 && zero_none {
+        return "none"
+    }
+    let days = mtime / 86400
+    let rem = mtime % 86400
+    let hour = rem / 3600
+    let min = (rem % 3600) / 60
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    let s = ""
+    s.push_u64(year)
+    s.push("-")
+    if m < 10 {
+        s.push("0")
+    }
+    s.push_u64(m)
+    s.push("-")
+    if d < 10 {
+        s.push("0")
+    }
+    s.push_u64(d)
+    s.push(" ")
+    if hour < 10 {
+        s.push("0")
+    }
+    s.push_u64(hour)
+    s.push(":")
+    if min < 10 {
+        s.push("0")
+    }
+    s.push_u64(min)
+    s
 }
 
 pub fn path_is_unsafe(name: str) -> bool {
