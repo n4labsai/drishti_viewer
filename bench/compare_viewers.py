@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import sqlite3
 import statistics
@@ -156,43 +157,224 @@ def median_ms(cmd: list[str], runs: int) -> float | None:
     return statistics.median(times)
 
 
-def measure(cmd: list[str], runs: int) -> dict[str, float] | None:
+def fmt_metric(value: float | None) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value:.2f}"
+
+
+def print_measure_row(label: str, got: dict[str, float | None] | None) -> None:
+    if got is None:
+        print(f"| `{label}` | failed | failed | failed |")
+        return
+    print(
+        f"| `{label}` | {fmt_metric(got['wall_ms'])} | {fmt_metric(got['cpu_ms'])} | {fmt_metric(got['rss_mib'])} |"
+    )
+
+
+def cgroup_dir() -> Path | None:
+    forced = Path("/sys/fs/cgroup/drishti-bench")
+    if (forced / "memory.peak").exists() or (forced / "memory.current").exists():
+        return forced
+    try:
+        text = Path("/proc/self/cgroup").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("0::"):
+            rel = line.split(":", 2)[-1].lstrip("/")
+            path = Path("/sys/fs/cgroup") / rel if rel else Path("/sys/fs/cgroup")
+            if (path / "memory.peak").exists() or (path / "memory.current").exists():
+                if path == Path("/sys/fs/cgroup"):
+                    return None
+                name = path.name
+                if "drishti" in name or "bench" in name:
+                    return path
+    return None
+
+
+def cgroup_peak_mib(group: Path | None) -> float | None:
+    if group is None:
+        return None
+    peak_path = group / "memory.peak"
+    current_path = group / "memory.current"
+    raw = None
+    if peak_path.exists():
+        try:
+            raw = int(peak_path.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            raw = None
+    if (raw is None or raw <= 0) and current_path.exists():
+        try:
+            raw = int(current_path.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            raw = None
+    if raw is None or raw <= 0:
+        return None
+    return raw / (1024.0 * 1024.0)
+
+
+def reset_cgroup_peak(group: Path | None) -> None:
+    if group is None:
+        return
+    peak_path = group / "memory.peak"
+    if not peak_path.exists():
+        return
+    try:
+        peak_path.write_text("0\n", encoding="utf-8")
+    except OSError:
+        return
+
+
+def proc_vmhwm_kb(pid: int) -> int | None:
+    try:
+        text = Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("VmHWM:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    return int(parts[1])
+                except ValueError:
+                    return None
+    return None
+
+
+def proc_tree_pids(pid: int) -> list[int]:
+    found = [pid]
+    try:
+        kids = Path(f"/proc/{pid}/task/{pid}/children").read_text(encoding="utf-8").split()
+    except OSError:
+        kids = []
+    for kid in kids:
+        try:
+            found.extend(proc_tree_pids(int(kid)))
+        except ValueError:
+            continue
+    return found
+
+
+def proc_tree_hwm_kb(pid: int) -> int:
+    peak = 0
+    for member in proc_tree_pids(pid):
+        hwm = proc_vmhwm_kb(member)
+        if hwm is not None and hwm > peak:
+            peak = hwm
+    return peak
+
+
+def wait4_child(cmd: list[str]) -> tuple[int, float | None, float | None]:
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    sampled_kb = 0
+    saw_child = False
+    status = 0
+    ru = None
+    while True:
+        members = proc_tree_pids(proc.pid)
+        if len(members) > 1:
+            saw_child = True
+        hwm = 0
+        for member in members:
+            got = proc_vmhwm_kb(member)
+            if got is not None and got > hwm:
+                hwm = got
+        if hwm > sampled_kb:
+            sampled_kb = hwm
+        try:
+            pid, status, ru = os.wait4(proc.pid, os.WNOHANG)
+        except ChildProcessError:
+            proc.wait()
+            rss = sampled_kb / 1024.0 if sampled_kb > 0 else None
+            return proc.returncode or 1, None, rss
+        if pid != 0:
+            break
+    if os.WIFEXITED(status):
+        code = os.WEXITSTATUS(status)
+    elif os.WIFSIGNALED(status):
+        code = 128 + os.WTERMSIG(status)
+    else:
+        code = 1
+    proc.returncode = code
+    cpu = None
+    rss = sampled_kb / 1024.0 if sampled_kb > 0 else None
+    if ru is not None:
+        cpu_ms = (ru.ru_utime + ru.ru_stime) * 1000.0
+        cpu = cpu_ms if cpu_ms > 0 else None
+        wait_kb = float(ru.ru_maxrss)
+        if saw_child and wait_kb > sampled_kb:
+            rss = wait_kb / 1024.0
+        elif rss is None and wait_kb > 0:
+            rss = wait_kb / 1024.0
+    return code, cpu, rss
+
+
+def gnu_time_child(cmd: list[str]) -> tuple[int, float | None, float | None] | None:
+    if not Path(TIME_BIN).exists():
+        return None
+    proc = subprocess.run(
+        [TIME_BIN, "-f", "%U %S %M", *cmd],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    lines = [ln for ln in proc.stderr.strip().splitlines() if ln.strip()]
+    if not lines:
+        return proc.returncode, None, None
+    parts = lines[-1].split()
+    if len(parts) < 3:
+        return proc.returncode, None, None
+    cpu = (float(parts[0]) + float(parts[1])) * 1000.0
+    rss = float(parts[2]) / 1024.0
+    return proc.returncode, (cpu if cpu > 0 else None), (rss if rss > 0 else None)
+
+
+def measure_once(cmd: list[str]) -> tuple[int, float, float | None, float | None]:
+    group = cgroup_dir()
+    reset_cgroup_peak(group)
+    start = time.perf_counter()
+    code, cpu, rss = wait4_child(cmd)
+    elapsed = (time.perf_counter() - start) * 1000.0
+    cgroup_rss = cgroup_peak_mib(group)
+    if cgroup_rss is not None:
+        rss = cgroup_rss
+    if cpu is None or rss is None:
+        timed = gnu_time_child(cmd)
+        if timed is not None:
+            t_code, t_cpu, t_rss = timed
+            if code == 0:
+                code = t_code
+            if cpu is None:
+                cpu = t_cpu
+            if rss is None:
+                rss = t_rss
+    return code, elapsed, cpu, rss
+
+
+def measure(cmd: list[str], runs: int) -> dict[str, float | None] | None:
     walls: list[float] = []
     cpus: list[float] = []
     rss: list[float] = []
-    time_bin = TIME_BIN if Path(TIME_BIN).exists() else None
+    cpu_missing = False
+    rss_missing = False
     for _ in range(runs):
-        start = time.perf_counter()
-        if time_bin:
-            proc = subprocess.run(
-                [time_bin, "-f", "%U %S %M", *cmd],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            elapsed = (time.perf_counter() - start) * 1000.0
-            if proc.returncode != 0:
-                return None
-            lines = [ln for ln in proc.stderr.strip().splitlines() if ln.strip()]
-            if not lines:
-                return None
-            parts = lines[-1].split()
-            if len(parts) < 3:
-                return None
-            walls.append(elapsed)
-            cpus.append((float(parts[0]) + float(parts[1])) * 1000.0)
-            rss.append(float(parts[2]) / 1024.0)
+        code, elapsed, cpu, peak = measure_once(cmd)
+        if code != 0:
+            return None
+        walls.append(elapsed)
+        if cpu is None:
+            cpu_missing = True
         else:
-            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if proc.returncode != 0:
-                return None
-            walls.append((time.perf_counter() - start) * 1000.0)
-            cpus.append(0.0)
-            rss.append(0.0)
+            cpus.append(cpu)
+        if peak is None:
+            rss_missing = True
+        else:
+            rss.append(peak)
     return {
         "wall_ms": statistics.median(walls),
-        "cpu_ms": statistics.median(cpus),
-        "rss_mib": statistics.median(rss),
+        "cpu_ms": None if cpu_missing or not cpus else statistics.median(cpus),
+        "rss_mib": None if rss_missing or not rss else statistics.median(rss),
     }
 
 
@@ -336,12 +518,7 @@ def print_wave5(args: argparse.Namespace) -> None:
     print("| --- | --- | --- | --- |")
     for label, cmd in jobs:
         got = measure(cmd, args.runs)
-        if got is None:
-            print(f"| `{label}` | failed | failed | failed |")
-        else:
-            print(
-                f"| `{label}` | {got['wall_ms']:.2f} | {got['cpu_ms']:.2f} | {got['rss_mib']:.2f} |"
-            )
+        print_measure_row(label, got)
 
 
 def write_large_audio(out: Path, seconds: int = 30) -> dict[str, Path]:
@@ -466,12 +643,7 @@ def print_wave6(args: argparse.Namespace) -> None:
     print("| --- | --- | --- | --- |")
     for label, cmd in jobs:
         got = measure(cmd, args.runs)
-        if got is None:
-            print(f"| `{label}` | failed | failed | failed |")
-        else:
-            print(
-                f"| `{label}` | {got['wall_ms']:.2f} | {got['cpu_ms']:.2f} | {got['rss_mib']:.2f} |"
-            )
+        print_measure_row(label, got)
 
 
 def print_wave7(args: argparse.Namespace) -> None:
@@ -505,12 +677,7 @@ def print_wave7(args: argparse.Namespace) -> None:
     print("| --- | --- | --- | --- |")
     for label, cmd in jobs:
         got = measure(cmd, args.runs)
-        if got is None:
-            print(f"| `{label}` | failed | failed | failed |")
-        else:
-            print(
-                f"| `{label}` | {got['wall_ms']:.2f} | {got['cpu_ms']:.2f} | {got['rss_mib']:.2f} |"
-            )
+        print_measure_row(label, got)
 
 
 def write_large_bmff(out: Path, seconds: int = 30) -> dict[str, Path]:
@@ -584,12 +751,7 @@ def print_wave8(args: argparse.Namespace) -> None:
     print("| --- | --- | --- | --- |")
     for label, cmd in jobs:
         got = measure(cmd, args.runs)
-        if got is None:
-            print(f"| `{label}` | failed | failed | failed |")
-        else:
-            print(
-                f"| `{label}` | {got['wall_ms']:.2f} | {got['cpu_ms']:.2f} | {got['rss_mib']:.2f} |"
-            )
+        print_measure_row(label, got)
 
 
 def write_large_ebml(out: Path, seconds: int = 30) -> dict[str, Path]:
@@ -660,12 +822,7 @@ def print_wave9(args: argparse.Namespace) -> None:
     print("| --- | --- | --- | --- |")
     for label, cmd in jobs:
         got = measure(cmd, args.runs)
-        if got is None:
-            print(f"| `{label}` | failed | failed | failed |")
-        else:
-            print(
-                f"| `{label}` | {got['wall_ms']:.2f} | {got['cpu_ms']:.2f} | {got['rss_mib']:.2f} |"
-            )
+        print_measure_row(label, got)
 
 
 def main() -> int:

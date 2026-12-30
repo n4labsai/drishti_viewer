@@ -4,6 +4,7 @@ const AUD_MAX_PEAKS: u64 = 256
 const AUD_PCM_LIMIT: u64 = 96_000
 const AUD_COVER_CAP: u64 = 1_048_576
 const AUD_READ_CAP: u64 = 1_048_576
+const AUD_SILENCE_FLOOR: i64 = 32
 
 pub struct AudSrc {
     pub path: str
@@ -165,8 +166,9 @@ pub fn aud_hex(data: [u8], at: u64, n: u64) -> str {
 
 pub fn aud_write_wave(peaks: Vec<(i64, i64)>, opts: Options, mut out: std.bytes.Bytes) {
     let glyphs = " .:-=+*#%@"
+    let scale = aud_peak_scale(peaks)
     for p in peaks {
-        let amp = aud_amp(p.0, p.1)
+        let amp = aud_amp_scaled(p.0, p.1, scale)
         let idx = amp * (glyphs.len() - 1) / 1000
         out.push_byte(glyphs.byte(idx))
     }
@@ -213,11 +215,16 @@ pub fn aud_raster(peaks: Vec<(i64, i64)>, width: u64, height: u64) -> (u32, u32,
         return (w.to_u32(), h.to_u32(), pixels)
     }
     let mid = h / 2
+    let scale = aud_peak_scale(peaks)
     let i: u64 = 0
     while i < peaks.len() && i < w {
         let p = peaks[i]
-        let top_amp = aud_amp(0, p.1)
-        let bot_amp = aud_amp(p.0, 0)
+        let top_amp = aud_amp_scaled(0, p.1, scale)
+        let bot_amp = aud_amp_scaled(p.0, 0, scale)
+        if top_amp == 0 && bot_amp == 0 {
+            i += 1
+            continue
+        }
         let up = top_amp * (mid - 1) / 1000
         let dn = bot_amp * (h - mid - 1) / 1000
         let yy = if up > mid { 0 } else { mid - up }
@@ -280,17 +287,40 @@ pub fn aud_le_i16(data: [u8], at: u64) -> i64 {
     }
 }
 
-priv fn aud_amp(lo: i64, hi: i64) -> u64 {
+pub fn aud_peak_scale(peaks: Vec<(i64, i64)>) -> i64 {
+    let scale: i64 = 0
+    for p in peaks {
+        let a = if p.0 < 0 { 0 - p.0 } else { p.0 }
+        let b = if p.1 < 0 { 0 - p.1 } else { p.1 }
+        if a > scale {
+            scale = a
+        }
+        if b > scale {
+            scale = b
+        }
+    }
+    scale
+}
+
+priv fn aud_amp_scaled(lo: i64, hi: i64, scale: i64) -> u64 {
+    if scale < AUD_SILENCE_FLOOR {
+        return 0
+    }
     let a = if lo < 0 { 0 - lo } else { lo }
     let b = if hi < 0 { 0 - hi } else { hi }
     let m = if a > b { a } else { b }
     if m <= 0 {
         return 0
     }
-    if m >= 32767 {
+    if m >= scale {
         return 1000
     }
-    (m.to_u64() * 1000) / 32767
+    let amp = (m.to_u64() * 1000) / scale.to_u64()
+    if amp == 0 {
+        1
+    } else {
+        amp
+    }
 }
 
 priv fn aud_i64(n: i64) -> str {

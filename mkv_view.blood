@@ -171,8 +171,7 @@ priv fn mkv_write_tracks(info: MkvInfo, mut out: std.bytes.Bytes) {
 
 priv fn mkv_write_tags(info: MkvInfo, mut out: std.bytes.Bytes) {
     for tag in info.tags {
-        out.push_str("tag: ")
-        out.push_str(tag)
+        out.push_str(mkv_tag_line(info, tag))
         out.push_byte('\n')
     }
     if !info.chapters.is_empty() {
