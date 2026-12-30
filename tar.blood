@@ -55,13 +55,8 @@ pub fn tar_list(mut pump: ArcPump, cap: u64) -> TarList needs { std.sys.Fs } fai
             if hdr.is_empty() && entries.is_empty() && pump.hit_budget {
                 break
             }
-            if !hdr.is_empty() {
-                truncated = true
-            } else {
-                if !entries.is_empty() {
-                    truncated = true
-                }
-            }
+            truncated = true
+            pump.stream_cut = pump.codec != 0
             break
         }
         if tar_block_zero(hdr) {
@@ -167,9 +162,12 @@ pub fn tar_list(mut pump: ArcPump, cap: u64) -> TarList needs { std.sys.Fs } fai
             bytes += payload_size
         }
         tar_skip_payload(mut pump, payload_size)?
+        if pump.stream_cut {
+            truncated = true
+            break
+        }
         if cap > 0 && entries.len() >= cap {
             capped = true
-            break
         }
         if pump.hit_budget {
             capped = true
@@ -178,6 +176,9 @@ pub fn tar_list(mut pump: ArcPump, cap: u64) -> TarList needs { std.sys.Fs } fai
     }
     if pump.hit_budget {
         capped = true
+    }
+    if pump.stream_cut {
+        truncated = true
     }
     TarList { entries, files, dirs, bytes, truncated, capped, budget_hit: pump.hit_budget, notes }
 }
@@ -333,7 +334,8 @@ priv fn tar_read_exact(mut pump: ArcPump, size: u64) -> Vec<u8> needs { std.sys.
             if pump.hit_budget {
                 return out
             }
-            fail .Malformed { path: pump.path.clone(), detail: "truncated tar payload" }
+            pump.stream_cut = true
+            return out
         }
         for b in chunk {
             out.push(b)
@@ -350,7 +352,8 @@ priv fn tar_skip_payload(mut pump: ArcPump, size: u64) needs { std.sys.Fs } fail
         let logical = if pump.in_at >= held { pump.in_at - held } else { 0 }
         let next = logical + total
         if next > pump.size {
-            fail .Malformed { path: pump.path.clone(), detail: "truncated tar payload" }
+            pump.stream_cut = true
+            return
         }
         pump.in_at = next
         pump.pending.clear()
