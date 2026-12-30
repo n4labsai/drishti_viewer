@@ -17,6 +17,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DRISHTI = ROOT / "drishti"
 TIME_BIN = "/usr/bin/time"
+FORCE_PROCESS_RSS = False
+RSS_METHOD_USED = "wait4+vmhwm"
+TABLE_RSS: list[float] = []
 
 
 def write_large_yaml(path: Path, n: int = 8000) -> None:
@@ -167,15 +170,14 @@ def print_measure_row(label: str, got: dict[str, float | None] | None) -> None:
     if got is None:
         print(f"| `{label}` | failed | failed | failed |")
         return
+    if got["rss_mib"] is not None:
+        TABLE_RSS.append(got["rss_mib"])
     print(
         f"| `{label}` | {fmt_metric(got['wall_ms'])} | {fmt_metric(got['cpu_ms'])} | {fmt_metric(got['rss_mib'])} |"
     )
 
 
-def cgroup_dir() -> Path | None:
-    forced = Path("/sys/fs/cgroup/drishti-bench")
-    if (forced / "memory.peak").exists() or (forced / "memory.current").exists():
-        return forced
+def self_cgroup_dir() -> Path | None:
     try:
         text = Path("/proc/self/cgroup").read_text(encoding="utf-8")
     except OSError:
@@ -184,46 +186,122 @@ def cgroup_dir() -> Path | None:
         if line.startswith("0::"):
             rel = line.split(":", 2)[-1].lstrip("/")
             path = Path("/sys/fs/cgroup") / rel if rel else Path("/sys/fs/cgroup")
-            if (path / "memory.peak").exists() or (path / "memory.current").exists():
-                if path == Path("/sys/fs/cgroup"):
-                    return None
-                name = path.name
-                if "drishti" in name or "bench" in name:
-                    return path
+            if path.exists():
+                return path
     return None
 
 
-def cgroup_peak_mib(group: Path | None) -> float | None:
+def read_cgroup_bytes(group: Path, name: str) -> int | None:
+    path = group / name
+    if not path.exists():
+        return None
+    try:
+        return int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def parent_cgroup_baseline_mib() -> float | None:
+    group = self_cgroup_dir()
     if group is None:
         return None
-    peak_path = group / "memory.peak"
-    current_path = group / "memory.current"
-    raw = None
-    if peak_path.exists():
-        try:
-            raw = int(peak_path.read_text(encoding="utf-8").strip())
-        except (OSError, ValueError):
-            raw = None
-    if (raw is None or raw <= 0) and current_path.exists():
-        try:
-            raw = int(current_path.read_text(encoding="utf-8").strip())
-        except (OSError, ValueError):
-            raw = None
+    raw = read_cgroup_bytes(group, "memory.current")
+    if raw is None or raw <= 0:
+        raw = read_cgroup_bytes(group, "memory.peak")
     if raw is None or raw <= 0:
         return None
     return raw / (1024.0 * 1024.0)
 
 
-def reset_cgroup_peak(group: Path | None) -> None:
+def cgroup_peak_writable(group: Path) -> bool:
+    peak = group / "memory.peak"
+    if not peak.exists():
+        return False
+    try:
+        peak.write_text("0\n", encoding="utf-8")
+    except OSError:
+        return False
+    return True
+
+
+def choose_rss_method(*, created_child: bool, peak_writable: bool, force_process: bool = False) -> str:
+    if force_process:
+        return "wait4+vmhwm"
+    if created_child and peak_writable:
+        return "cgroup-child-peak"
+    return "wait4+vmhwm"
+
+
+def rss_table_suspect(values: list[float], baseline_mib: float | None) -> bool:
+    cleaned = [v for v in values if v is not None]
+    if len(cleaned) >= 3:
+        rounded = {round(v, 2) for v in cleaned}
+        if len(rounded) == 1:
+            return True
+    if baseline_mib is not None:
+        for value in cleaned:
+            if value > baseline_mib:
+                return True
+    return False
+
+
+def create_command_cgroup() -> Path | None:
+    parent = self_cgroup_dir()
+    if parent is None:
+        return None
+    child = parent / f"drishti-cmd-{os.getpid()}-{time.time_ns()}"
+    try:
+        child.mkdir()
+    except OSError:
+        return None
+    if not (child / "memory.peak").exists() or not cgroup_peak_writable(child):
+        try:
+            child.rmdir()
+        except OSError:
+            pass
+        return None
+    return child
+
+
+def destroy_command_cgroup(group: Path | None) -> None:
     if group is None:
         return
-    peak_path = group / "memory.peak"
-    if not peak_path.exists():
-        return
     try:
-        peak_path.write_text("0\n", encoding="utf-8")
+        group.rmdir()
     except OSError:
         return
+
+
+def cgroup_peak_mib(group: Path | None) -> float | None:
+    if group is None:
+        return None
+    raw = read_cgroup_bytes(group, "memory.peak")
+    if raw is None or raw <= 0:
+        return None
+    return raw / (1024.0 * 1024.0)
+
+
+def print_rss_footer() -> None:
+    print(f"Peak RSS method: {RSS_METHOD_USED}")
+    TABLE_RSS.clear()
+
+
+def run_measure_table(jobs: list[tuple[str, list[str]]], runs: int) -> None:
+    global FORCE_PROCESS_RSS, RSS_METHOD_USED
+    TABLE_RSS.clear()
+    rows: list[tuple[str, dict[str, float | None] | None]] = []
+    for label, cmd in jobs:
+        rows.append((label, measure(cmd, runs)))
+    baseline = parent_cgroup_baseline_mib()
+    values = [got["rss_mib"] for _label, got in rows if got is not None and got["rss_mib"] is not None]
+    if rss_table_suspect(values, baseline) and not FORCE_PROCESS_RSS:
+        FORCE_PROCESS_RSS = True
+        RSS_METHOD_USED = "wait4+vmhwm"
+        rows = [(label, measure(cmd, runs)) for label, cmd in jobs]
+        print("Peak RSS sanity guard: repeated or ambient values discarded; remeasured with wait4+vmhwm")
+    for label, got in rows:
+        print_measure_row(label, got)
+    print_rss_footer()
 
 
 def proc_vmhwm_kb(pid: int) -> int | None:
@@ -265,8 +343,13 @@ def proc_tree_hwm_kb(pid: int) -> int:
     return peak
 
 
-def wait4_child(cmd: list[str]) -> tuple[int, float | None, float | None]:
+def wait4_child(cmd: list[str], cgroup: Path | None = None) -> tuple[int, float | None, float | None]:
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if cgroup is not None:
+        try:
+            (cgroup / "cgroup.procs").write_text(f"{proc.pid}\n", encoding="utf-8")
+        except OSError:
+            pass
     sampled_kb = 0
     saw_child = False
     status = 0
@@ -331,14 +414,25 @@ def gnu_time_child(cmd: list[str]) -> tuple[int, float | None, float | None] | N
 
 
 def measure_once(cmd: list[str]) -> tuple[int, float, float | None, float | None]:
-    group = cgroup_dir()
-    reset_cgroup_peak(group)
+    global RSS_METHOD_USED
+    child = None if FORCE_PROCESS_RSS else create_command_cgroup()
+    method = choose_rss_method(
+        created_child=child is not None,
+        peak_writable=child is not None,
+        force_process=FORCE_PROCESS_RSS,
+    )
+    RSS_METHOD_USED = method
     start = time.perf_counter()
-    code, cpu, rss = wait4_child(cmd)
+    code, cpu, rss = wait4_child(cmd, child)
     elapsed = (time.perf_counter() - start) * 1000.0
-    cgroup_rss = cgroup_peak_mib(group)
-    if cgroup_rss is not None:
-        rss = cgroup_rss
+    if method == "cgroup-child-peak":
+        cgroup_rss = cgroup_peak_mib(child)
+        baseline = parent_cgroup_baseline_mib()
+        if cgroup_rss is not None and (baseline is None or cgroup_rss <= baseline):
+            rss = cgroup_rss
+        else:
+            RSS_METHOD_USED = "wait4+vmhwm"
+    destroy_command_cgroup(child)
     if cpu is None or rss is None:
         timed = gnu_time_child(cmd)
         if timed is not None:
@@ -349,6 +443,7 @@ def measure_once(cmd: list[str]) -> tuple[int, float, float | None, float | None
                 cpu = t_cpu
             if rss is None:
                 rss = t_rss
+                RSS_METHOD_USED = "gnu-time"
     return code, elapsed, cpu, rss
 
 
@@ -516,9 +611,7 @@ def print_wave5(args: argparse.Namespace) -> None:
         print(f"parquet {parquet_path.stat().st_size} bytes")
     print("| Command | Wall ms | CPU ms | Peak RSS MiB |")
     print("| --- | --- | --- | --- |")
-    for label, cmd in jobs:
-        got = measure(cmd, args.runs)
-        print_measure_row(label, got)
+    run_measure_table(jobs, args.runs)
 
 
 def write_large_audio(out: Path, seconds: int = 30) -> dict[str, Path]:
@@ -641,9 +734,7 @@ def print_wave6(args: argparse.Namespace) -> None:
     print(f"wav {wav_path.stat().st_size} bytes")
     print("| Command | Wall ms | CPU ms | Peak RSS MiB |")
     print("| --- | --- | --- | --- |")
-    for label, cmd in jobs:
-        got = measure(cmd, args.runs)
-        print_measure_row(label, got)
+    run_measure_table(jobs, args.runs)
 
 
 def print_wave7(args: argparse.Namespace) -> None:
@@ -675,9 +766,7 @@ def print_wave7(args: argparse.Namespace) -> None:
         print(f"{key} {path.stat().st_size} bytes")
     print("| Command | Wall ms | CPU ms | Peak RSS MiB |")
     print("| --- | --- | --- | --- |")
-    for label, cmd in jobs:
-        got = measure(cmd, args.runs)
-        print_measure_row(label, got)
+    run_measure_table(jobs, args.runs)
 
 
 def write_large_bmff(out: Path, seconds: int = 30) -> dict[str, Path]:
@@ -749,9 +838,7 @@ def print_wave8(args: argparse.Namespace) -> None:
         print(f"{key} {path.stat().st_size} bytes")
     print("| Command | Wall ms | CPU ms | Peak RSS MiB |")
     print("| --- | --- | --- | --- |")
-    for label, cmd in jobs:
-        got = measure(cmd, args.runs)
-        print_measure_row(label, got)
+    run_measure_table(jobs, args.runs)
 
 
 def write_large_ebml(out: Path, seconds: int = 30) -> dict[str, Path]:
@@ -820,9 +907,7 @@ def print_wave9(args: argparse.Namespace) -> None:
         print(f"{key} {path.stat().st_size} bytes")
     print("| Command | Wall ms | CPU ms | Peak RSS MiB |")
     print("| --- | --- | --- | --- |")
-    for label, cmd in jobs:
-        got = measure(cmd, args.runs)
-        print_measure_row(label, got)
+    run_measure_table(jobs, args.runs)
 
 
 def main() -> int:
