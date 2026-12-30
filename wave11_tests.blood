@@ -119,6 +119,42 @@ test "xz and bz2 show stream metadata and decompress previews" {
     }
 }
 
+test "corrupt wave 11 fixtures note CRC damage and fail under --all" {
+    provide { std.sys.Host } {
+        let bz = render_wave11("fixtures/corrupt.bz2", Options { color: false, ..Options.defaults() })?
+        assert bz.contains("CRC mismatch") || bz.contains("corrupt")
+        let z7 = render_wave11("fixtures/corrupt.7z", Options { color: false, ..Options.defaults() })?
+        assert z7.contains("readme.txt")
+        assert z7.contains("CRC mismatch") || z7.contains("corrupt")
+        let xz = render_wave11("fixtures/corrupt.xz", Options { color: false, ..Options.defaults() })?
+        assert xz.contains("CRC mismatch") || xz.contains("corrupt")
+        let paths = ["fixtures/corrupt.bz2", "fixtures/corrupt.7z", "fixtures/corrupt.xz", "fixtures/corrupt.rar"]
+        for path in paths {
+            let failed = false
+            try {
+                let _ = render_wave11(path, Options { color: false, all: true, ..Options.defaults() })?
+            } catch {
+                Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+                    failed = true
+                    assert detail.contains("CRC") || detail.contains("corrupt") || detail.contains("mismatch")
+                },
+                Error.Missing { path: missing } => {
+                    failed = true
+                    assert !missing.is_empty()
+                },
+                std.Malformed { .. } => {
+                    failed = true
+                }
+            }
+            assert failed
+        }
+        let good = render_wave11("fixtures/sample.txt.bz2", Options { color: false, all: true, ..Options.defaults() })?
+        assert !good.contains("CRC mismatch")
+        let good7 = render_wave11("fixtures/sample.7z", Options { color: false, all: true, ..Options.defaults() })?
+        assert !good7.contains("CRC mismatch")
+    }
+}
+
 test "truncated wave 11 archives warn or fail with a clear message" {
     provide { std.sys.Host } {
         let cut = render_wave11("fixtures/cut.tar.xz", Options { color: false, ..Options.defaults() })?

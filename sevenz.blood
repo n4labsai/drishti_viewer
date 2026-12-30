@@ -26,6 +26,7 @@ pub struct SevenZList {
     pub encoded_header: bool
     pub method: str
     pub truncated: bool
+    pub corrupt: bool
     pub notes: Vec<str>
     pub next_off: u64
     pub next_size: u64
@@ -79,7 +80,111 @@ pub fn sevenz_parse(path: str, data: [u8], budget: u64) -> SevenZList fails { Er
     } else {
         raw
     }
-    sevenz_parse_header(path, data, header, encoded, next_off, next_size, notes)?
+    let listing = sevenz_parse_header(path, data, header, encoded, next_off, next_size, notes)?
+    sevenz_verify_payload(path, data, header, budget, move listing)?
+}
+
+priv fn sevenz_verify_payload(path: str, file: [u8], header: [u8], budget: u64, move listing: SevenZList) -> SevenZList fails { Error } {
+    let notes = listing.notes.clone()
+    let corrupt = false
+    let cur = SzCursor { data: arc_copy(header), at: 0 }
+    if cur.data.is_empty() || sz_byte(path, mut cur)? != 0x01 {
+        return listing
+    }
+    while cur.at < cur.data.len() {
+        let nid = sz_byte(path, mut cur)?
+        if nid == 0x00 {
+            break
+        }
+        if nid == 0x04 {
+            let streams = sz_read_streams(path, mut cur)?
+            let pack_pos = streams.0
+            let pack_sizes = streams.1
+            let folders = streams.2
+            let sub_sizes = streams.3
+            let sub_crc = streams.4
+            let sub_has = streams.5
+            let pack_at = 32 + pack_pos
+            let pack_i: u64 = 0
+            let sub_i: u64 = 0
+            for folder in folders {
+                if folder.aes {
+                    continue
+                }
+                let psz = if pack_i < pack_sizes.len() { pack_sizes[pack_i] } else { 0 }
+                if pack_at > file.len() || psz > file.len() - pack_at {
+                    corrupt = true
+                    notes.push("7z packed stream CRC mismatch")
+                    break
+                }
+                let packed = arc_copy_range(file, pack_at, psz)
+                let decoded = Vec.new()
+                let ok = true
+                try {
+                    decoded = sevenz_decode_folder(path, folder, packed, budget, mut notes)?
+                } catch {
+                    Error.Malformed { .. } | Error.Limit { .. } | Error.Io { .. } | Error.Missing { .. } => {
+                        ok = false
+                    }
+                }
+                if !ok {
+                    corrupt = true
+                    notes.push("corrupt 7z packed stream")
+                } else {
+                    let off: u64 = 0
+                    while sub_i < sub_sizes.len() && off < decoded.len() {
+                        let sz = sub_sizes[sub_i]
+                        if off + sz > decoded.len() {
+                            corrupt = true
+                            notes.push("corrupt 7z packed stream")
+                            break
+                        }
+                        if sub_i < sub_has.len() && sub_has[sub_i] {
+                            let got = crc32_bytes(decoded[off..(off + sz)])
+                            if got != sub_crc[sub_i] {
+                                corrupt = true
+                                notes.push("7z packed stream CRC mismatch")
+                            }
+                        }
+                        off += sz
+                        sub_i += 1
+                        if folder.unpack > 0 && off >= folder.unpack {
+                            break
+                        }
+                    }
+                    if folder.unpack > 0 && decoded.len() != folder.unpack && !corrupt {
+                        corrupt = true
+                        notes.push("corrupt 7z packed stream")
+                    }
+                }
+                pack_at += psz
+                pack_i += 1
+            }
+            break
+        }
+        if nid == 0x02 || nid == 0x03 {
+            sz_skip_props(path, mut cur)?
+            continue
+        }
+        if nid == 0x05 {
+            break
+        }
+    }
+    SevenZList {
+        entries: listing.entries,
+        files: listing.files,
+        dirs: listing.dirs,
+        bytes: listing.bytes,
+        solid: listing.solid,
+        encrypted: listing.encrypted,
+        encoded_header: listing.encoded_header,
+        method: listing.method,
+        truncated: listing.truncated,
+        corrupt,
+        notes,
+        next_off: listing.next_off,
+        next_size: listing.next_size,
+    }
 }
 
 priv fn sevenz_decode_header(path: str, file: [u8], raw: [u8], budget: u64, mut notes: Vec<str>) -> Vec<u8> fails { Error } {
@@ -182,6 +287,7 @@ priv fn sevenz_parse_header(path: str, file: [u8], header: [u8], encoded: bool, 
         encoded_header: encoded,
         method: "",
         truncated: false,
+        corrupt: false,
         notes: notes.clone(),
         next_off,
         next_size,
@@ -545,6 +651,7 @@ priv fn sevenz_read_files(path: str, file: [u8], mut cur: SzCursor, folders: Vec
         encoded_header: encoded,
         method,
         truncated: false,
+        corrupt: false,
         notes: notes_out,
         next_off,
         next_size,

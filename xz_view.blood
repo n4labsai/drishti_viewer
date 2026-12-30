@@ -6,11 +6,34 @@ pub fn render_xz_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs 
 }
 
 pub fn render_xz_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
-    let info = xz_inspect(path, data)?
+    let info = XzInfo { ok: false, check: "", blocks: [], streams: 0, truncated: false }
+    let inspect_err = ""
+    try {
+        info = xz_inspect(path, data)?
+    } catch {
+        Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
+            inspect_err = detail
+        },
+        Error.Missing { path: missing } => {
+            inspect_err = missing
+        }
+    }
+    if !inspect_err.is_empty() {
+        if !opts.plain {
+            header_line(mut out, path, .Xz, human_size(data.len()), opts.color)
+            out.push_str("note: ")
+            out.push_str(inspect_err)
+            out.push_byte('\n')
+        }
+        if opts.all {
+            fail .Malformed { path: path.clone(), detail: inspect_err }
+        }
+        return
+    }
     let decoded = Vec.new()
     let decode_err = ""
     try {
-        decoded = xz_decode_all(path, data, arc_budget(opts))?
+        decoded = xz_decode_budget(path, data, arc_budget(opts), wave11_entry_budget(opts))?
     } catch {
         Error.Malformed { detail, .. } | Error.Limit { detail, .. } => {
             decode_err = detail
@@ -41,6 +64,14 @@ pub fn render_xz_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.
             return
         }
         render_tar_bytes(path, decoded, opts, mut out)?
+        if !decode_err.is_empty() && !opts.plain {
+            out.push_str("note: ")
+            out.push_str(decode_err)
+            out.push_byte('\n')
+        }
+        if !decode_err.is_empty() && opts.all {
+            fail .Malformed { path: path.clone(), detail: decode_err }
+        }
         return
     }
     if !opts.entry.is_empty() {
@@ -59,6 +90,22 @@ pub fn render_xz_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.
         return
     }
     wave11_preview(path, decoded, opts, mut out)?
+    if !decode_err.is_empty() && !opts.plain {
+        out.push_str("note: ")
+        out.push_str(decode_err)
+        out.push_byte('\n')
+    }
+    if !decode_err.is_empty() && opts.all {
+        fail .Malformed { path: path.clone(), detail: decode_err }
+    }
+}
+
+pub fn wave11_entry_budget(opts: Options) -> u64 {
+    if opts.all {
+        0
+    } else {
+        arc_entry_cap(opts)
+    }
 }
 
 priv fn xz_write_head(path: str, info: XzInfo, size: u64, opts: Options, mut out: std.bytes.Bytes) {

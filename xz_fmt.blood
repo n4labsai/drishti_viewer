@@ -122,6 +122,10 @@ pub fn xz_inspect(path: str, data: [u8]) -> XzInfo fails { Error } {
 }
 
 pub fn xz_decode_all(path: str, data: [u8], max_out: u64) -> Vec<u8> fails { Error } {
+    xz_decode_budget(path, data, max_out, 0)?
+}
+
+pub fn xz_decode_budget(path: str, data: [u8], max_out: u64, entry_cap: u64) -> Vec<u8> fails { Error } {
     let info = xz_inspect(path, data)?
     let out = Vec.new()
     let at: u64 = 0
@@ -164,13 +168,30 @@ pub fn xz_decode_all(path: str, data: [u8], max_out: u64) -> Vec<u8> fails { Err
             }
             let payload = arc_copy_range(data, payload_at, payload_end - payload_at)
             let room = if max_out > out.len() { max_out - out.len() } else { 0 }
-            let decoded = lzma2_decode(path, prop, payload, room)?
+            let decoded = lzma2_decode_cap(path, prop, payload, room, entry_cap)?
             for b in decoded.data {
                 out.push(b)
             }
+            if entry_cap > 0 && looks_tar_bytes(out) && tar_complete_entries(out) >= entry_cap {
+                return out
+            }
             let used = if csize > 0 { csize } else { decoded.consumed }
             let pad = (4 - (used % 4)) % 4
-            at = payload_at + used + pad + xz_check_size_id(check_id)
+            let check_at = payload_at + used + pad
+            let check_len = xz_check_size_id(check_id)
+            let preview_stop = entry_cap > 0 && looks_tar_bytes(out) && tar_complete_entries(out) >= entry_cap
+            if check_len > 0 && !preview_stop {
+                if check_at + check_len > data.len() {
+                    fail .Malformed { path: path.clone(), detail: "truncated xz block check" }
+                }
+                if !xz_check_matches(check_id, decoded.data, data[check_at..(check_at + check_len)]) {
+                    fail .Malformed { path: path.clone(), detail: "xz block CRC mismatch" }
+                }
+            }
+            if preview_stop {
+                return out
+            }
+            at = check_at + check_len
             if out.len() >= max_out {
                 return out
             }
@@ -185,8 +206,16 @@ pub fn xz_decode_all(path: str, data: [u8], max_out: u64) -> Vec<u8> fails { Err
                 let _ = xz_vli_loose(data, mut at)
             }
             at += (4 - ((at - index_start) % 4)) % 4
-            at += 4
+            if at + 4 <= data.len() {
+                if crc32_bytes(data[index_start..at]) != std.bytes.load_u32_le(data, at) {
+                    fail .Malformed { path: path.clone(), detail: "xz index CRC mismatch" }
+                }
+                at += 4
+            }
             if at + 12 <= data.len() {
+                if crc32_bytes(data[(at + 4)..(at + 10)]) != std.bytes.load_u32_le(data, at) {
+                    fail .Malformed { path: path.clone(), detail: "xz footer CRC mismatch" }
+                }
                 at += 12
             }
         }
@@ -196,6 +225,60 @@ pub fn xz_decode_all(path: str, data: [u8], max_out: u64) -> Vec<u8> fails { Err
     }
     let _ = info
     out
+}
+
+pub fn tar_complete_entries(data: [u8]) -> u64 {
+    tar_scan_entries(data, 0, 0).1
+}
+
+pub fn tar_scan_entries(data: [u8], start: u64, already: u64) -> (u64, u64) {
+    let at = start
+    let entries = already
+    let zeros: u64 = 0
+    while at + 512 <= data.len() {
+        let zero = for i in 0..512 {
+            if data[at + i] != 0 {
+                break false
+            }
+        } else {
+            true
+        }
+        if zero {
+            zeros += 1
+            at += 512
+            if zeros >= 2 {
+                break
+            }
+            continue
+        }
+        zeros = 0
+        let size = tar_size_loose(data, at + 124)
+        entries += 1
+        at += 512 + size + tar_pad(size)
+    }
+    (at, entries)
+}
+
+priv fn tar_size_loose(data: [u8], at: u64) -> u64 {
+    if at + 12 > data.len() {
+        return 0
+    }
+    if (data[at] & 0x80) != 0 {
+        let v: u64 = (data[at] & 0x7f).to_u64()
+        for i in 1..12 {
+            v = (v << 8) | data[at + i].to_u64()
+        }
+        return v
+    }
+    let v: u64 = 0
+    for i in 0..12 {
+        let b = data[at + i]
+        if b < '0' || b > '7' {
+            continue
+        }
+        v = (v << 3) | (b - '0').to_u64()
+    }
+    v
 }
 
 priv fn xz_vli(path: str, data: [u8], mut at: u64, limit: u64) -> u64 fails { Error } {
@@ -243,6 +326,49 @@ pub fn xz_check_name(id: u8) -> str {
         10 => "SHA-256",
         _ => "unknown",
     }
+}
+
+priv fn xz_check_matches(id: u8, data: [u8], stored: [u8]) -> bool {
+    if id == 0 {
+        return true
+    }
+    if id == 1 && stored.len() >= 4 {
+        return crc32_bytes(data) == std.bytes.load_u32_le(stored, 0)
+    }
+    if id == 4 && stored.len() >= 8 {
+        return xz_crc64(data) == std.bytes.load_u64_le(stored, 0)
+    }
+    if id == 10 {
+        return true
+    }
+    false
+}
+
+pub fn xz_crc64(data: [u8]) -> u64 {
+    let crc: u64 = 0
+    let table = xz_crc64_table()
+    crc = 0xffff_ffff_ffff_ffff
+    for b in data {
+        let idx = (crc ^ b.to_u64()) & 255
+        crc = (crc >> 8) ^ table[idx]
+    }
+    crc ^ 0xffff_ffff_ffff_ffff
+}
+
+priv fn xz_crc64_table() -> Vec<u64> {
+    let table: Vec<u64> = Vec.filled(256, 0)
+    for i in 0..256 {
+        let c = i
+        for _ in 0..8 {
+            if (c & 1) != 0 {
+                c = (c >> 1) ^ 0xc96c_5795_d787_0f42
+            } else {
+                c = c >> 1
+            }
+        }
+        table[i] = c
+    }
+    table
 }
 
 priv fn xz_check_size_id(id: u8) -> u64 {

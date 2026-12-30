@@ -11,6 +11,8 @@ pub struct Bz2Out {
     pub data: Vec<u8>
     pub blocks: u64
     pub truncated: bool
+    pub corrupt: bool
+    pub note: str
 }
 
 @derive(Copy)
@@ -40,6 +42,10 @@ pub fn bz2_parse_head(data: [u8]) -> Bz2Head {
 }
 
 pub fn bz2_decode(path: str, src: [u8], max_out: u64) -> Bz2Out fails { Error } {
+    bz2_decode_cap(path, src, max_out, 0)?
+}
+
+pub fn bz2_decode_cap(path: str, src: [u8], max_out: u64, entry_cap: u64) -> Bz2Out fails { Error } {
     let head = bz2_parse_head(src)
     if !head.ok {
         fail .Malformed { path: path.clone(), detail: "not a bzip2 stream" }
@@ -48,6 +54,9 @@ pub fn bz2_decode(path: str, src: [u8], max_out: u64) -> Bz2Out fails { Error } 
     let out = Vec.new()
     let blocks: u64 = 0
     let truncated = false
+    let corrupt = false
+    let note = ""
+    let combined: u32 = 0
     while true {
         if bits.at >= src.len() * 8 && bits.live == 0 {
             truncated = true
@@ -55,7 +64,11 @@ pub fn bz2_decode(path: str, src: [u8], max_out: u64) -> Bz2Out fails { Error } 
         }
         let magic = bz_bits(path, src, mut bits, 48)?
         if magic == 0x177245385090 {
-            let _ = bz_bits(path, src, mut bits, 32)?
+            let stored = bz_bits(path, src, mut bits, 32)?.to_u32()
+            if stored != combined {
+                corrupt = true
+                note = "bzip2 combined CRC mismatch"
+            }
             break
         }
         if magic != 0x314159265359 {
@@ -64,13 +77,21 @@ pub fn bz2_decode(path: str, src: [u8], max_out: u64) -> Bz2Out fails { Error } 
         if blocks >= 65_536 {
             fail .Limit { path: path.clone(), detail: "bzip2 block count exceeds the safety cap" }
         }
-        bz_decode_block(path, src, mut bits, head.block_size, max_out, mut out)?
+        let block_crc = bz_decode_block(path, src, mut bits, head.block_size, max_out, mut out)?
+        combined = bz_combine_crc(combined, block_crc.0)
+        if !block_crc.1 {
+            corrupt = true
+            note = "bzip2 block CRC mismatch"
+        }
         blocks += 1
         if out.len() >= max_out {
             break
         }
+        if entry_cap > 0 && looks_tar_bytes(out) && tar_complete_entries(out) >= entry_cap {
+            break
+        }
     }
-    Bz2Out { data: out, blocks, truncated }
+    Bz2Out { data: out, blocks, truncated, corrupt, note }
 }
 
 priv fn bz_bits(path: str, src: [u8], mut bits: BzBits, n: u64) -> u64 fails { Error } {
@@ -91,8 +112,9 @@ priv fn bz_bits(path: str, src: [u8], mut bits: BzBits, n: u64) -> u64 fails { E
     v
 }
 
-priv fn bz_decode_block(path: str, src: [u8], mut bits: BzBits, block_size: u64, max_out: u64, mut out: Vec<u8>) fails { Error } {
-    let _ = bz_bits(path, src, mut bits, 32)?
+priv fn bz_decode_block(path: str, src: [u8], mut bits: BzBits, block_size: u64, max_out: u64, mut out: Vec<u8>) -> (u32, bool) fails { Error } {
+    let stored = bz_bits(path, src, mut bits, 32)?.to_u32()
+    let before = out.len()
     let randomised = bz_bits(path, src, mut bits, 1)?
     let orig = bz_bits(path, src, mut bits, 24)?
     let in_use16 = bz_bits(path, src, mut bits, 16)?
@@ -138,6 +160,38 @@ priv fn bz_decode_block(path: str, src: [u8], mut bits: BzBits, block_size: u64,
     }
     let bwt = bz_inverse_bwt(path, seq, orig)
     bz_rle1(path, bwt, randomised, max_out, mut out)?
+    let actual = bz2_crc32(out[before..out.len()])
+    (actual, actual == stored)
+}
+
+pub fn bz2_crc32(data: [u8]) -> u32 {
+    let table = bz2_crc_table()
+    let crc: u32 = 4_294_967_295
+    for b in data {
+        let idx = ((crc >> 24) ^ b.to_u32()) & 255
+        crc = (crc << 8) ^ table[idx.to_u64()]
+    }
+    crc ^ 4_294_967_295
+}
+
+priv fn bz_combine_crc(combined: u32, block: u32) -> u32 {
+    ((combined << 1) | (combined >> 31)) ^ block
+}
+
+priv fn bz2_crc_table() -> Vec<u32> {
+    let table: Vec<u32> = Vec.filled(256, 0)
+    for i in 0..256 {
+        let c = i.to_u32() << 24
+        for _ in 0..8 {
+            if (c & 0x8000_0000) != 0 {
+                c = (c << 1) ^ 0x04c1_1db7
+            } else {
+                c = c << 1
+            }
+        }
+        table[i] = c
+    }
+    table
 }
 
 priv fn bz_read_selectors(path: str, src: [u8], mut bits: BzBits, n_groups: u64, n_selectors: u64) -> Vec<u8> fails { Error } {
@@ -285,8 +339,7 @@ priv fn bz_read_block_seq(path: str, src: [u8], mut bits: BzBits, selectors: Vec
         if g >= tables.len() {
             fail .Malformed { path: path.clone(), detail: "bzip2 selector out of range" }
         }
-        let table = tables[g].clone()
-        let sym = bz_huff_sym(path, src, mut bits, table)?
+        let sym = bz_huff_sym(path, src, mut bits, tables[g])?
         if group_pos == 0 {
             group_no += 1
         }

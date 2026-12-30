@@ -13,12 +13,16 @@ pub fn render_bz2_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes
     let decoded = Vec.new()
     let blocks: u64 = 0
     let truncated = false
+    let corrupt = false
+    let crc_note = ""
     let decode_err = ""
     try {
-        let got = bz2_decode(path, data, arc_budget(opts))?
+        let got = bz2_decode_cap(path, data, arc_budget(opts), wave11_entry_budget(opts))?
         decoded = got.data
         blocks = got.blocks
         truncated = got.truncated
+        corrupt = got.corrupt
+        crc_note = got.note.clone()
     } catch {
         Error.Malformed { detail, .. } | Error.Limit { detail, .. } | Error.Io { detail, .. } => {
             decode_err = detail
@@ -51,8 +55,13 @@ pub fn render_bz2_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes
         if truncated && !opts.plain {
             out.push_str("note: compressed stream ended early (truncated)\n")
         }
-        if truncated && opts.all {
-            fail .Malformed { path: path.clone(), detail: "compressed stream ended early (truncated)" }
+        if corrupt && !opts.plain {
+            out.push_str("note: ")
+            out.push_str(if crc_note.is_empty() { "bzip2 CRC mismatch" } else { crc_note.clone() })
+            out.push_byte('\n')
+        }
+        if (truncated || corrupt) && opts.all {
+            fail .Malformed { path: path.clone(), detail: if corrupt { "bzip2 CRC mismatch" } else { "compressed stream ended early (truncated)" } }
         }
         return
     }
@@ -74,6 +83,17 @@ pub fn render_bz2_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes
     wave11_preview(path, decoded, opts, mut out)?
     if truncated && !opts.plain {
         out.push_str("note: bzip2 stream is truncated\n")
+    }
+    if corrupt && !opts.plain {
+        out.push_str("note: ")
+        out.push_str(if crc_note.is_empty() { "bzip2 CRC mismatch" } else { crc_note.clone() })
+        out.push_byte('\n')
+    }
+    if corrupt && opts.all {
+        fail .Malformed { path: path.clone(), detail: "bzip2 CRC mismatch" }
+    }
+    if truncated && opts.all {
+        fail .Malformed { path: path.clone(), detail: "truncated bzip2 stream" }
     }
 }
 
