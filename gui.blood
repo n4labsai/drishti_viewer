@@ -640,6 +640,9 @@ priv fn gui_badge_color(kind: Kind, is_dir: bool, badge: str) -> u32 {
         .Mov => 0x7c2d12,
         .Mkv => 0x365314,
         .Webm => 0x0f766e,
+        .Tar => 0x6d6d6d,
+        .Gzip => 0xb45309,
+        .Zstd => 0x1d4ed8,
         _ => 0x3d444d,
     }
 }

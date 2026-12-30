@@ -71,6 +71,18 @@ pub fn render_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { s
         render_webm_path(path, opts, mut out)?
         return
     }
+    if kind is .Tar {
+        render_tar_path(path, opts, mut out)?
+        return
+    }
+    if kind is .Gzip {
+        render_gzip_path(path, opts, mut out)?
+        return
+    }
+    if kind is .Zstd {
+        render_zstd_path(path, opts, mut out)?
+        return
+    }
     let data = read_all(path)?
     render_bytes(path, data, kind, opts, mut out)?
 }
@@ -99,6 +111,9 @@ pub fn render_bytes(path: str, data: [u8], kind: Kind, opts: Options, mut out: s
         .Mov => render_mov_bytes(path, data, opts, mut out)?,
         .Mkv => render_mkv_bytes(path, data, opts, mut out)?,
         .Webm => render_webm_bytes(path, data, opts, mut out)?,
+        .Tar => render_tar_bytes(path, data, opts, mut out)?,
+        .Gzip => render_gzip_bytes(path, data, opts, mut out)?,
+        .Zstd => render_zstd_bytes(path, data, opts, mut out)?,
         .Xlsx => render_xlsx_bytes(path, data, opts, mut out)?,
         .Docx => render_docx_bytes(path, data, opts, mut out)?,
         .Pdf => render_pdf_bytes(path, data, opts, mut out)?,

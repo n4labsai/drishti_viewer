@@ -1,0 +1,394 @@
+namespace drishti
+
+pub fn render_tar_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let pump = arc_pump_path(path, 0, arc_budget(opts))?
+    render_tar_pump(path, mut pump, .Tar, opts, mut out)?
+}
+
+pub fn render_tar_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let pump = arc_pump_bytes(path, data, 0, arc_budget(opts))
+    render_tar_pump(path, mut pump, .Tar, opts, mut out)?
+}
+
+pub fn render_gzip_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let st = stat_path(path)?
+    let prefix = read_prefix(path, 512)?
+    let tail = if st.len >= 4 { read_span(path, st.len - 4, 4)? } else { [] }
+    render_gzip_src(path, prefix, tail, st.len, opts, mut out, false, [])?
+}
+
+pub fn render_gzip_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let prefix_n = std.num.min(data.len(), 512)
+    let prefix = arc_copy_n(data, 0, prefix_n)
+    let tail = if data.len() >= 4 { arc_copy_n(data, data.len() - 4, 4) } else { [] }
+    render_gzip_src(path, prefix, tail, data.len(), opts, mut out, true, data)?
+}
+
+pub fn render_zstd_path(path: str, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let st = stat_path(path)?
+    let scan_n = std.num.min(st.len, 1_048_576)
+    let prefix = read_prefix(path, scan_n)?
+    render_zstd_src(path, prefix, st.len, opts, mut out, false, [])?
+}
+
+pub fn render_zstd_bytes(path: str, data: [u8], opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let prefix = arc_copy(data)
+    render_zstd_src(path, prefix, data.len(), opts, mut out, true, data)?
+}
+
+priv fn arc_copy_n(data: [u8], at: u64, n: u64) -> Vec<u8> {
+    let out = Vec.new()
+    if at >= data.len() {
+        return out
+    }
+    let end = std.num.min(data.len(), at + n)
+    for i in at..end {
+        out.push(data[i])
+    }
+    out
+}
+
+priv fn render_gzip_src(path: str, prefix: Vec<u8>, tail: Vec<u8>, size: u64, opts: Options, mut out: std.bytes.Bytes, use_mem: bool, mem: [u8]) needs { std.sys.Fs } fails { Error } {
+    let raw = if use_mem { arc_copy_n(mem, 0, std.num.min(mem.len(), 512)) } else { read_prefix(path, 512)? }
+    let end = if use_mem { arc_copy_n(mem, if mem.len() >= 4 { mem.len() - 4 } else { 0 }, if mem.len() >= 4 { 4 } else { 0 }) } else { tail.clone() }
+    let _ = prefix
+    let saved = gzip_require_head(path, raw)?
+    let pump = if use_mem {
+        arc_pump_bytes(path, mem, 1, arc_budget(opts))
+    } else {
+        arc_pump_path(path, 1, arc_budget(opts))?
+    }
+    let sniff = arc_take_peek(mut pump, 512)?
+    if looks_tar_bytes(sniff) || path_looks_tar_gz(path) {
+        if !opts.plain && opts.entry.is_empty() {
+            gzip_write_head(path, saved, end, size, opts, mut out)
+        }
+        render_tar_pump(path, mut pump, .Gzip, opts, mut out)?
+        return
+    }
+    if !opts.entry.is_empty() {
+        fail .Missing { path: opts.entry.clone() }
+    }
+    gzip_write_head(path, saved, end, size, opts, mut out)
+    compressed_preview(path, mut pump, sniff, opts, mut out)?
+}
+
+priv fn gzip_require_head(path: str, raw: [u8]) -> GzipHead fails { Error } {
+    let head = gzip_parse_head(raw)
+    if !head.ok {
+        fail .Malformed { path: path.clone(), detail: "not a gzip stream" }
+    }
+    if head.truncated {
+        fail .Malformed { path: path.clone(), detail: "truncated gzip header" }
+    }
+    GzipHead {
+        ok: true,
+        method: head.method,
+        flags: head.flags,
+        mtime: head.mtime,
+        os: head.os,
+        extra_len: head.extra_len,
+        name: head.name.clone(),
+        comment: head.comment.clone(),
+        header_len: head.header_len,
+        truncated: false,
+    }
+}
+
+priv fn render_zstd_src(path: str, prefix: Vec<u8>, size: u64, opts: Options, mut out: std.bytes.Bytes, use_mem: bool, mem: [u8]) needs { std.sys.Fs } fails { Error } {
+    let scan_n = if use_mem { mem.len() } else { std.num.min(size, 1_048_576) }
+    let raw = if use_mem { arc_copy(mem) } else { read_prefix(path, scan_n)? }
+    let _ = prefix
+    if raw.len() < 4 {
+        fail .Malformed { path: path.clone(), detail: "truncated zstd header" }
+    }
+    let frames = zstd_walk_frames(raw, 32)
+    let pump = if use_mem {
+        arc_pump_bytes(path, mem, 2, arc_budget(opts))
+    } else {
+        arc_pump_path(path, 2, arc_budget(opts))?
+    }
+    let sniff = arc_take_peek(mut pump, 512)?
+    if sniff.is_empty() && size > 4 {
+        fail .Malformed { path: path.clone(), detail: "truncated or corrupt zstd stream" }
+    }
+    if looks_tar_bytes(sniff) || path_looks_tar_zst(path) {
+        if !opts.plain && opts.entry.is_empty() {
+            zstd_write_head(path, frames, size, opts, mut out)
+        }
+        render_tar_pump(path, mut pump, .Zstd, opts, mut out)?
+        return
+    }
+    if !opts.entry.is_empty() {
+        fail .Missing { path: opts.entry.clone() }
+    }
+    zstd_write_head(path, frames, size, opts, mut out)
+    compressed_preview(path, mut pump, sniff, opts, mut out)?
+}
+
+priv fn arc_take_peek(mut pump: ArcPump, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    arc_fill(mut pump, n)?
+    let out = Vec.new()
+    let avail = if pump.pending.len() > pump.pend_at { pump.pending.len() - pump.pend_at } else { 0 }
+    let got = std.num.min(n, avail)
+    for i in 0..got {
+        out.push(pump.pending[pump.pend_at + i])
+    }
+    out
+}
+
+priv fn path_looks_tar_gz(path: str) -> bool {
+    let base = std.text.ascii_lower_str(file_name(path))
+    base.ends_with(".tar.gz") || base.ends_with(".tgz") || base.ends_with(".taz")
+}
+
+priv fn path_looks_tar_zst(path: str) -> bool {
+    let base = std.text.ascii_lower_str(file_name(path))
+    base.ends_with(".tar.zst") || base.ends_with(".tzst")
+}
+
+priv fn gzip_write_head(path: str, head: GzipHead, tail: [u8], size: u64, opts: Options, mut out: std.bytes.Bytes) {
+    if opts.plain {
+        return
+    }
+    header_line(mut out, path, .Gzip, human_size(size), opts.color)
+    out.push_str("format: gzip\n")
+    out.push_str("method: ")
+    out.push_str(if head.method == 8 { "deflate" } else { "unknown" })
+    out.push_byte('\n')
+    out.push_str("mtime: ")
+    out.push_str(push_u64_str(head.mtime))
+    out.push_byte('\n')
+    out.push_str("os: ")
+    out.push_str(gzip_os_name(head.os))
+    out.push_byte('\n')
+    if head.extra_len > 0 {
+        out.push_str("extra: ")
+        out.push_str(push_u64_str(head.extra_len))
+        out.push_str(" bytes\n")
+    }
+    if !head.name.is_empty() {
+        out.push_str("name: ")
+        out.push_str(head.name)
+        out.push_byte('\n')
+    }
+    if !head.comment.is_empty() {
+        out.push_str("comment: ")
+        out.push_str(head.comment)
+        out.push_byte('\n')
+    }
+    if tail.len() >= 4 {
+        out.push_str("isize: ")
+        out.push_str(push_u64_str(gzip_isize_tail(tail)))
+        out.push_byte('\n')
+    }
+}
+
+priv fn zstd_write_head(path: str, frames: Vec<ZstdFrame>, size: u64, opts: Options, mut out: std.bytes.Bytes) {
+    if opts.plain {
+        return
+    }
+    header_line(mut out, path, .Zstd, human_size(size), opts.color)
+    out.push_str("format: zstd\n")
+    out.push_str("frames: ")
+    out.push_str(push_u64_str(frames.len()))
+    out.push_byte('\n')
+    let i: u64 = 0
+    while i < frames.len() {
+        let fr = frames[i]
+        if fr.skippable {
+            out.push_str("skippable frame: ")
+            out.push_str(push_u64_str(fr.skip_len))
+            out.push_str(" bytes\n")
+        } else {
+            out.push_str("frame ")
+            out.push_str(push_u64_str(i + 1))
+            out.push_str(": window=")
+            out.push_str(push_u64_str(fr.window))
+            if fr.has_content_size {
+                out.push_str(" content_size=")
+                out.push_str(push_u64_str(fr.content_size))
+            }
+            if fr.dict_id != 0 {
+                out.push_str(" dict_id=")
+                out.push_str(push_u64_str(fr.dict_id.to_u64()))
+            }
+            out.push_str(if fr.checksum { " checksum=yes" } else { " checksum=no" })
+            out.push_byte('\n')
+        }
+        i += 1
+    }
+}
+
+priv fn compressed_preview(path: str, mut pump: ArcPump, sniff: [u8], opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let _ = sniff
+    let head = Vec.new()
+    let want = if opts.all { ARC_HEAD_BYTES * 4 } else { ARC_HEAD_BYTES }
+    while head.len() < want {
+        let chunk = arc_take(mut pump, std.num.min(ARC_CHUNK, want - head.len()))?
+        if chunk.is_empty() {
+            break
+        }
+        for b in chunk {
+            head.push(b)
+        }
+    }
+    let kind = detect("decompressed.bin", head, false)
+    if kind is .Tar || kind is .Gzip || kind is .Zstd {
+        if opts.nest >= ARC_MAX_NEST {
+            out.push_str("note: nested archive depth limit reached\n")
+            hex_preview(head, mut out)
+            return
+        }
+    }
+    if looks_binary(head) && !kind.is_textish() {
+        out.push_str("decompressed preview:\n")
+        hex_preview(head, mut out)
+        if pump.hit_budget || !pump.out_eof {
+            out.push_str("note: preview stopped at the decompressed-bytes budget\n")
+        }
+        return
+    }
+    let nested = Options { nest: opts.nest + 1, plain: true, color: false, ..clone_archive_opts(opts) }
+    render_bytes(path, head, kind, nested, mut out)?
+    if pump.hit_budget || head.len() >= want {
+        out.push_str("note: showing decompressed head only\n")
+    }
+}
+
+priv fn clone_archive_opts(o: Options) -> Options {
+    Options {
+        lines: o.lines,
+        all: o.all,
+        width: o.width,
+        color: o.color,
+        sheet: o.sheet.clone(),
+        entry: "",
+        plain: o.plain,
+        preview: o.preview,
+        page: o.page,
+        pages: o.pages.clone(),
+        slide: o.slide,
+        notes: o.notes,
+        chapter: o.chapter,
+        depth: o.depth,
+        stream: o.stream,
+        table: o.table.clone(),
+        batch: o.batch,
+        nest: o.nest,
+    }
+}
+
+priv fn hex_preview(data: [u8], mut out: std.bytes.Bytes) {
+    let n = std.num.min(data.len(), 256)
+    let i: u64 = 0
+    while i < n {
+        let b = data[i]
+        let hi = b >> 4
+        let lo = b & 15
+        out.push_byte(arc_hex_digit(hi))
+        out.push_byte(arc_hex_digit(lo))
+        out.push_byte(' ')
+        i += 1
+        if i % 16 == 0 {
+            out.push_byte('\n')
+        }
+    }
+    if n % 16 != 0 {
+        out.push_byte('\n')
+    }
+}
+
+priv fn arc_hex_digit(n: u8) -> u8 {
+    if n < 10 {
+        '0' + n
+    } else {
+        'a' + (n - 10)
+    }
+}
+
+priv fn render_tar_pump(path: str, mut pump: ArcPump, kind: Kind, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if opts.nest >= ARC_MAX_NEST {
+        fail .Limit { path: path.clone(), detail: "nested archive depth limit reached" }
+    }
+    if !opts.entry.is_empty() {
+        tar_render_entry(path, mut pump, opts, mut out)?
+        return
+    }
+    let listing = tar_list(mut pump, arc_entry_cap(opts))?
+    if listing.entries.is_empty() && listing.truncated {
+        fail .Malformed { path: path.clone(), detail: "truncated tar archive" }
+    }
+    if !opts.plain {
+        if kind is .Tar {
+            let extra = ""
+            extra.push_u64(listing.entries.len())
+            extra.push(" entries")
+            header_line(mut out, path, .Tar, extra, opts.color)
+        }
+        out.push_str("format: tar\n")
+    }
+    let table = Table.new()
+    table.headers = ["type", "mode", "owner", "size", "mtime", "name", "link"]
+    for e in listing.entries {
+        let name = e.name.clone()
+        if e.unsafe_name {
+            name.push("  [unsafe path]")
+        }
+        table.rows.push([e.kind.clone(), e.mode.clone(), e.owner.clone(), human_size(e.size), tar_mtime_str(e.mtime), name, e.link.clone()])
+    }
+    render_table(table, 0, mut out)
+    if !opts.plain {
+        out.push_str("files: ")
+        out.push_str(push_u64_str(listing.files))
+        out.push_str("  dirs: ")
+        out.push_str(push_u64_str(listing.dirs))
+        out.push_str("  bytes: ")
+        out.push_str(push_u64_str(listing.bytes))
+        out.push_byte('\n')
+        if listing.capped {
+            out.push_str("note: listing stopped at the preview budget (pass --all)\n")
+        }
+        if listing.budget_hit {
+            out.push_str("note: stopped at the decompressed-bytes budget\n")
+        }
+        if listing.truncated {
+            out.push_str("note: tar archive is truncated\n")
+        }
+        for n in listing.notes {
+            out.push_str("note: ")
+            out.push_str(n)
+            out.push_byte('\n')
+        }
+        out.push_str("inspect an entry with --entry PATH\n")
+    }
+}
+
+priv fn tar_render_entry(path: str, mut pump: ArcPump, opts: Options, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let want = tar_find(mut pump, opts.entry, ARC_HEAD_BYTES)?
+    if !want.found {
+        fail .Missing { path: opts.entry.clone() }
+    }
+    if want.entry.kind == "dir" {
+        out.push_str("directory ")
+        out.push_str(want.entry.name)
+        out.push_byte('\n')
+        return
+    }
+    let inner_name = want.entry.name.clone()
+    let kind = detect(inner_name, want.data, false)
+    if kind.is_archive() && opts.nest + 1 >= ARC_MAX_NEST {
+        out.push_str("note: nested archive depth limit reached\n")
+        hex_preview(want.data, mut out)
+        return
+    }
+    let nested = Options { nest: opts.nest + 1, entry: "", ..clone_archive_opts(opts) }
+    render_bytes(inner_name, want.data, kind, nested, mut out)?
+}
+
+priv fn tar_mtime_str(mtime: u64) -> str {
+    let s = ""
+    s.push_u64(mtime)
+    s
+}
+

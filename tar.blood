@@ -1,0 +1,624 @@
+namespace drishti
+
+pub struct TarEntry {
+    pub name: str
+    pub kind: str
+    pub mode: str
+    pub owner: str
+    pub size: u64
+    pub mtime: u64
+    pub link: str
+    pub typeflag: u8
+    pub unsafe_name: bool
+    pub sparse: bool
+    pub unknown: bool
+}
+
+pub struct TarList {
+    pub entries: Vec<TarEntry>
+    pub files: u64
+    pub dirs: u64
+    pub bytes: u64
+    pub truncated: bool
+    pub capped: bool
+    pub budget_hit: bool
+    pub notes: Vec<str>
+}
+
+pub struct TarWant {
+    pub found: bool
+    pub entry: TarEntry
+    pub data: Vec<u8>
+}
+
+pub fn tar_list(mut pump: ArcPump, cap: u64) -> TarList needs { std.sys.Fs } fails { Error } {
+    let entries = Vec.new()
+    let notes = Vec.new()
+    let files: u64 = 0
+    let dirs: u64 = 0
+    let bytes: u64 = 0
+    let zeros: u64 = 0
+    let gnu_name = ""
+    let gnu_link = ""
+    let pax_path = ""
+    let pax_link = ""
+    let pax_size: u64 = 0
+    let pax_size_set = false
+    let truncated = false
+    let capped = false
+    while entries.len() < ARC_MAX_ENTRIES {
+        let hdr = arc_take(mut pump, TAR_BLOCK)?
+        if hdr.len() < TAR_BLOCK {
+            if hdr.is_empty() && zeros > 0 {
+                break
+            }
+            if hdr.is_empty() && entries.is_empty() && pump.hit_budget {
+                break
+            }
+            if !hdr.is_empty() {
+                truncated = true
+            } else {
+                if !entries.is_empty() {
+                    truncated = true
+                }
+            }
+            break
+        }
+        if tar_block_zero(hdr) {
+            zeros += 1
+            if zeros >= 2 {
+                break
+            }
+            continue
+        }
+        zeros = 0
+        if !tar_checksum_ok(hdr) {
+            fail .Malformed { path: pump.path.clone(), detail: "tar header checksum mismatch" }
+        }
+        let raw_name = tar_full_name(hdr)
+        let typeflag = hdr[156]
+        let size = tar_number(pump.path, hdr, 124, 12)?
+        let payload_size = if pax_size_set { pax_size } else { size }
+        if payload_size > TAR_MAX_SIZE {
+            fail .Limit { path: pump.path.clone(), detail: "tar entry size exceeds the safety cap" }
+        }
+        if typeflag == 'L' || typeflag == 'K' || typeflag == 'x' || typeflag == 'g' || typeflag == 'X' {
+            let body = tar_read_payload(mut pump, payload_size)?
+            if typeflag == 'L' {
+                gnu_name = tar_cstr(body)
+            } else {
+                if typeflag == 'K' {
+                    gnu_link = tar_cstr(body)
+                } else {
+                    let parsed = tar_parse_pax(body)
+                    if !parsed.0.is_empty() {
+                        pax_path = parsed.0
+                    }
+                    if !parsed.1.is_empty() {
+                        pax_link = parsed.1
+                    }
+                    if parsed.2 {
+                        pax_size = parsed.3
+                        pax_size_set = true
+                    }
+                    if parsed.4 {
+                        notes.push("PAX sparse map noted")
+                    }
+                }
+            }
+            continue
+        }
+        let name = if !pax_path.is_empty() {
+            pax_path.clone()
+        } else {
+            if !gnu_name.is_empty() {
+                gnu_name.clone()
+            } else {
+                raw_name
+            }
+        }
+        let link = if !pax_link.is_empty() {
+            pax_link.clone()
+        } else {
+            if !gnu_link.is_empty() {
+                gnu_link.clone()
+            } else {
+                tar_cstr_at(hdr, 157, 100)
+            }
+        }
+        gnu_name = ""
+        gnu_link = ""
+        pax_path = ""
+        pax_link = ""
+        pax_size_set = false
+        let kind = tar_type_name(typeflag)
+        let sparse = typeflag == 'S' || kind == "sparse"
+        let unknown = kind == "unknown"
+        if sparse {
+            notes.push("sparse entry noted")
+        }
+        if unknown {
+            notes.push("unknown tar type noted")
+        }
+        let mode = tar_mode_str(hdr)
+        let owner = tar_owner(hdr)
+        let mtime = tar_number(pump.path, hdr, 136, 12)?
+        let unsafe_name = path_is_unsafe(name)
+        if unsafe_name {
+            notes.push("path traversal name displayed only")
+        }
+        entries.push(TarEntry {
+            name: tar_clip_name(name),
+            kind,
+            mode,
+            owner,
+            size: payload_size,
+            mtime,
+            link,
+            typeflag,
+            unsafe_name,
+            sparse,
+            unknown,
+        })
+        if typeflag == '5' || name.ends_with("/") {
+            dirs += 1
+        } else {
+            files += 1
+            bytes += payload_size
+        }
+        tar_skip_payload(mut pump, payload_size)?
+        if cap > 0 && entries.len() >= cap {
+            capped = true
+            break
+        }
+        if pump.hit_budget {
+            capped = true
+            break
+        }
+    }
+    if pump.hit_budget {
+        capped = true
+    }
+    TarList { entries, files, dirs, bytes, truncated, capped, budget_hit: pump.hit_budget, notes }
+}
+
+pub fn tar_find(mut pump: ArcPump, want: str, max_bytes: u64) -> TarWant needs { std.sys.Fs } fails { Error } {
+    let zeros: u64 = 0
+    let gnu_name = ""
+    let gnu_link = ""
+    let pax_path = ""
+    let pax_link = ""
+    let pax_size: u64 = 0
+    let pax_size_set = false
+    let seen: u64 = 0
+    let empty = TarEntry { name: "", kind: "", mode: "", owner: "", size: 0, mtime: 0, link: "", typeflag: 0, unsafe_name: false, sparse: false, unknown: false }
+    while seen < ARC_MAX_ENTRIES {
+        let hdr = arc_take(mut pump, TAR_BLOCK)?
+        if hdr.len() < TAR_BLOCK {
+            break
+        }
+        if tar_block_zero(hdr) {
+            zeros += 1
+            if zeros >= 2 {
+                break
+            }
+            continue
+        }
+        zeros = 0
+        if !tar_checksum_ok(hdr) {
+            fail .Malformed { path: pump.path.clone(), detail: "tar header checksum mismatch" }
+        }
+        let raw_name = tar_full_name(hdr)
+        let typeflag = hdr[156]
+        let size = tar_number(pump.path, hdr, 124, 12)?
+        let payload_size = if pax_size_set { pax_size } else { size }
+        if payload_size > TAR_MAX_SIZE {
+            fail .Limit { path: pump.path.clone(), detail: "tar entry size exceeds the safety cap" }
+        }
+        if typeflag == 'L' || typeflag == 'K' || typeflag == 'x' || typeflag == 'g' || typeflag == 'X' {
+            let body = tar_read_payload(mut pump, payload_size)?
+            if typeflag == 'L' {
+                gnu_name = tar_cstr(body)
+            } else {
+                if typeflag == 'K' {
+                    gnu_link = tar_cstr(body)
+                } else {
+                    let parsed = tar_parse_pax(body)
+                    if !parsed.0.is_empty() {
+                        pax_path = parsed.0
+                    }
+                    if !parsed.1.is_empty() {
+                        pax_link = parsed.1
+                    }
+                    if parsed.2 {
+                        pax_size = parsed.3
+                        pax_size_set = true
+                    }
+                }
+            }
+            continue
+        }
+        let name = if !pax_path.is_empty() {
+            pax_path.clone()
+        } else {
+            if !gnu_name.is_empty() {
+                gnu_name.clone()
+            } else {
+                raw_name
+            }
+        }
+        let link = if !pax_link.is_empty() {
+            pax_link.clone()
+        } else {
+            if !gnu_link.is_empty() {
+                gnu_link.clone()
+            } else {
+                tar_cstr_at(hdr, 157, 100)
+            }
+        }
+        gnu_name = ""
+        gnu_link = ""
+        pax_path = ""
+        pax_link = ""
+        pax_size_set = false
+        seen += 1
+        let mtime = tar_number(pump.path, hdr, 136, 12)?
+        let entry = TarEntry {
+            name: tar_clip_name(name),
+            kind: tar_type_name(typeflag),
+            mode: tar_mode_str(hdr),
+            owner: tar_owner(hdr),
+            size: payload_size,
+            mtime,
+            link,
+            typeflag,
+            unsafe_name: path_is_unsafe(name),
+            sparse: typeflag == 'S',
+            unknown: tar_type_name(typeflag) == "unknown",
+        }
+        if tar_name_match(entry.name, want) {
+            let take = std.num.min(payload_size, max_bytes)
+            let data = tar_read_exact(mut pump, take)?
+            if payload_size > take {
+                tar_skip_payload_rest(mut pump, payload_size, take)?
+            } else {
+                let pad = tar_pad(payload_size)
+                if pad > 0 {
+                    arc_skip(mut pump, pad)?
+                }
+            }
+            return TarWant { found: true, entry, data }
+        }
+        tar_skip_payload(mut pump, payload_size)?
+        if pump.hit_budget {
+            break
+        }
+    }
+    TarWant { found: false, entry: empty, data: [] }
+}
+
+priv fn tar_name_match(name: str, want: str) -> bool {
+    if name == want {
+        return true
+    }
+    if name.ends_with("/") {
+        let trimmed = name[0..(name.len() - 1)]
+        if trimmed == want {
+            return true
+        }
+    }
+    let dotted = "./"
+    dotted.push(want)
+    name == dotted
+}
+
+priv fn tar_read_payload(mut pump: ArcPump, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if size > ARC_NAME_CAP * 16 {
+        fail .Limit { path: pump.path.clone(), detail: "tar metadata payload exceeds the name cap" }
+    }
+    let body = tar_read_exact(mut pump, size)?
+    let pad = tar_pad(size)
+    if pad > 0 {
+        arc_skip(mut pump, pad)?
+    }
+    body
+}
+
+priv fn tar_read_exact(mut pump: ArcPump, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let out = Vec.new()
+    let left = size
+    while left > 0 {
+        let chunk = arc_take(mut pump, std.num.min(left, ARC_CHUNK))?
+        if chunk.is_empty() {
+            if pump.hit_budget {
+                return out
+            }
+            fail .Malformed { path: pump.path.clone(), detail: "truncated tar payload" }
+        }
+        for b in chunk {
+            out.push(b)
+        }
+        left -= chunk.len()
+    }
+    out
+}
+
+priv fn tar_skip_payload(mut pump: ArcPump, size: u64) needs { std.sys.Fs } fails { Error } {
+    let total = size + tar_pad(size)
+    if pump.codec == 0 {
+        let held = if pump.pending.len() > pump.pend_at { pump.pending.len() - pump.pend_at } else { 0 }
+        let logical = if pump.in_at >= held { pump.in_at - held } else { 0 }
+        let next = logical + total
+        if next > pump.size {
+            fail .Malformed { path: pump.path.clone(), detail: "truncated tar payload" }
+        }
+        pump.in_at = next
+        pump.pending.clear()
+        pump.pend_at = 0
+        pump.produced = next
+        return
+    }
+    if total > 0 {
+        arc_skip(mut pump, total)?
+    }
+    if pump.hit_budget {
+        return
+    }
+}
+
+priv fn tar_skip_payload_rest(mut pump: ArcPump, size: u64, taken: u64) needs { std.sys.Fs } fails { Error } {
+    let rest = size - taken
+    if rest > 0 {
+        arc_skip(mut pump, rest)?
+    }
+    let pad = tar_pad(size)
+    if pad > 0 {
+        arc_skip(mut pump, pad)?
+    }
+}
+
+priv fn tar_block_zero(hdr: [u8]) -> bool {
+    for b in hdr {
+        if b != 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tar_checksum_ok(hdr: [u8]) -> bool {
+    if hdr.len() < TAR_BLOCK {
+        return false
+    }
+    let stored = tar_octal_loose(hdr, 148, 8)
+    let sum: u64 = 0
+    for i in 0..TAR_BLOCK {
+        if i >= 148 && i < 156 {
+            sum += 32
+        } else {
+            sum += hdr[i].to_u64()
+        }
+    }
+    stored == sum
+}
+
+priv fn tar_full_name(hdr: [u8]) -> str {
+    let name = tar_cstr_at(hdr, 0, 100)
+    if bytes_eq_at(hdr, 257, b"ustar") {
+        let prefix = tar_cstr_at(hdr, 345, 155)
+        if !prefix.is_empty() {
+            let full = prefix.clone()
+            full.push("/")
+            full.push(name)
+            return full
+        }
+    }
+    name
+}
+
+priv fn tar_cstr_at(data: [u8], at: u64, n: u64) -> str {
+    if at >= data.len() {
+        return ""
+    }
+    let end = std.num.min(data.len(), at + n)
+    let stop = at
+    while stop < end && data[stop] != 0 {
+        stop += 1
+    }
+    lossy(data[at..stop])
+}
+
+priv fn tar_cstr(data: [u8]) -> str {
+    tar_cstr_at(data, 0, data.len())
+}
+
+priv fn tar_clip_name(name: str) -> str {
+    if name.len() <= ARC_NAME_CAP {
+        name.clone()
+    } else {
+        name[0..ARC_NAME_CAP].clone()
+    }
+}
+
+pub fn tar_number(path: str, hdr: [u8], at: u64, n: u64) -> u64 fails { Error } {
+    if at + n > hdr.len() {
+        fail .Malformed { path: path.clone(), detail: "truncated tar numeric field" }
+    }
+    if (hdr[at] & 0x80) != 0 {
+        if (hdr[at] & 0x40) != 0 {
+            fail .Malformed { path: path.clone(), detail: "negative tar size" }
+        }
+        let v: u64 = (hdr[at] & 0x7f).to_u64()
+        for i in 1..n {
+            v = (v << 8) | hdr[at + i].to_u64()
+        }
+        return v
+    }
+    tar_octal_field(path, hdr, at, n)?
+}
+
+priv fn tar_octal_field(path: str, hdr: [u8], at: u64, n: u64) -> u64 fails { Error } {
+    let v: u64 = 0
+    let seen = false
+    for i in 0..n {
+        let b = hdr[at + i]
+        if b == 0 || b == ' ' {
+            if seen {
+                continue
+            }
+            continue
+        }
+        if b < '0' || b > '7' {
+            fail .Malformed { path: path.clone(), detail: "invalid tar octal field" }
+        }
+        seen = true
+        if v > (std.u64.MAX >> 3) {
+            fail .Limit { path: path.clone(), detail: "tar numeric field overflow" }
+        }
+        v = (v << 3) | (b - '0').to_u64()
+    }
+    v
+}
+
+priv fn tar_octal_loose(hdr: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n {
+        let b = hdr[at + i]
+        if b < '0' || b > '7' {
+            continue
+        }
+        v = (v << 3) | (b - '0').to_u64()
+    }
+    v
+}
+
+priv fn tar_mode_str(hdr: [u8]) -> str {
+    let mode = tar_octal_loose(hdr, 100, 8)
+    let out = std.bytes.Bytes.new()
+    let v = mode
+    let width: u64 = 1
+    let t = v
+    while t >= 8 {
+        t = t / 8
+        width += 1
+    }
+    if width < 4 {
+        width = 4
+    }
+    let i = width
+    while i > 0 {
+        i -= 1
+        let shift = i
+        let digit = (v / tar_pow8(shift)) % 8
+        let ch: u8 = '0' + digit.to_u8()
+        out.push_byte(ch)
+    }
+    out.to_str() ?? "0000"
+}
+
+priv fn tar_pow8(n: u64) -> u64 {
+    let v: u64 = 1
+    let i: u64 = 0
+    while i < n {
+        v = v * 8
+        i += 1
+    }
+    v
+}
+
+priv fn tar_owner(hdr: [u8]) -> str {
+    let uname = tar_cstr_at(hdr, 265, 32)
+    if !uname.is_empty() {
+        return uname
+    }
+    let uid = tar_octal_loose(hdr, 108, 8)
+    let s = ""
+    s.push_u64(uid)
+    s
+}
+
+priv fn tar_type_name(flag: u8) -> str {
+    match flag {
+        0 => "file",
+        '0' => "file",
+        '1' => "hardlink",
+        '2' => "symlink",
+        '3' => "char",
+        '4' => "block",
+        '5' => "dir",
+        '6' => "fifo",
+        '7' => "contiguous",
+        'S' => "sparse",
+        'D' => "dumpdir",
+        _ => "unknown",
+    }
+}
+
+priv fn tar_parse_pax(body: [u8]) -> (str, str, bool, u64, bool) {
+    let path = ""
+    let link = ""
+    let size_set = false
+    let size: u64 = 0
+    let sparse = false
+    let i: u64 = 0
+    while i < body.len() {
+        let start = i
+        while i < body.len() && body[i] != ' ' {
+            i += 1
+        }
+        if i >= body.len() {
+            break
+        }
+        let len = tar_parse_dec(body[start..i])
+        if len == 0 || start + len > body.len() {
+            break
+        }
+        i += 1
+        let rec_end = start + len
+        let eq = i
+        while eq < rec_end && body[eq] != '=' {
+            eq += 1
+        }
+        if eq < rec_end {
+            let key = lossy(body[i..eq])
+            let val_end = rec_end
+            if val_end > eq + 1 && body[val_end - 1] == '\n' {
+                val_end -= 1
+            }
+            let val = lossy(body[(eq + 1)..val_end])
+            if key == "path" {
+                path = val
+            } else {
+                if key == "linkpath" {
+                    link = val
+                } else {
+                    if key == "size" {
+                        size = tar_parse_dec_str(val)
+                        size_set = true
+                    } else {
+                        if key.starts_with("GNU.sparse") {
+                            sparse = true
+                        }
+                    }
+                }
+            }
+        }
+        i = start + len
+    }
+    (path, link, size_set, size, sparse)
+}
+
+priv fn tar_parse_dec(data: [u8]) -> u64 {
+    let v: u64 = 0
+    for b in data {
+        if b < '0' || b > '9' {
+            return 0
+        }
+        v = v * 10 + (b - '0').to_u64()
+    }
+    v
+}
+
+priv fn tar_parse_dec_str(s: str) -> u64 {
+    tar_parse_dec(std.bytes.of_str(s))
+}

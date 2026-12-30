@@ -173,14 +173,13 @@ test "parquet viewer shows metadata schema snappy dictionary and plain rows" {
     }
 }
 
-test "unsupported parquet codec still shows metadata and a note" {
+test "zstd parquet pages decode through the wave 10 zstd path" {
     provide { std.sys.Host } {
         let text = render_wave5("fixtures/sample_zstd.parquet", Options { color: false, all: true, ..Options.defaults() })?
         assert text.contains("[parquet]")
         assert text.contains("ZSTD")
         assert text.contains("schema:")
-        assert text.contains("unsupported codec")
-        assert text.contains("row preview skipped") || text.contains("note:")
+        assert text.contains("Ada")
     }
 }
 

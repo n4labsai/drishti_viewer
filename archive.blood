@@ -1,0 +1,545 @@
+namespace drishti
+
+pub const ARC_MAX_NEST: u64 = 4
+pub const ARC_MAX_ENTRIES: u64 = 200_000
+pub const ARC_PREVIEW_BYTES: u64 = 33_554_432
+pub const ARC_ALL_BYTES: u64 = 1_073_741_824
+pub const ARC_HEAD_BYTES: u64 = 65_536
+pub const ARC_CHUNK: u64 = 65_536
+pub const ARC_NAME_CAP: u64 = 4096
+pub const TAR_BLOCK: u64 = 512
+pub const TAR_MAX_SIZE: u64 = 1_099_511_627_776
+
+pub struct GzipHead {
+    pub ok: bool
+    pub method: u8
+    pub flags: u8
+    pub mtime: u64
+    pub os: u8
+    pub extra_len: u64
+    pub name: str
+    pub comment: str
+    pub header_len: u64
+    pub truncated: bool
+}
+
+@derive(Copy)
+pub struct ZstdFrame {
+    pub skippable: bool
+    pub window: u64
+    pub content_size: u64
+    pub has_content_size: bool
+    pub dict_id: u32
+    pub checksum: bool
+    pub header_len: u64
+    pub skip_len: u64
+}
+
+pub struct ArcPump {
+    pub path: str
+    pub mem: Vec<u8>
+    pub size: u64
+    pub use_mem: bool
+    pub codec: u64
+    pub in_at: u64
+    pub produced: u64
+    pub budget: u64
+    pub pending: Vec<u8>
+    pub pend_at: u64
+    pub zin: Vec<u8>
+    pub zin_at: u64
+    pub in_eof: bool
+    pub out_eof: bool
+    pub hit_budget: bool
+    pub gz: std.compress.gzip.Decoder
+    pub zs: std.compress.zstd.Decoder
+}
+
+pub fn arc_budget(opts: Options) -> u64 {
+    if opts.all {
+        ARC_ALL_BYTES
+    } else {
+        ARC_PREVIEW_BYTES
+    }
+}
+
+pub fn arc_entry_cap(opts: Options) -> u64 {
+    if opts.all {
+        ARC_MAX_ENTRIES
+    } else {
+        if opts.lines == 0 {
+            200
+        } else {
+            opts.lines
+        }
+    }
+}
+
+pub fn arc_pump_path(path: str, codec: u64, budget: u64) -> ArcPump needs { std.sys.Fs } fails { Error } {
+    let st = stat_path(path)?
+    arc_pump_make(path, [], st.len, false, codec, budget)
+}
+
+pub fn arc_pump_bytes(path: str, data: [u8], codec: u64, budget: u64) -> ArcPump {
+    arc_pump_make(path, arc_copy(data), data.len(), true, codec, budget)
+}
+
+priv fn arc_pump_make(path: str, move mem: Vec<u8>, size: u64, use_mem: bool, codec: u64, budget: u64) -> ArcPump {
+    let max_out = ARC_ALL_BYTES
+    ArcPump {
+        path: path.clone(),
+        mem,
+        size,
+        use_mem,
+        codec,
+        in_at: 0,
+        produced: 0,
+        budget,
+        pending: [],
+        pend_at: 0,
+        zin: [],
+        zin_at: 0,
+        in_eof: false,
+        out_eof: false,
+        hit_budget: false,
+        gz: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out }),
+        zs: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out, max_window: std.compress.zstd.MAX_DECODE_WINDOW, reject_large_window: false }),
+    }
+}
+
+pub fn arc_copy(data: [u8]) -> Vec<u8> {
+    let mem = Vec.with_capacity(data.len())
+    for b in data {
+        mem.push(b)
+    }
+    mem
+}
+
+pub fn arc_read_raw(pump: ArcPump, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if n == 0 {
+        return []
+    }
+    if pump.use_mem {
+        return arc_slice(pump.mem, at, n)
+    }
+    read_span(pump.path, at, n)?
+}
+
+priv fn arc_slice(data: [u8], at: u64, n: u64) -> Vec<u8> {
+    let out = Vec.new()
+    if at >= data.len() {
+        return out
+    }
+    let end = std.num.min(data.len(), at + n)
+    for i in at..end {
+        out.push(data[i])
+    }
+    out
+}
+
+pub fn arc_fill(mut pump: ArcPump, want: u64) needs { std.sys.Fs } fails { Error } {
+    while pump.pend_at + want > pump.pending.len() && !pump.out_eof && !pump.hit_budget {
+        arc_pump_more(mut pump)?
+    }
+}
+
+priv fn arc_pump_more(mut pump: ArcPump) needs { std.sys.Fs } fails { Error } {
+    if pump.codec == 0 {
+        if pump.in_at >= pump.size {
+            pump.in_eof = true
+            pump.out_eof = true
+            return
+        }
+        let n = std.num.min(ARC_CHUNK, pump.size - pump.in_at)
+        let chunk = arc_read_raw(pump, pump.in_at, n)?
+        if chunk.is_empty() {
+            pump.in_eof = true
+            pump.out_eof = true
+            return
+        }
+        pump.in_at += chunk.len()
+        for b in chunk {
+            pump.pending.push(b)
+        }
+        pump.produced += chunk.len()
+        if pump.budget > 0 && pump.produced >= pump.budget {
+            pump.hit_budget = true
+        }
+        return
+    }
+    if pump.produced >= pump.budget && pump.budget > 0 {
+        pump.hit_budget = true
+        return
+    }
+    let room = if pump.budget > pump.produced { pump.budget - pump.produced } else { 0 }
+    if room == 0 {
+        pump.hit_budget = true
+        return
+    }
+    let step = std.num.min(ARC_CHUNK, room)
+    let out = Vec.new()
+    if pump.codec == 1 {
+        arc_gz_step(mut pump, step, mut out)?
+    } else {
+        arc_zs_step(mut pump, step, mut out)?
+    }
+    if out.is_empty() && pump.in_eof {
+        pump.out_eof = true
+        return
+    }
+    for b in out {
+        pump.pending.push(b)
+    }
+    pump.produced += out.len()
+    if pump.budget > 0 && pump.produced >= pump.budget {
+        pump.hit_budget = true
+    }
+}
+
+priv fn arc_gz_step(mut pump: ArcPump, step: u64, mut out: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    if pump.pending.len() > pump.pend_at + 262_144 {
+        arc_compact(mut pump)
+    }
+    if !pump.in_eof {
+        let chunk = arc_next_input(mut pump)?
+        try {
+            let _ = std.compress.gzip.Decoder.push_bounded(mut pump.gz, chunk, step, mut out)?
+        } catch {
+            std.compress.gzip.Error.OutputTooLarge => {
+                pump.hit_budget = true
+            },
+            std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt | std.compress.gzip.Error.Truncated | std.compress.gzip.Error.ChecksumMismatch => {
+                fail .Malformed { path: pump.path.clone(), detail: "gzip stream could not be inflated" }
+            }
+        }
+    }
+    if out.len() < step {
+        try {
+            let _ = std.compress.gzip.Decoder.push_bounded(mut pump.gz, b"", step - out.len(), mut out)?
+        } catch {
+            std.compress.gzip.Error.OutputTooLarge => {
+                pump.hit_budget = true
+            },
+            std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt | std.compress.gzip.Error.Truncated | std.compress.gzip.Error.ChecksumMismatch => {
+                fail .Malformed { path: pump.path.clone(), detail: "gzip stream could not be inflated" }
+            }
+        }
+    }
+    if pump.in_eof && out.is_empty() {
+        try {
+            let _ = std.compress.gzip.Decoder.finish_bounded(mut pump.gz, step, mut out)?
+        } catch {
+            std.compress.gzip.Error.OutputTooLarge => {
+                pump.hit_budget = true
+            },
+            std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt | std.compress.gzip.Error.Truncated | std.compress.gzip.Error.ChecksumMismatch => {
+                if pump.produced == 0 && out.is_empty() {
+                    fail .Malformed { path: pump.path.clone(), detail: "gzip stream could not be inflated" }
+                }
+            }
+        }
+        if out.is_empty() {
+            pump.out_eof = true
+        }
+    }
+}
+
+priv fn arc_zs_fail(path: str) -> Error {
+    .Malformed { path: path.clone(), detail: "zstd stream could not be decoded" }
+}
+
+priv fn arc_zs_step(mut pump: ArcPump, step: u64, mut out: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    let guard: u64 = 0
+    while out.len() < step && guard < 10_000 {
+        guard += 1
+        if pump.zin_at >= pump.zin.len() {
+            pump.zin = []
+            pump.zin_at = 0
+            if !pump.in_eof {
+                pump.zin = arc_next_input(mut pump)?
+            }
+        }
+        if pump.zin_at >= pump.zin.len() {
+            let produced = 0
+            try {
+                let step_out = std.compress.zstd.Decoder.push_bounded(mut pump.zs, b"", step - out.len(), mut out)?
+                produced = step_out.1
+            } catch {
+                std.compress.zstd.Error.OutputTooLarge => {
+                    pump.hit_budget = true
+                },
+                std.compress.zstd.Error.BadMagic | std.compress.zstd.Error.Corrupt | std.compress.zstd.Error.Truncated | std.compress.zstd.Error.ChecksumMismatch | std.compress.zstd.Error.WindowTooLarge | std.compress.zstd.Error.DictMismatch | std.compress.zstd.Error.UnsupportedDict => {
+                    fail arc_zs_fail(pump.path)
+                }
+            }
+            if produced == 0 {
+                if pump.in_eof {
+                    pump.out_eof = true
+                }
+                break
+            }
+            continue
+        }
+        let slice = Vec.new()
+        for i in pump.zin_at..pump.zin.len() {
+            slice.push(pump.zin[i])
+        }
+        let consumed: u64 = 0
+        try {
+            let step_out = std.compress.zstd.Decoder.push_bounded(mut pump.zs, slice, step - out.len(), mut out)?
+            consumed = step_out.0
+        } catch {
+            std.compress.zstd.Error.OutputTooLarge => {
+                pump.hit_budget = true
+            },
+            std.compress.zstd.Error.BadMagic | std.compress.zstd.Error.Corrupt | std.compress.zstd.Error.Truncated | std.compress.zstd.Error.ChecksumMismatch | std.compress.zstd.Error.WindowTooLarge | std.compress.zstd.Error.DictMismatch | std.compress.zstd.Error.UnsupportedDict => {
+                fail arc_zs_fail(pump.path)
+            }
+        }
+        if consumed == 0 && out.len() < step {
+            let produced = 0
+            try {
+                let step_out = std.compress.zstd.Decoder.push_bounded(mut pump.zs, b"", step - out.len(), mut out)?
+                produced = step_out.1
+            } catch {
+                std.compress.zstd.Error.OutputTooLarge => {
+                    pump.hit_budget = true
+                },
+                std.compress.zstd.Error.BadMagic | std.compress.zstd.Error.Corrupt | std.compress.zstd.Error.Truncated | std.compress.zstd.Error.ChecksumMismatch | std.compress.zstd.Error.WindowTooLarge | std.compress.zstd.Error.DictMismatch | std.compress.zstd.Error.UnsupportedDict => {
+                    fail arc_zs_fail(pump.path)
+                }
+            }
+            if produced == 0 {
+                break
+            }
+        } else {
+            pump.zin_at += consumed
+        }
+    }
+    if pump.in_eof && pump.zin_at >= pump.zin.len() && out.is_empty() {
+        pump.out_eof = true
+    }
+}
+
+priv fn arc_next_input(mut pump: ArcPump) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if pump.in_at >= pump.size {
+        pump.in_eof = true
+        return []
+    }
+    let n = std.num.min(ARC_CHUNK, pump.size - pump.in_at)
+    let chunk = arc_read_raw(pump, pump.in_at, n)?
+    if chunk.is_empty() {
+        pump.in_eof = true
+        return []
+    }
+    pump.in_at += chunk.len()
+    if pump.in_at >= pump.size {
+        pump.in_eof = true
+    }
+    chunk
+}
+
+priv fn arc_compact(mut pump: ArcPump) {
+    if pump.pend_at == 0 {
+        return
+    }
+    let next = Vec.new()
+    for i in pump.pend_at..pump.pending.len() {
+        next.push(pump.pending[i])
+    }
+    pump.pending = next
+    pump.pend_at = 0
+}
+
+pub fn arc_take(mut pump: ArcPump, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    arc_fill(mut pump, n)?
+    let out = Vec.new()
+    let avail = if pump.pending.len() > pump.pend_at { pump.pending.len() - pump.pend_at } else { 0 }
+    let got = std.num.min(n, avail)
+    for i in 0..got {
+        out.push(pump.pending[pump.pend_at + i])
+    }
+    pump.pend_at += got
+    if pump.pend_at > 0 && pump.pend_at == pump.pending.len() {
+        pump.pending.clear()
+        pump.pend_at = 0
+    }
+    out
+}
+
+pub fn arc_skip(mut pump: ArcPump, n: u64) needs { std.sys.Fs } fails { Error } {
+    let left = n
+    while left > 0 {
+        let want = std.num.min(left, ARC_CHUNK)
+        let got = arc_take(mut pump, want)?
+        if got.is_empty() {
+            if pump.hit_budget {
+                return
+            }
+            fail .Malformed { path: pump.path.clone(), detail: "truncated archive payload" }
+        }
+        left -= got.len()
+        if pump.hit_budget {
+            return
+        }
+    }
+}
+
+pub fn gzip_parse_head(data: [u8]) -> GzipHead {
+    let empty = GzipHead { ok: false, method: 0, flags: 0, mtime: 0, os: 0, extra_len: 0, name: "", comment: "", header_len: 0, truncated: true }
+    if data.len() < 10 || data[0] != 0x1f || data[1] != 0x8b {
+        return empty
+    }
+    let flags = data[3]
+    let mtime = data[4].to_u64() | (data[5].to_u64() << 8) | (data[6].to_u64() << 16) | (data[7].to_u64() << 24)
+    let i: u64 = 10
+    let extra_len: u64 = 0
+    if (flags & 4) != 0 {
+        if i + 2 > data.len() {
+            empty.truncated = true
+            empty.ok = true
+            empty.method = data[2]
+            empty.flags = flags
+            empty.mtime = mtime
+            empty.os = data[9]
+            return empty
+        }
+        extra_len = data[i].to_u64() | (data[i + 1].to_u64() << 8)
+        i += 2 + extra_len
+        if i > data.len() {
+            empty.truncated = true
+            empty.ok = true
+            empty.method = data[2]
+            empty.flags = flags
+            empty.mtime = mtime
+            empty.os = data[9]
+            empty.extra_len = extra_len
+            return empty
+        }
+    }
+    let name = ""
+    if (flags & 8) != 0 {
+        let start = i
+        while i < data.len() && data[i] != 0 {
+            i += 1
+        }
+        name = lossy(data[start..i])
+        if i >= data.len() {
+            return GzipHead { ok: true, method: data[2], flags, mtime, os: data[9], extra_len, name, comment: "", header_len: i, truncated: true }
+        }
+        i += 1
+    }
+    let comment = ""
+    if (flags & 16) != 0 {
+        let start = i
+        while i < data.len() && data[i] != 0 {
+            i += 1
+        }
+        comment = lossy(data[start..i])
+        if i >= data.len() {
+            return GzipHead { ok: true, method: data[2], flags, mtime, os: data[9], extra_len, name, comment, header_len: i, truncated: true }
+        }
+        i += 1
+    }
+    if (flags & 2) != 0 {
+        i += 2
+    }
+    GzipHead { ok: true, method: data[2], flags, mtime, os: data[9], extra_len, name, comment, header_len: i, truncated: i > data.len() }
+}
+
+pub fn gzip_os_name(os: u8) -> str {
+    match os {
+        0 => "FAT",
+        1 => "Amiga",
+        2 => "VMS",
+        3 => "Unix",
+        4 => "VM/CMS",
+        5 => "Atari",
+        6 => "HPFS",
+        7 => "Macintosh",
+        8 => "Z-System",
+        9 => "CP/M",
+        10 => "TOPS-20",
+        11 => "NTFS",
+        12 => "QDOS",
+        13 => "Acorn",
+        255 => "unknown",
+        _ => "other",
+    }
+}
+
+pub fn gzip_isize_tail(data: [u8]) -> u64 {
+    if data.len() < 4 {
+        return 0
+    }
+    let n = data.len()
+    data[n - 4].to_u64() | (data[n - 3].to_u64() << 8) | (data[n - 2].to_u64() << 16) | (data[n - 1].to_u64() << 24)
+}
+
+pub fn zstd_walk_frames(data: [u8], cap: u64) -> Vec<ZstdFrame> {
+    let frames = Vec.new()
+    let i: u64 = 0
+    while i + 4 <= data.len() && frames.len() < cap {
+        let magic = data[i].to_u64() | (data[i + 1].to_u64() << 8) | (data[i + 2].to_u64() << 16) | (data[i + 3].to_u64() << 24)
+        if std.compress.zstd.is_skippable_magic(magic) {
+            if i + 8 > data.len() {
+                break
+            }
+            let skip = data[i + 4].to_u64() | (data[i + 5].to_u64() << 8) | (data[i + 6].to_u64() << 16) | (data[i + 7].to_u64() << 24)
+            frames.push(ZstdFrame { skippable: true, window: 0, content_size: 0, has_content_size: false, dict_id: 0, checksum: false, header_len: 8, skip_len: skip })
+            i += 8 + skip
+            continue
+        }
+        if magic != 0xfd2fb528 {
+            break
+        }
+        let info = try {
+            std.compress.zstd.inspect_frame_header(data[i..data.len()])?
+        } catch {
+            std.compress.zstd.Error.BadMagic | std.compress.zstd.Error.Corrupt | std.compress.zstd.Error.Truncated | std.compress.zstd.Error.ChecksumMismatch | std.compress.zstd.Error.OutputTooLarge | std.compress.zstd.Error.WindowTooLarge | std.compress.zstd.Error.DictMismatch | std.compress.zstd.Error.UnsupportedDict => {
+                break
+            }
+        }
+        let has = info.content_size is .Some(_)
+        let csz = 0
+        if info.content_size is .Some(v) {
+            csz = v
+        }
+        frames.push(ZstdFrame { skippable: false, window: info.window, content_size: csz, has_content_size: has, dict_id: info.dict_id, checksum: info.has_checksum, header_len: info.header_len, skip_len: 0 })
+        let scanned = try {
+            std.compress.zstd.scan_frame(data[i..data.len()])?
+        } catch {
+            std.compress.zstd.Error.BadMagic | std.compress.zstd.Error.Corrupt | std.compress.zstd.Error.Truncated | std.compress.zstd.Error.ChecksumMismatch | std.compress.zstd.Error.OutputTooLarge | std.compress.zstd.Error.WindowTooLarge | std.compress.zstd.Error.DictMismatch | std.compress.zstd.Error.UnsupportedDict => {
+                break
+            }
+        }
+        if scanned.1 == 0 {
+            break
+        }
+        i += scanned.1
+    }
+    frames
+}
+
+pub fn looks_tar_bytes(data: [u8]) -> bool {
+    bytes_eq_at(data, 257, b"ustar")
+}
+
+pub fn tar_pad(size: u64) -> u64 {
+    let rem = size % TAR_BLOCK
+    if rem == 0 {
+        0
+    } else {
+        TAR_BLOCK - rem
+    }
+}
+
+pub fn path_is_unsafe(name: str) -> bool {
+    if name.starts_with("/") || name.starts_with("\\") {
+        return true
+    }
+    if name.contains("..") {
+        return true
+    }
+    false
+}

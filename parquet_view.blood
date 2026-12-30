@@ -636,7 +636,7 @@ priv fn thrift_bin(m: Map<i64, Tv>, k: i64) -> Vec<u8> {
 }
 
 priv fn pq_decode_column(src: PqSrc, meta: PqMeta, col: PqCol, cap: u64) -> Vec<str> needs { std.sys.Fs } fails { Error } {
-    if col.codec != 0 && col.codec != 1 && col.codec != 2 {
+    if col.codec != 0 && col.codec != 1 && col.codec != 2 && col.codec != 6 {
         let note = col.path.clone()
         note.push(" uses unsupported codec ")
         note.push(pq_codec_name(col.codec))
@@ -1142,7 +1142,21 @@ priv fn pq_decompress(path: str, payload: [u8], codec: i64, uncompressed: u64) -
     if codec == 2 {
         return pq_gunzip(path, payload, uncompressed)?
     }
+    if codec == 6 {
+        return pq_zstd(path, payload, uncompressed)?
+    }
     fail .Malformed { path: path.clone(), detail: "unsupported Parquet codec" }
+}
+
+priv fn pq_zstd(path: str, payload: [u8], uncompressed: u64) -> Vec<u8> fails { Error } {
+    let max_out = if uncompressed == 0 { PQ_MAX_PAGE } else { uncompressed + 16 }
+    try {
+        std.compress.zstd.decompress(payload, max_out)?
+    } catch {
+        std.compress.zstd.Error.BadMagic | std.compress.zstd.Error.Corrupt | std.compress.zstd.Error.Truncated | std.compress.zstd.Error.ChecksumMismatch | std.compress.zstd.Error.OutputTooLarge | std.compress.zstd.Error.WindowTooLarge | std.compress.zstd.Error.DictMismatch | std.compress.zstd.Error.UnsupportedDict => {
+            fail .Malformed { path: path.clone(), detail: "Parquet ZSTD page could not be decoded" }
+        }
+    }
 }
 
 priv fn pq_gunzip(path: str, payload: [u8], uncompressed: u64) -> Vec<u8> fails { Error } {
