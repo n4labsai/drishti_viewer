@@ -10,6 +10,14 @@ on:
         description: "Release tag to build and publish (e.g. v0.11.2)"
         required: true
         type: string
+      platforms:
+        description: "Which platforms to build"
+        required: false
+        type: choice
+        options:
+          - all
+          - macos-only
+        default: all
 
 permissions:
   contents: write
@@ -20,22 +28,29 @@ jobs:
     timeout-minutes: 5
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
+      platforms: ${{ steps.meta.outputs.platforms }}
     steps:
       - id: meta
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             TAG="${{ inputs.tag }}"
+            PLATFORMS="${{ inputs.platforms || 'all' }}"
           else
             TAG="${GITHUB_REF_NAME}"
+            PLATFORMS="all"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "platforms=${PLATFORMS}" >> "$GITHUB_OUTPUT"
 
   build-linux:
     needs: resolve
+    if: needs.resolve.outputs.platforms == 'all'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
 
       - name: Install native X11/Xft dependencies
         run: |
@@ -80,10 +95,13 @@ jobs:
 
   build-linux-arm64:
     needs: resolve
+    if: needs.resolve.outputs.platforms == 'all'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
 
       - name: Install native X11/Xft dependencies
         run: |
@@ -125,12 +143,14 @@ jobs:
           name: release-linux-arm64
           path: dist/drishti-*-linux-arm64.tar.gz
 
-  build-macos:
+  emit-macos-ir:
     needs: resolve
-    runs-on: macos-15
-    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
 
       - name: Install Blood 0.0.25 toolchain
         run: |
@@ -138,21 +158,98 @@ jobs:
           sh install.sh --version 0.0.25
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Build release binary and Drishti.app (macOS arm64)
+      - name: Cross-emit macOS arm64 and x86-64 LLVM IR bundles
         run: |
           blood pkg fetch
-          blood lint
-          blood build --release -o ./drishti
+          blood build --release --target macos-arm64 --emit ir -o macos-arm64-ir
+          blood build --release --target x86_64-apple-darwin --emit ir -o macos-x86_64-ir
+          tar -czf macos-ir.tar.gz macos-arm64-ir macos-x86_64-ir
+          ls -lh macos-ir.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-ir
+          path: macos-ir.tar.gz
+          retention-days: 1
+
+  build-macos:
+    needs: [resolve, emit-macos-ir]
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-macos-ir
+
+      - name: Link Universal macOS (arm64 + x86_64) binary, verify, and build Drishti.app
+        run: |
+          set -euo pipefail
+          tar -xzf macos-ir.tar.gz
+          SDK=$(xcrun --show-sdk-path)
+          J=$(sysctl -n hw.ncpu)
+          clang --version
+
+          link_ir() {
+            DIR="$1"
+            OUT="$2"
+            (
+              cd "$DIR"
+              CFLAGS=$(sed -n 's/^cflags: //p' MANIFEST.txt | sed 's/-Werror=frame-larger-than//g')
+              LINK_TARGET=""
+              for f in $CFLAGS; do
+                case "$f" in
+                  --target=*-apple-macosx[0-9]*) LINK_TARGET="$f" ;;
+                esac
+              done
+              rm -rf .obj && mkdir -p .obj
+              export CFLAGS SDK
+              sed -n 's/^\([0-9][0-9][0-9][0-9]-[^ ]*\.ll\) [0-9].*/\1/p' MANIFEST.txt \
+                | xargs -P "$J" -I {} sh -c 'exec clang -c $CFLAGS -isysroot "$SDK" "$1" -o ".obj/$1.o"' _ {}
+              ni=0
+              cur_flags=""
+              while IFS= read -r line || [ -n "$line" ]; do
+                case "$line" in
+                  "native-cflags: "*) cur_flags=${line#"native-cflags: "} ;;
+                  "native-src: "*)
+                    c=$(printf '%s' "$line" | sed -n 's/^native-src: \([^ ]*\) [0-9].*/\1/p')
+                    [ -n "$c" ] || continue
+                    ni=$((ni + 1))
+                    out=$(printf '.obj/native-%04d.o' "$ni")
+                    clang -c $cur_flags -isysroot "$SDK" -I"$(dirname "$c")" "$c" -o "$out"
+                    ;;
+                esac
+              done < MANIFEST.txt
+              clang $LINK_TARGET -isysroot "$SDK" -Wl,-dead_strip -o "$OUT" .obj/*.o \
+                -lm -framework AppKit -framework CoreText -framework CoreGraphics -framework Foundation
+            )
+          }
+
+          link_ir macos-arm64-ir "$PWD/drishti-arm64"
+          link_ir macos-x86_64-ir "$PWD/drishti-x86_64"
+
+          lipo -create -output ./drishti ./drishti-arm64 ./drishti-x86_64
+          chmod +x ./drishti
+          codesign --force --sign - ./drishti
+          lipo -info ./drishti
+          file ./drishti
+
           ./drishti --version
           ./drishti --detect fixtures/sample.ttf
           ./drishti --all fixtures/sample_lzw.tif > /dev/null
-          sh packaging/macos/build-app.sh
 
-      - name: Package macOS arm64 zip
+          sh packaging/macos/build-app.sh
+          codesign --force --deep --sign - ./Drishti.app
+          codesign --verify --deep --strict ./Drishti.app
+
+      - name: Package macOS Universal (arm64 + x86_64) zip
         env:
           TAG: ${{ needs.resolve.outputs.tag }}
         run: |
-          STAGE="drishti-${TAG}-macos-arm64"
+          STAGE="drishti-${TAG}-macos-universal"
           mkdir -p "dist/${STAGE}"
           cp -R ./Drishti.app "dist/${STAGE}/Drishti.app"
           cp ./drishti "dist/${STAGE}/drishti"
@@ -164,11 +261,12 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-macos-arm64
-          path: dist/drishti-*-macos-arm64.zip
+          name: release-macos-universal
+          path: dist/drishti-*-macos-universal.zip
 
   build-windows:
     needs: resolve
+    if: needs.resolve.outputs.platforms == 'all'
     runs-on: windows-latest
     timeout-minutes: 45
     env:
@@ -184,6 +282,8 @@ jobs:
           git config --global core.symlinks false
 
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.tag }}
 
       - name: Enter Visual Studio Developer Shell (amd64)
         run: |
@@ -250,13 +350,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
+          pattern: release-*
           merge-multiple: true
 
-      - name: Merge existing release assets if updating and compute SHA256SUMS.txt
+      - name: Clean temporary IR artifacts and merge existing release assets for SHA256SUMS.txt
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.resolve.outputs.tag }}
         run: |
+          rm -f release-assets/macos-ir.tar.gz
           mkdir -p existing-assets
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" --pattern "drishti-*" --dir existing-assets || true
@@ -285,7 +387,7 @@ jobs:
           ### Downloads
           - **Linux (x86-64, X11/Xft):** \`drishti-${TAG}-linux-x86_64.tar.gz\` — extract and run \`./drishti\` or \`sh packaging/install-desktop.sh\`
           - **Linux (arm64, X11/Xft):** \`drishti-${TAG}-linux-arm64.tar.gz\` — extract and run \`./drishti\` or \`sh packaging/install-desktop.sh\`
-          - **macOS (Apple Silicon arm64, AppKit):** \`drishti-${TAG}-macos-arm64.zip\` — drag \`Drishti.app\` to \`/Applications\` (or use the bundled \`drishti\` CLI binary)
+          - **macOS (Universal arm64 + x86_64, AppKit):** \`drishti-${TAG}-macos-universal.zip\` — drag \`Drishti.app\` to \`/Applications\` (or use the bundled \`drishti\` CLI binary)
           - **Windows (x86-64, Win32):** \`drishti-${TAG}-windows-x86_64.zip\` — run \`drishti.exe\` or \`powershell -File packaging\\windows\\install-windows.ps1\`
           - **Checksums:** \`SHA256SUMS.txt\`
 

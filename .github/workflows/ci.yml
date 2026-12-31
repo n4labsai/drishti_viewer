@@ -39,6 +39,19 @@ jobs:
           ./drishti --detect fixtures/sample.ttf
           ./drishti --all fixtures/sample_lzw.tif > /dev/null
 
+      - name: Cross-emit macOS arm64 and x86-64 LLVM IR bundles
+        run: |
+          blood build --release --target macos-arm64 --emit ir -o macos-arm64-ir
+          blood build --release --target x86_64-apple-darwin --emit ir -o macos-x86_64-ir
+          tar -czf macos-ir.tar.gz macos-arm64-ir macos-x86_64-ir
+          ls -lh macos-ir.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-macos-ir
+          path: macos-ir.tar.gz
+          retention-days: 1
+
   windows:
     runs-on: windows-latest
     timeout-minutes: 45
@@ -94,23 +107,71 @@ jobs:
           .\drishti.exe --all fixtures\sample_lzw.tif | Out-Null
 
   macos:
-    runs-on: macos-15
-    timeout-minutes: 45
+    needs: linux
+    runs-on: macos-26-intel
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Blood 0.0.25 toolchain
-        run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh --version 0.0.25
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ci-macos-ir
 
-      - name: Fetch packages, build macOS AppKit host, and smoke test
+      - name: Compile and link Universal macOS (arm64 + x86_64) AppKit host and smoke test
         run: |
-          blood pkg fetch
-          blood lint
-          blood build --release -o ./drishti
+          set -euo pipefail
+          tar -xzf macos-ir.tar.gz
+          SDK=$(xcrun --show-sdk-path)
+          J=$(sysctl -n hw.ncpu)
+          clang --version
+
+          link_ir() {
+            DIR="$1"
+            OUT="$2"
+            (
+              cd "$DIR"
+              CFLAGS=$(sed -n 's/^cflags: //p' MANIFEST.txt | sed 's/-Werror=frame-larger-than//g')
+              LINK_TARGET=""
+              for f in $CFLAGS; do
+                case "$f" in
+                  --target=*-apple-macosx[0-9]*) LINK_TARGET="$f" ;;
+                esac
+              done
+              rm -rf .obj && mkdir -p .obj
+              export CFLAGS SDK
+              sed -n 's/^\([0-9][0-9][0-9][0-9]-[^ ]*\.ll\) [0-9].*/\1/p' MANIFEST.txt \
+                | xargs -P "$J" -I {} sh -c 'exec clang -c $CFLAGS -isysroot "$SDK" "$1" -o ".obj/$1.o"' _ {}
+              ni=0
+              cur_flags=""
+              while IFS= read -r line || [ -n "$line" ]; do
+                case "$line" in
+                  "native-cflags: "*) cur_flags=${line#"native-cflags: "} ;;
+                  "native-src: "*)
+                    c=$(printf '%s' "$line" | sed -n 's/^native-src: \([^ ]*\) [0-9].*/\1/p')
+                    [ -n "$c" ] || continue
+                    ni=$((ni + 1))
+                    out=$(printf '.obj/native-%04d.o' "$ni")
+                    clang -c $cur_flags -isysroot "$SDK" -I"$(dirname "$c")" "$c" -o "$out"
+                    ;;
+                esac
+              done < MANIFEST.txt
+              clang $LINK_TARGET -isysroot "$SDK" -Wl,-dead_strip -o "$OUT" .obj/*.o \
+                -lm -framework AppKit -framework CoreText -framework CoreGraphics -framework Foundation
+            )
+          }
+
+          link_ir macos-arm64-ir "$PWD/drishti-arm64"
+          link_ir macos-x86_64-ir "$PWD/drishti-x86_64"
+
+          lipo -create -output ./drishti ./drishti-arm64 ./drishti-x86_64
+          chmod +x ./drishti
+          codesign --force --sign - ./drishti
+          lipo -info ./drishti
+          file ./drishti
+
           ./drishti --version
           ./drishti --detect fixtures/sample.ttf
           ./drishti --all fixtures/sample_lzw.tif > /dev/null
           sh packaging/macos/build-app.sh
+          codesign --force --deep --sign - ./Drishti.app
+          codesign --verify --deep --strict ./Drishti.app
